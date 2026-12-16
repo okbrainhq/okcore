@@ -156,7 +156,7 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
 _Static_assert(63 /* status line: num[64] */ +
                    LIT("Content-Type: ") + OK_MIME_MAX + LIT("\r\nContent-Length: ") + 20 + 2 +
                    LIT(HEAD_IMMUTABLE) + LIT("ETag: \"\"\r\n") + OK_MAX_ETAG + LIT(HEAD_BASE) +
-                   LIT(HEAD_ALLOW) + (OK_RES_EXTRA_MAX - 1) + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
+                   LIT(HEAD_ALLOW) + OK_RES_EXTRA_MAX + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
                "OK_HEAD_MAX too small for the worst-case reply head");
 
 size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body_len,
