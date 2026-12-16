@@ -192,7 +192,7 @@ static int config_ok(const ok_config *c)
     struct in_addr a;
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
         c->workers > OK_MAX_WORKERS || c->max_upload > OK_MAX_UPLOAD ||
-        (c->html_isolation != 0 && c->html_isolation != 1) ||
+        c->html_isolation < OK_HTML_POLICY_OFF || c->html_isolation > OK_HTML_POLICY_FORM ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
         return 0;
     /* Service listener: one dedicated file backend, nothing else. The default
@@ -423,13 +423,20 @@ void ok_app_free(ok_app *app)
 
 /* ---- responses ---- */
 
+/* OK_HEAD_* flags for every reply of this app (cfg.html_isolation mode). */
+static int head_flags(const ok_config *cfg)
+{
+    static const int policy[] = { 0, OK_HEAD_HTML_ISOLATION, OK_HEAD_POLICY_BLOB | OK_HEAD_DATE,
+                                  OK_HEAD_POLICY_FORM | OK_HEAD_DATE };
+    return (cfg->write_handler ? OK_HEAD_WRITES : 0) | policy[cfg->html_isolation];
+}
+
 /* Returns 0, or -1 if the head did not fit and a bodyless 500 was set.
  * `meta`: a handler's cache policy/ETag/X- lines, NULL for host replies. */
 static int reply(ok_app *app, conn *c, int status, const char *mime, const void *body,
                  size_t len, int copy, int head_only, const ok_response *meta, long long now)
 {
-    int rc = 0, hflags = (app->cfg.write_handler ? OK_HEAD_WRITES : 0) |
-                         (app->cfg.html_isolation ? OK_HEAD_HTML_ISOLATION : 0);
+    int rc = 0, hflags = head_flags(&app->cfg);
     conn_release(app, c);
     c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, mime, len, meta, hflags);
     c->out_off = c->body_off = c->body_len = 0;
@@ -1136,7 +1143,8 @@ static void accept_some(ok_app *app, long long now)
     /* Sent before the request is read, so the method is unknown: no body,
      * which is correct for GET and HEAD alike. */
     char busy[OK_HEAD_MAX];
-    size_t busy_len = ok__head(busy, sizeof busy, 503, "text/plain; charset=utf-8", 0, NULL);
+    size_t busy_len = ok__head_ex(busy, sizeof busy, 503, "text/plain; charset=utf-8", 0, NULL,
+                                  head_flags(&app->cfg));
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
         conn *c;

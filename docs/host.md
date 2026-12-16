@@ -1,4 +1,4 @@
-# OkCore host (v0.4.0)
+# OkCore host (v0.4.1)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
@@ -64,7 +64,7 @@ int main(void) {
 
 | Function | Notes |
 |---|---|
-| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.0"` |
+| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.1"` |
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port` (a [service listener](#service-listener-opt-in) may bind `cfg->bind_ipv4` instead). NULL + `errno` (`EINVAL`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_run(app)` | One poll loop thread (plus `cfg.workers` handler threads, started here and joined before it returns). 0 after a graceful stop, -1 + `errno` on a fatal error (including `pthread_create` failure). Run it once. |
@@ -103,8 +103,8 @@ Config (`ok_config`): `port` (0 = ephemeral, ≤ 65535), `routes`/`route_count`,
 `fallback` (NULL = 404), `write_handler` (NULL = writes refused as before) and
 `max_upload` (0 → `OK_DEFAULT_MAX_UPLOAD` = 32 MiB, ≤ `OK_MAX_UPLOAD` = 1 GiB,
 else `EINVAL`; only used with `write_handler`) and `html_isolation` (0 = off,
-default; 1 = CSP + COOP on HTML replies, see [HTML isolation](#html-isolation-opt-in);
-other values `EINVAL`), then `bind_ipv4` and `service_listener` (NULL / 0 =
+default; 1 = CSP + COOP on HTML replies; 2/3 = strict CSP + COOP + `Date` on
+every reply, see [HTML isolation](#html-isolation-opt-in); other values `EINVAL`), then `bind_ipv4` and `service_listener` (NULL / 0 =
 the default host; see [Service listener](#service-listener-opt-in)). New fields are appended at the end,
 so a zero-initialised 0.1 config keeps the 0.1 behaviour. Route and asset
 paths must start with `/` and contain only visible ASCII, without `?` or `#`. They
@@ -533,11 +533,50 @@ set either today, so in practice both are always added). Other types, 204/304 an
 host error replies are unchanged. The policy blocks inline `<script>`/`<style>`,
 `style=` attributes, `eval` and every cross-origin load, so pages must keep
 scripts and styles in same-origin files (as `examples/hello` does). The default
-(0) sends neither header; values other than 0 and 1 make `ok_app_open` fail with
+(0) sends neither header; values other than 0..3 make `ok_app_open` fail with
 `EINVAL`.
 
 ```c
 ok_config cfg = { .assets = assets, .asset_count = OK_COUNTOF(assets), .html_isolation = 1 };
+```
+
+#### Strict modes (0.4.1, same ABI)
+
+Two named values of the same `int` field (`OK_HTML_POLICY_OFF` = 0 and
+`OK_HTML_POLICY_HTML` = 1 name the existing modes) put one fixed policy on
+**every** reply: any `Content-Type`, any status, embedded assets, handler
+replies, 204/304, event streams and host errors (400/403/404/405/408/413/414/
+431/500/503/505, including the 503 sent to connections over `max_clients`):
+
+| Mode | `Content-Security-Policy` |
+|---|---|
+| `OK_HTML_POLICY_BLOB` (2) | `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' blob:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'` |
+| `OK_HTML_POLICY_FORM` (3) | `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` |
+
+plus, in both modes:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Date: Wed, 16 Dec 2026 10:00:00 GMT
+```
+
+next to the headers every reply already has (`X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
+`Connection: close`). Each header appears exactly once: handlers cannot set
+`Content-Security-Policy`, `Cross-Origin-Opener-Policy`, `Date` or the base
+headers through `ok_res_header` (`EINVAL`). `Date` is the RFC 9110 IMF-fixdate
+in UTC, built from fixed English day/month names (never the C locale or
+`TZ`); it is omitted only if the system clock is unusable (before 1970 or past
+9999). Modes 0 and 1 send no `Date`. Nothing else changes: `Connection: close`,
+one request per connection, the request checks and the 1xx `100 Continue`
+interim line (no headers) stay as they are. Pages must load scripts, styles,
+fonts and images from same-origin files (BLOB also allows `blob:` images),
+may only `fetch` the same origin, and cannot be framed; BLOB forbids form
+submission, FORM allows same-origin forms.
+
+```c
+ok_config cfg = { .assets = assets, .asset_count = OK_COUNTOF(assets),
+                  .html_isolation = OK_HTML_POLICY_BLOB };
 ```
 
 ## HTTP behaviour
@@ -554,7 +593,7 @@ ok_config cfg = { .assets = assets, .asset_count = OK_COUNTOF(assets), .html_iso
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
   `Cross-Origin-Resource-Policy: same-origin`. JSON is `application/json`. There are
   no CORS headers. With `cfg.html_isolation = 1`, HTML replies also get CSP and
-  COOP (see [HTML isolation](#html-isolation-opt-in)). The only exceptions are handler replies that use `ok_res_cache`
+  COOP; with 2 or 3 every reply gets the strict CSP, COOP and `Date` (see [HTML isolation](#html-isolation-opt-in)). The only exceptions are handler replies that use `ok_res_cache`
   (private immutable `Cache-Control`, `ETag`) or `ok_res_not_modified` (304 without
   `Content-Type`/`Content-Length`), see above; assets always stay `no-store`.
 * Each connection carries exactly one request. After the response the server
@@ -643,11 +682,11 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * The first stdout line is exactly `http://127.0.0.1:PORT/`, flushed. Nothing else
   goes to stdout. On bind failure it prints a message to stderr and exits 1.
-* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.4.0"}`.
+* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.4.1"}`.
   `name` is form-decoded and must be valid UTF-8 of at most 80 bytes. If it is missing
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
-* `GET /api/status` returns `{"ok":true,"version":"0.4.0"}`.
+* `GET /api/status` returns `{"ok":true,"version":"0.4.1"}`.
 * Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
   and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.
@@ -746,15 +785,19 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     its client stalls, idle CPU (< 60 ms over 1.2 s with two open streams), one
     worker still free, the `max_clients / 2` cap (503) and recovery, stop with live
     streams (immediate, producers see `EPIPE`), no fd left after each part.
-* `tests/test_compat.c` (54 checks, < 1 s; in-process servers, inline and with 2
+* `tests/test_compat.c` (110 checks, about 1 s; in-process servers, inline and with 2
   workers) covers the consumer compatibility additions: every allowlisted
   standard name (case, canonical spelling), framing/cache/host/policy names
   refused, CR/LF/control/1025-byte values refused, the 16-line limit, entity-tag syntax and the ETag conflicts with `ok_res_cache` /
   `ok_res_not_modified`, a handler `Allow` replacing the host one on 405;
   `OPTIONS`, `PROPFIND` 207, `LOCK`, `MOVE` 201 and 503 `Retry-After` replies
   through `write_handler`; CSP + COOP on HTML assets, HTML routes and HEAD only
-  with `html_isolation = 1`, never on JS/JSON/404; defaults (`OPTIONS` 405, no
-  CSP/COOP) and `EINVAL` for other `html_isolation` values.
+  with `html_isolation = 1`, never on JS/JSON/404; with modes 2 and 3 (inline
+  and workers) exactly one strict CSP (per mode), COOP, IMF-fixdate `Date`,
+  nosniff, no-referrer, CORP and `Connection: close` on HTML/JS assets, JSON
+  routes, 404, host 400/405 and handler 207/201/503 replies; the busy 503
+  (`max_clients` = 1); `Date` format and locale independence; defaults
+  (`OPTIONS` 405, no CSP/COOP/`Date`) and `EINVAL` for -1 and 4.
 * `tests/test_service.c` (156 checks, about 1 s; in-process servers on
   `127.0.0.1` only, nothing binds or dials another address; counts
   `/proc/self/fd` and the spool directory) covers the service listener:

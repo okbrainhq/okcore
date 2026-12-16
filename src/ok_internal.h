@@ -39,7 +39,8 @@ struct ok_request {
 #define OK_MIME_MAX 200      /* longest Content-Type: asset limit; ok_response.mime is shorter */
 /* Reply head buffer. ok_http.c asserts at compile time that the worst case
  * (longest status line, OK_MIME_MAX type, 20-digit length, immutable policy,
- * OK_MAX_ETAG tag, base headers, Allow, CSP + COOP, full extras, NUL) fits. */
+ * OK_MAX_ETAG tag, base headers, Allow, longest CSP + COOP, Date, full extras,
+ * NUL) fits. */
 #define OK_HEAD_MAX 9344
 
 /* ok_response.kind: what the body is. FILE and SSE own `fd`. */
@@ -120,6 +121,9 @@ int ok__is_write_method(const char *method);
 /* ok__head_ex flags. */
 #define OK_HEAD_WRITES 1         /* a 405 Allow lists the write methods */
 #define OK_HEAD_HTML_ISOLATION 2 /* text/html replies get CSP + COOP unless set */
+#define OK_HEAD_POLICY_BLOB 4    /* every reply: strict CSP (img blob:) + COOP */
+#define OK_HEAD_POLICY_FORM 8    /* every reply: strict CSP (form-action 'self') + COOP */
+#define OK_HEAD_DATE 16          /* every reply: RFC 9110 Date (UTC, C names) */
 
 /* Serialize the status line and headers. `meta` (NULL for host replies)
  * adds a handler's Cache-Control policy, ETag and ok_res_header lines and its body

@@ -1,7 +1,8 @@
 /* Transport compatibility for C app consumers: the ok_res_header allowlist
  * (DAV, Allow, Last-Modified, Content-Location, Location, Lock-Token,
  * Retry-After, ETag, Content-Disposition), OPTIONS through write_handler,
- * and the opt-in cfg.html_isolation CSP/COOP headers. White-box setter and
+ * and the opt-in cfg.html_isolation CSP/COOP headers (modes 1..3, Date in the
+ * strict modes 2/3). White-box setter and
  * head checks, then raw HTTP against in-process servers (inline and with
  * workers). Prints "ok N - name"; exit status 0 iff all pass. */
 #include <ok/ok.h>
@@ -10,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <locale.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_run, g_fail;
@@ -169,6 +172,123 @@ static void test_isolation_unit(void)
     ok__res_reset(&res);
 }
 
+#define CSP_BLOB                                                                                   \
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "          \
+    "font-src 'self'; connect-src 'self'; img-src 'self' blob:; form-action 'none'; "           \
+    "frame-ancestors 'none'; base-uri 'none'\r\n"
+#define CSP_FORM                                                                                   \
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "          \
+    "font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; "                 \
+    "frame-ancestors 'none'; base-uri 'none'\r\n"
+
+/* The one Date line of a head, or NULL. */
+static const char *date_of(const char *head, char out[64])
+{
+    const char *p = strstr(head, "\r\nDate: "), *e;
+    if (!p || count(head, "\r\nDate:") != 1 || !(e = strstr(p + 2, "\r\n")) || e - (p + 2) >= 63) return NULL;
+    memcpy(out, p + 2, (size_t)(e - (p + 2)));
+    out[e - (p + 2)] = '\0';
+    return out;
+}
+
+/* Reference IMF-fixdates for [t, t + 4] from strftime in the "C" locale. */
+static int date_near(const char *line, time_t t)
+{
+    char want[64];
+    struct tm tm;
+    for (int i = 0; i <= 4; i++) {
+        time_t u = t + i;
+        if (gmtime_r(&u, &tm) && strftime(want, sizeof want, "Date: %a, %d %b %Y %H:%M:%S GMT", &tm) &&
+            strcmp(want, line) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Every strict-mode policy header exactly once (csp = expected CSP line). */
+static int strict_ok(const char *head, const char *csp, time_t t)
+{
+    char d[64];
+    return count(head, "Content-Security-Policy:") == 1 && strstr(head, csp) &&
+           count(head, "Cross-Origin-Opener-Policy:") == 1 &&
+           strstr(head, "\r\nCross-Origin-Opener-Policy: same-origin\r\n") &&
+           count(head, "Cross-Origin-Resource-Policy:") == 1 &&
+           strstr(head, "\r\nCross-Origin-Resource-Policy: same-origin\r\n") &&
+           count(head, "Referrer-Policy:") == 1 && strstr(head, "\r\nReferrer-Policy: no-referrer\r\n") &&
+           count(head, "X-Content-Type-Options:") == 1 && strstr(head, "\r\nX-Content-Type-Options: nosniff\r\n") &&
+           count(head, "\r\nConnection:") == 1 && strstr(head, "\r\nConnection: close\r\n") &&
+           date_of(head, d) && date_near(d, t);
+}
+
+static void test_strict_unit(void)
+{
+    static ok_response res;
+    static char head[OK_HEAD_MAX];
+    static const int status[] = { 200, 204, 304, 400, 404, 405, 413, 431, 500, 503 };
+    static const char *mimes[] = { "text/html", "application/json", "text/javascript", "image/png", "" };
+    const int blob = OK_HEAD_POLICY_BLOB | OK_HEAD_DATE, form = OK_HEAD_POLICY_FORM | OK_HEAD_DATE;
+    time_t t = time(NULL);
+    int all = 1;
+    char d[64];
+    CHECK("named modes keep the 0/1 values", OK_HTML_POLICY_OFF == 0 && OK_HTML_POLICY_HTML == 1 &&
+                                               OK_HTML_POLICY_BLOB == 2 && OK_HTML_POLICY_FORM == 3);
+    for (size_t i = 0; i < OK_COUNTOF(status); i++)
+        for (size_t j = 0; j < OK_COUNTOF(mimes); j++) {
+            if (!ok__head_ex(head, sizeof head, status[i], mimes[j], 3, NULL, blob | OK_HEAD_WRITES) ||
+                !strict_ok(head, CSP_BLOB, t))
+                all = 0;
+            if (!ok__head_ex(head, sizeof head, status[i], mimes[j], 3, NULL, form) ||
+                !strict_ok(head, CSP_FORM, t) || strstr(head, "blob:"))
+                all = 0;
+        }
+    CHECK("BLOB/FORM: every status and type, each header once", all);
+    CHECK("modes 0/1 send no Date",
+          ok__head_ex(head, sizeof head, 200, "text/html", 1, NULL, 0) && !strstr(head, "Date:") &&
+              ok__head_ex(head, sizeof head, 200, "text/html", 1, NULL, OK_HEAD_HTML_ISOLATION) &&
+              !strstr(head, "Date:") && !strstr(head, "default-src 'none'"));
+    CHECK("handler extras + 16 lines of 1 KiB: fits, one of each",
+          ok_res_bytes(&res, 200, "text/html; charset=utf-8", "<p>", 3) == 0 && ok_res_cache(&res, "e", 1) == 0 &&
+              ok_res_header(&res, "Content-Location", "/a") == 0 &&
+              ok__head_ex(head, sizeof head, 405, res.mime, res.len, &res, blob | OK_HEAD_WRITES) &&
+              strict_ok(head, CSP_BLOB, t) && count(head, "\r\nAllow:") == 1);
+    {
+        static char v[OK_MAX_RES_HEADER_VALUE + 1];
+        char n[16];
+        int fill = 1;
+        memset(v, 'v', OK_MAX_RES_HEADER_VALUE);
+        ok_res_bytes(&res, 200, "text/html", "<p>", 3);
+        for (int i = 0; i < 7; i++) {
+            snprintf(n, sizeof n, "X-F%d", i);
+            if (ok_res_header(&res, n, v) != 0) fill = 0;
+        }
+        CHECK("near-full extras still fit with the strict policy",
+              fill && ok__head_ex(head, sizeof head, 200, res.mime, res.len, &res, blob | OK_HEAD_WRITES) &&
+                  strict_ok(head, CSP_BLOB, t));
+    }
+    CHECK("Date/CSP/COOP/CORP/Referrer-Policy not settable by handlers",
+          ok_res_header(&res, "Date", "Thu, 01 Jan 1970 00:00:00 GMT") == -1 && errno == EINVAL &&
+              ok_res_header(&res, "Content-Security-Policy", "x") == -1 &&
+              ok_res_header(&res, "Cross-Origin-Resource-Policy", "x") == -1 &&
+              ok_res_header(&res, "Referrer-Policy", "x") == -1);
+    ok__res_reset(&res);
+    {
+        /* Locale independence: try a few non-English locales (best effort;
+         * the Date must stay the C-locale spelling either way). */
+        static const char *loc[] = { "de_DE.UTF-8", "fr_FR.UTF-8", "ja_JP.UTF-8", "C.UTF-8" };
+        const char *set = NULL;
+        char *old = setlocale(LC_ALL, NULL), saved[128], used[128];
+        snprintf(saved, sizeof saved, "%s", old ? old : "C");
+        for (size_t i = 0; i < OK_COUNTOF(loc) && !set; i++) set = setlocale(LC_ALL, loc[i]);
+        snprintf(used, sizeof used, "%s", set ? set : "C");
+        t = time(NULL);
+        all = ok__head_ex(head, sizeof head, 200, "text/plain", 0, NULL, form) && date_of(head, d) != NULL;
+        setlocale(LC_ALL, saved);
+        printf("# Date under locale %s: %s\n", used, all ? d : "(none)");
+        CHECK("Date is IMF-fixdate (C names, GMT) whatever the locale",
+              all && strlen(d) == strlen("Date: Sun, 06 Nov 1994 08:49:37 GMT") && date_near(d, t));
+    }
+}
+
 /* ------------------------------------------------------------ server */
 
 static const unsigned char g_index[] = "<!doctype html><p>hi</p>";
@@ -231,6 +351,8 @@ static void *run_main(void *arg)
     return NULL;
 }
 
+static unsigned g_max_clients; /* 0 = default */
+
 static int srv_start(server *s, unsigned workers, int writes, int isolation)
 {
     ok_config cfg;
@@ -242,6 +364,7 @@ static int srv_start(server *s, unsigned workers, int writes, int isolation)
     cfg.asset_count = OK_COUNTOF(g_assets);
     cfg.workers = workers;
     cfg.html_isolation = isolation;
+    cfg.max_clients = g_max_clients;
     if (writes) cfg.write_handler = h_write;
     if (!(s->app = ok_app_open(&cfg))) return -1;
     s->port = ok_app_port(s->app);
@@ -285,6 +408,65 @@ static int fetch(unsigned port, const char *method, const char *path, char *resp
 out:
     close(fd);
     return status;
+}
+
+static void test_strict_server(unsigned workers, int mode)
+{
+    server s, b;
+    char r[4096], name[160];
+    const char *csp = mode == OK_HTML_POLICY_BLOB ? CSP_BLOB : CSP_FORM;
+    time_t t = time(NULL);
+#define T(what) (snprintf(name, sizeof name, "%s mode %d: %s", workers ? "workers" : "inline", mode, what), name)
+    if (srv_start(&s, workers, 1, mode) != 0) {
+        CHECK(T("server start"), 0);
+        return;
+    }
+    CHECK(T("html asset"), fetch(s.port, "GET", "/", r, sizeof r) == 200 && strict_ok(r, csp, t) &&
+                               strstr(r, (const char *)g_index));
+    CHECK(T("HEAD html asset, no body"), fetch(s.port, "HEAD", "/index.html", r, sizeof r) == 200 &&
+                                             strict_ok(r, csp, t) && !strstr(r, "<p>"));
+    CHECK(T("js asset"), fetch(s.port, "GET", "/app.js", r, sizeof r) == 200 && strict_ok(r, csp, t));
+    CHECK(T("html route"), fetch(s.port, "GET", "/page", r, sizeof r) == 200 && strict_ok(r, csp, t));
+    CHECK(T("JSON route"), fetch(s.port, "GET", "/api", r, sizeof r) == 200 && strict_ok(r, csp, t));
+    CHECK(T("404"), fetch(s.port, "GET", "/nope", r, sizeof r) == 404 && strict_ok(r, csp, t));
+    CHECK(T("host 400 (absolute-form)"), fetch(s.port, "GET", "http://x/", r, sizeof r) == 400 &&
+                                             strict_ok(r, csp, t));
+    CHECK(T("host 405 + Allow"), fetch(s.port, "TRACE", "/", r, sizeof r) == 405 && strict_ok(r, csp, t) &&
+                                     count(r, "\r\nAllow:") == 1);
+    CHECK(T("handler 207 / 201 (no body) / 503"),
+          fetch(s.port, "PROPFIND", "/dav/", r, sizeof r) == 207 && strict_ok(r, csp, t) &&
+              fetch(s.port, "MOVE", "/dav/a", r, sizeof r) == 201 && strict_ok(r, csp, t) &&
+              fetch(s.port, "PUT", "/dav/a", r, sizeof r) == 503 && strict_ok(r, csp, t) &&
+              strstr(r, "\r\nRetry-After: 5\r\n"));
+    CHECK(T("clean stop"), srv_stop(&s) == 0);
+
+    /* Busy 503 to a connection over max_clients (sent before any read). */
+    g_max_clients = 1;
+    if (srv_start(&b, workers, 0, mode) != 0) {
+        g_max_clients = 0;
+        CHECK(T("busy server start"), 0);
+        return;
+    }
+    g_max_clients = 0;
+    {
+        struct sockaddr_in sa;
+        int hold = socket(AF_INET, SOCK_STREAM, 0), st = -1;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((unsigned short)b.port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (hold >= 0 && connect(hold, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            /* Retry until the held connection has been accepted. */
+            for (int i = 0; i < 50 && (st = fetch(b.port, "GET", "/", r, sizeof r)) != 503; i++) {
+                struct timespec ts = { 0, 20000000 };
+                nanosleep(&ts, NULL);
+            }
+        }
+        CHECK(T("busy 503 carries the policy"), st == 503 && strict_ok(r, csp, t));
+        if (hold >= 0) close(hold);
+    }
+    CHECK(T("busy clean stop"), srv_stop(&b) == 0);
+#undef T
 }
 
 static void test_server(unsigned workers)
@@ -355,11 +537,15 @@ static void test_defaults(void)
               !strstr(r, "Cross-Origin-Opener-Policy"));
     CHECK("defaults: html route without CSP/COOP",
           fetch(s.port, "GET", "/page", r, sizeof r) == 200 && !strstr(r, "Content-Security-Policy"));
+    CHECK("defaults: no Date, no COOP on any reply",
+          fetch(s.port, "GET", "/api", r, sizeof r) == 200 && !strstr(r, "\r\nDate:") &&
+              fetch(s.port, "GET", "/nope", r, sizeof r) == 404 && !strstr(r, "\r\nDate:") &&
+              !strstr(r, "Cross-Origin-Opener-Policy"));
     CHECK("defaults: clean stop", srv_stop(&s) == 0);
     memset(&cfg, 0, sizeof cfg);
-    cfg.html_isolation = 2;
+    cfg.html_isolation = 4;
     errno = 0;
-    CHECK("html_isolation not 0/1: EINVAL", ok_app_open(&cfg) == NULL && errno == EINVAL);
+    CHECK("html_isolation 4: EINVAL", ok_app_open(&cfg) == NULL && errno == EINVAL);
     cfg.html_isolation = -1;
     CHECK("html_isolation -1: EINVAL", ok_app_open(&cfg) == NULL && errno == EINVAL);
 }
@@ -368,8 +554,13 @@ int main(void)
 {
     test_header_unit();
     test_isolation_unit();
+    test_strict_unit();
     test_server(0);
     test_server(2);
+    test_strict_server(0, OK_HTML_POLICY_BLOB);
+    test_strict_server(2, OK_HTML_POLICY_BLOB);
+    test_strict_server(0, OK_HTML_POLICY_FORM);
+    test_strict_server(2, OK_HTML_POLICY_FORM);
     test_defaults();
     printf("# %d passed, %d failed\n", g_run - g_fail, g_fail);
     return g_fail ? 1 : 0;

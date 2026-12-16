@@ -17,10 +17,10 @@
 extern "C" {
 #endif
 
-#define OK_VERSION "0.4.0"
+#define OK_VERSION "0.4.1"
 #define OK_VERSION_MAJOR 0
 #define OK_VERSION_MINOR 4
-#define OK_VERSION_PATCH 0
+#define OK_VERSION_PATCH 1
 
 /* Fixed limits (bytes unless noted). */
 #define OK_MAX_REQUEST 8192        /* request line + headers -> 431/414 */
@@ -237,6 +237,22 @@ int ok_res_header(ok_response *res, const char *name, const char *value);
 /* ---- App / host ------------------------------------------------------- */
 
 /* ok_config.service_listener values (docs/host.md, "Service listener"). */
+/* ok_config.html_isolation modes (OFF and HTML are the 0.3 values 0 and 1;
+ * BLOB and FORM since 0.4.1). BLOB and FORM put the same strict headers on
+ * EVERY reply (any type and status, assets and host errors included):
+ *   Content-Security-Policy: default-src 'none'; script-src 'self';
+ *     style-src 'self'; font-src 'self'; connect-src 'self';
+ *     img-src 'self' blob: (FORM: img-src 'self'); form-action 'none'
+ *     (FORM: form-action 'self'); frame-ancestors 'none'; base-uri 'none'
+ *   Cross-Origin-Opener-Policy: same-origin
+ *   Date: <RFC 9110 IMF-fixdate, UTC>
+ * on top of the always-sent nosniff, no-referrer, CORP same-origin and
+ * Connection: close. */
+#define OK_HTML_POLICY_OFF 0
+#define OK_HTML_POLICY_HTML 1
+#define OK_HTML_POLICY_BLOB 2
+#define OK_HTML_POLICY_FORM 3
+
 #define OK_SERVICE_OFF 0      /* default: the 127.0.0.1 app host */
 #define OK_SERVICE_FILES 1    /* file backend; browser-marked requests 403 */
 #define OK_SERVICE_BROWSER 2  /* file backend; browser requests reach the handler */
@@ -266,14 +282,16 @@ typedef struct ok_config {
     size_t max_upload;          /* request body cap with write_handler: 0 =
                                    OK_DEFAULT_MAX_UPLOAD, max OK_MAX_UPLOAD;
                                    larger bodies get 413 */
-    int html_isolation;         /* 0 = off (default). 1 = every text/html reply
+    int html_isolation;         /* OK_HTML_POLICY_*. 0 = off (default). 1 = every text/html reply
                                    (assets and handlers) also gets
                                    Content-Security-Policy: default-src 'self';
                                    object-src 'none'; base-uri 'self';
                                    form-action 'self'; frame-ancestors 'self'
                                    and Cross-Origin-Opener-Policy: same-origin,
-                                   each unless already present. Other values:
-                                   EINVAL */
+                                   each unless already present. 2 (BLOB) / 3
+                                   (FORM): strict CSP + COOP + Date on every
+                                   reply (see OK_HTML_POLICY_*, since 0.4.1).
+                                   Other values: EINVAL */
     /* Service listener (opt-in; a zeroed config keeps the default host). */
     const char *bind_ipv4;      /* NULL = 127.0.0.1. Else a numeric dotted-quad
                                    unicast IPv4 address of this host (e.g. one
