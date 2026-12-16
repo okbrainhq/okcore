@@ -25,12 +25,15 @@ static const char *iprefix(const char *s, const char *p)
     return *p ? NULL : s;
 }
 
-/* "127.0.0.1:PORT" or "localhost:PORT", port exactly as bound. */
+/* "127.0.0.1:PORT" or "localhost:PORT", port exactly as bound. The port may
+ * be omitted only when it is the scheme default, i.e. bound to 80. */
 static int authority_ok(const char *v, const char *port)
 {
-    const char *r = iprefix(v, "127.0.0.1:");
-    if (!r) r = iprefix(v, "localhost:");
-    return r && strcmp(r, port) == 0;
+    const char *r = iprefix(v, "127.0.0.1");
+    if (!r) r = iprefix(v, "localhost");
+    if (!r) return 0;
+    if (*r == '\0') return strcmp(port, "80") == 0;
+    return *r == ':' && strcmp(r + 1, port) == 0;
 }
 
 int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
@@ -40,6 +43,9 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     const char *host = NULL, *origin = NULL;
     int nhost = 0, norigin = 0, nheaders = 0;
     size_t tlen;
+
+    /* Known before any validation, so even early error replies omit the body. */
+    req->is_head = len >= 5 && memcmp(buf, "HEAD ", 5) == 0;
 
     /* No NUL; every CR must start CRLF and every LF must end one. */
     for (size_t i = 0; i < len; i++) {
@@ -53,7 +59,6 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     if (sp == p || sp >= end || *sp != ' ') return 400;
     *sp = '\0';
     req->method = p;
-    req->is_head = strcmp(p, "HEAD") == 0; /* so even error replies omit the body */
     target = sp + 1;
     for (sp = target; sp < end && (unsigned char)*sp > 0x20 && (unsigned char)*sp < 0x7F; sp++) {}
     tlen = (size_t)(sp - target);
