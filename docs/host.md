@@ -1,4 +1,4 @@
-# OkCore host (v0.4.1)
+# OkCore host (v0.4.2)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
@@ -64,7 +64,7 @@ int main(void) {
 
 | Function | Notes |
 |---|---|
-| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.1"` |
+| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.2"` |
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port` (a [service listener](#service-listener-opt-in) may bind `cfg->bind_ipv4` instead). NULL + `errno` (`EINVAL`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_run(app)` | One poll loop thread (plus `cfg.workers` handler threads, started here and joined before it returns). 0 after a graceful stop, -1 + `errno` on a fatal error (including `pthread_create` failure). Run it once. |
@@ -101,7 +101,8 @@ Config (`ok_config`): `port` (0 = ephemeral, ≤ 65535), `routes`/`route_count`,
 `max_clients` (0 → 32, ≤ 1024), `timeout_ms` (0 → 5000, ≤ 60000),
 `workers` (0 = inline, default; 1..`OK_MAX_WORKERS` = 16 handler threads),
 `fallback` (NULL = 404), `write_handler` (NULL = writes refused as before) and
-`max_upload` (0 → `OK_DEFAULT_MAX_UPLOAD` = 32 MiB, ≤ `OK_MAX_UPLOAD` = 1 GiB,
+`max_upload` (0 → `OK_DEFAULT_MAX_UPLOAD` = 32 MiB, ≤ `OK_MAX_UPLOAD` = 1 TiB on
+64-bit / 1 GiB on 32-bit, also bounded by `size_t`/`off_t`,
 else `EINVAL`; only used with `write_handler`) and `html_isolation` (0 = off,
 default; 1 = CSP + COOP on HTML replies; 2/3 = strict CSP + COOP + `Date` on
 every reply, see [HTML isolation](#html-isolation-opt-in); other values `EINVAL`), then `bind_ipv4` and `service_listener` (NULL / 0 =
@@ -682,11 +683,11 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * The first stdout line is exactly `http://127.0.0.1:PORT/`, flushed. Nothing else
   goes to stdout. On bind failure it prints a message to stderr and exits 1.
-* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.4.1"}`.
+* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.4.2"}`.
   `name` is form-decoded and must be valid UTF-8 of at most 80 bytes. If it is missing
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
-* `GET /api/status` returns `{"ok":true,"version":"0.4.1"}`.
+* `GET /api/status` returns `{"ok":true,"version":"0.4.2"}`.
 * Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
   and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.
@@ -748,7 +749,7 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     and 304-then-body all back to plain `no-store`; assets unchanged; Origin 403 and
     405 still enforced; 20 overwritten/HEAD 2 MiB cached replies without leaking
     the reply budget.
-* `tests/test_transfer.c` (190 checks, about 10 s; in-process servers, inline and
+* `tests/test_transfer.c` (262 checks, about 15 s; in-process servers, inline and
   with workers; counts `/proc/self/fd` and the spool directory before and after)
   covers the opt-in transport:
   * White-box framing: every duplicate/list/signed/hex/overflowing
@@ -772,6 +773,14 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   * 8 concurrent 2.5 MiB uploads with 2 workers; a trickling upload cut with 408
     near `timeout_ms` while other requests stay fast; a steady upload that outlasts
     `timeout_ms`; stop during an upload.
+  * Large upload caps (`OK_MAX_UPLOAD` = 1 TiB on 64-bit / 1 GiB on 32-bit, 5 GiB
+    configured cap, default 32 MiB still enforced, `OK_MAX_UPLOAD + 1` and
+    `SIZE_MAX` `EINVAL`): >1 GiB / >4 GiB / 1 TiB declared `Content-Length` +
+    `Expect: 100-continue` (interim `100` vs immediate `413` above cap), half-close
+    `400` and RST abort cleanup, chunked >1 GiB single/cumulative/overflow guards,
+    progress timeout keeping steady >1 GiB and chunked uploads alive past
+    `timeout_ms` while cutting stalls with `408`, and fault-injected mid-upload
+    spool `ENOSPC`/`EFBIG` (`507` + immediate spool/fd cleanup and recovery).
   * Downloads (inline and workers): 3 MiB + 5 byte-exact, HEAD, ETag, six 206
     ranges byte-exact, 416, HEAD + Range, multiple ranges and If-Range → 200, empty
     file (and its suffix-range 200); the handler's own offset untouched; a client
@@ -798,7 +807,7 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   routes, 404, host 400/405 and handler 207/201/503 replies; the busy 503
   (`max_clients` = 1); `Date` format and locale independence; defaults
   (`OPTIONS` 405, no CSP/COOP/`Date`) and `EINVAL` for -1 and 4.
-* `tests/test_service.c` (156 checks, about 1 s; in-process servers on
+* `tests/test_service.c` (161 checks, about 1 s; in-process servers on
   `127.0.0.1` only, nothing binds or dials another address; counts
   `/proc/self/fd` and the spool directory) covers the service listener:
   * Config: `bind_ipv4` without `service_listener`, missing `write_handler`,
@@ -830,7 +839,8 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     Content-Length and by chunks with `Expect: 100-continue`, empty chunked,
     `Content-Length: 0` + Expect (no interim reply), 413 by Content-Length,
     by one chunk size and cumulatively, a half-closed chunk (400) and a reset
-    mid-chunk; the default host's guards and 405 `Allow` unchanged and its peer
+    mid-chunk; `OK_MAX_UPLOAD` (1 TiB on 64-bit) cap with >1 GiB `PUT` + `Expect`
+    cleanup and cap+1 `413`; the default host's guards and 405 `Allow` unchanged and its peer
     `127.0.0.1`.
 * `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
   with `$CURL` (default `curl`, always `--noproxy '*'`):

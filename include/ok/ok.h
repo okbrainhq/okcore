@@ -12,15 +12,16 @@
 #define OK_OK_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define OK_VERSION "0.4.1"
+#define OK_VERSION "0.4.2"
 #define OK_VERSION_MAJOR 0
 #define OK_VERSION_MINOR 4
-#define OK_VERSION_PATCH 1
+#define OK_VERSION_PATCH 2
 
 /* Fixed limits (bytes unless noted). */
 #define OK_MAX_REQUEST 8192        /* request line + headers -> 431/414 */
@@ -37,7 +38,11 @@ extern "C" {
 #define OK_MAX_RES_HEADER_BYTES 8192 /* bytes of ok_res_header lines per response */
 #define OK_MAX_RES_HEADER_VALUE 1024 /* ok_res_header value length */
 #define OK_DEFAULT_MAX_UPLOAD 33554432 /* request body cap when max_upload is 0 (32 MiB) */
-#define OK_MAX_UPLOAD 1073741824   /* ok_config.max_upload upper bound (1 GiB) */
+#if defined(SIZE_MAX) && SIZE_MAX >= 1099511627776ULL
+#define OK_MAX_UPLOAD 1099511627776ULL /* ok_config.max_upload upper bound (1 TiB on 64-bit) */
+#else
+#define OK_MAX_UPLOAD 1073741824UL /* ok_config.max_upload upper bound (1 GiB on 32-bit) */
+#endif
 
 #define OK_COUNTOF(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -280,8 +285,9 @@ typedef struct ok_config {
                                    handler only, after the whole body has been
                                    received */
     size_t max_upload;          /* request body cap with write_handler: 0 =
-                                   OK_DEFAULT_MAX_UPLOAD, max OK_MAX_UPLOAD;
-                                   larger bodies get 413 */
+                                   OK_DEFAULT_MAX_UPLOAD, max OK_MAX_UPLOAD
+                                   (1 TiB on 64-bit, 1 GiB on 32-bit, bounded
+                                   by off_t); larger bodies get 413 */
     int html_isolation;         /* OK_HTML_POLICY_*. 0 = off (default). 1 = every text/html reply
                                    (assets and handlers) also gets
                                    Content-Security-Policy: default-src 'self';

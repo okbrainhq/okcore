@@ -168,7 +168,7 @@ include/ok/*.h  lib/libokcore.a  bin/ok-embed  bin/ok-sdk  bin/ok-compare.mjs
 web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION  HOST  SHA256SUMS
 ```
 
-For 0.4.1 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `web/ok.css`,
+For 0.4.2 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `web/ok.css`,
 `web/ok.js`, `web/live.js` and `web/live.css`. `ok-sdk verify` (and therefore
 `make sdk`'s staging and `fetch` of the source and the copy) also requires these
 core files to be listed in `SHA256SUMS`: `VERSION HOST LICENSE Makefile README.md

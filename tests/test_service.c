@@ -391,6 +391,7 @@ static void test_config(void)
     BAD("service_listener with routes: EINVAL", (c.routes = routes, c.route_count = 1));
     BAD("service_listener with static assets: EINVAL", (c.assets = assets, c.asset_count = 1));
     BAD("service_listener with fallback: EINVAL", c.fallback = h_dummy);
+    BAD("service_listener max_upload > OK_MAX_UPLOAD: EINVAL", c.max_upload = (size_t)OK_MAX_UPLOAD + 1);
 #undef BAD
     for (size_t i = 0; i < OK_COUNTOF(bad_addrs); i++) {
         memset(&c, 0, sizeof c);
@@ -873,6 +874,58 @@ static void test_default_unchanged(void)
     CHECK("default host: clean stop", srv_stop(&s) == 0);
 }
 
+/* Service listener with max_upload = OK_MAX_UPLOAD (1 TiB on 64-bit):
+ * declared >1 GiB PUT gets 100 Continue and cleans spool on disconnect;
+ * cap + 1 gets 413 immediately without 100 Continue. */
+static void test_service_large_cap(void)
+{
+    ok_config c;
+    server s;
+    hres r;
+    char hdr[512], buf[64];
+    int fd, base, c0;
+    ssize_t n;
+    const unsigned long long cap = (unsigned long long)OK_MAX_UPLOAD;
+    const unsigned long long decl = cap > (2ULL << 30) ? (2ULL << 30) : (64ULL << 20);
+    memset(&s, 0, sizeof s);
+    memset(&c, 0, sizeof c);
+    pthread_mutex_init(&s.sv.mu, NULL);
+    c.write_handler = s_handler;
+    c.user = &s.sv;
+    c.service_listener = OK_SERVICE_FILES;
+    c.bind_ipv4 = LOOP;
+    c.max_upload = (size_t)OK_MAX_UPLOAD;
+    c.timeout_ms = 2000;
+    if (!(s.app = ok_app_open(&c)) || pthread_create(&s.th, NULL, run_main, &s) != 0) {
+        CHECK("service large cap: start", 0);
+        return;
+    }
+    s.port = s.sv.port = ok_app_port(s.app);
+    base = count_fds();
+    c0 = svc_calls(&s.sv);
+    snprintf(hdr, sizeof hdr, "Expect: 100-continue\r\nContent-Length: %llu\r\n", cap + 1ULL);
+    fetch(s.port, "PUT", "/dav/over", hdr, NULL, 0, &r);
+    CHECK("service large cap: cap+1 + Expect -> 413 without 100",
+          r.status == 413 && strncmp(r.buf, "HTTP/1.1 413 ", 13) == 0);
+    free(r.buf);
+    fd = lo_connect(s.port);
+    snprintf(hdr, sizeof hdr,
+             "PUT /dav/big HTTP/1.1\r\nHost: " LOOP ":%u\r\nExpect: 100-continue\r\nContent-Length: %llu\r\n\r\n",
+             s.port, decl);
+    send_str(fd, hdr);
+    n = recv(fd, buf, 25, MSG_WAITALL);
+    CHECK("service large cap: >1 GiB PUT + Expect -> 100 Continue",
+          n == 25 && memcmp(buf, "HTTP/1.1 100 Continue\r\n\r\n", 25) == 0);
+    send_all(fd, g_data, 32768);
+    shutdown(fd, SHUT_WR);
+    read_resp(fd, &r);
+    close(fd);
+    CHECK("service large cap: truncated >1 GiB PUT -> 400 + cleanup",
+          r.status == 400 && svc_calls(&s.sv) == c0 && fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+    free(r.buf);
+    CHECK("service large cap: clean stop", srv_stop(&s) == 0);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/okservice.XXXXXX";
@@ -900,6 +953,7 @@ int main(void)
     test_live(OK_SERVICE_FILES, LOOP, 2);
     test_live(OK_SERVICE_BROWSER, LOOP, 0);
     test_default_unchanged();
+    test_service_large_cap();
 
     CHECK("no fd leaked", fds_settle(base, 2000) == base);
     CHECK("no spool file left behind", dir_entries(g_spool) == 0);
