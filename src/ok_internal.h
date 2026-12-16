@@ -38,8 +38,8 @@ struct ok_request {
 #define OK_MIME_MAX 200      /* longest Content-Type: asset limit; ok_response.mime is shorter */
 /* Reply head buffer. ok_http.c asserts at compile time that the worst case
  * (longest status line, OK_MIME_MAX type, 20-digit length, immutable policy,
- * OK_MAX_ETAG tag, base headers, Allow, full extras, NUL) fits. */
-#define OK_HEAD_MAX 1280
+ * OK_MAX_ETAG tag, base headers, Allow, CSP + COOP, full extras, NUL) fits. */
+#define OK_HEAD_MAX 1536
 
 /* ok_response.kind: what the body is. FILE and SSE own `fd`. */
 enum { OK_RK_BODY = 0, OK_RK_FILE, OK_RK_SSE };
@@ -86,6 +86,8 @@ int ok__status_ok(int status);
 const char *ok__reason(int status);
 int ok__header_value_ok(const char *s); /* printable, no CR/LF */
 int ok__ieq(const char *a, const char *b); /* ASCII case-insensitive equality */
+/* ok_response.extra already has a line named `name` (case-insensitive). */
+int ok__extra_has(const char *extra, const char *name);
 
 /* Parse a complete header block buf[0..len) that ends with CRLF CRLF.
  * Mutates buf (NUL-terminates fields). Returns 0 or an HTTP status. On 0,
@@ -104,15 +106,20 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req);
 int ok__parse_request_ex(char *buf, size_t len, unsigned port, int writes, ok_request *req);
 int ok__is_write_method(const char *method);
 
+/* ok__head_ex flags. */
+#define OK_HEAD_WRITES 1         /* a 405 Allow lists the write methods */
+#define OK_HEAD_HTML_ISOLATION 2 /* text/html replies get CSP + COOP unless set */
+
 /* Serialize the status line and headers. `meta` (NULL for host replies)
- * adds a handler's Cache-Control policy, ETag and X- lines and its body
+ * adds a handler's Cache-Control policy, ETag and ok_res_header lines and its body
  * kind (file: Content-Length from the range, Accept-Ranges, Content-Range;
  * event stream: no Content-Length); 204/304 get no Content-Type or
  * Content-Length, an empty mime no Content-Type. Returns length or 0 if no
- * fit. ok__head_ex: `allow_write` lists the write methods in a 405 Allow. */
+ * fit. ok__head_ex takes OK_HEAD_* flags; a handler's own Allow line replaces
+ * the host's 405 Allow. */
 size_t ok__head(char *dst, size_t cap, int status, const char *mime,
                 size_t body_len, const ok_response *meta);
 size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime,
-                   size_t body_len, const ok_response *meta, int allow_write);
+                   size_t body_len, const ok_response *meta, int flags);
 
 #endif

@@ -1,4 +1,4 @@
-# OkCore host (v0.2.0)
+# OkCore host (v0.3.0)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
@@ -9,8 +9,8 @@ the threads live in libc itself) and runs on Linux; the code is written to work 
 macOS too.
 
 This is a local development host. It is **not** a production web server: there is
-no TLS, no auth and no keep-alive. Request bodies and write methods are refused
-unless the app opts in with `cfg.write_handler` (see
+no TLS, no auth and no keep-alive. Request bodies, write methods and `OPTIONS` are
+refused unless the app opts in with `cfg.write_handler` (see
 [Transport](#transport-uploads-downloads-and-event-streams-opt-in)).
 
 ## Build contract
@@ -24,7 +24,8 @@ build/ok-embed /index.html=examples/hello/index.html /app.js=examples/hello/app.
                /app.css=examples/hello/app.css /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js \
                > build/assets.h
 examples/hello/main.c (+ build/assets.h) + libokcore.a -> build/hello
-tests/test_host.c, tests/test_workers.c, tests/test_http_api.c, tests/test_transfer.c
+tests/test_host.c, tests/test_workers.c, tests/test_http_api.c, tests/test_transfer.c,
+tests/test_compat.c
                    + libokcore.a -> test binaries
 sh tests/test_hello.sh build/hello      # needs curl (CURL=path overrides)
 ```
@@ -61,18 +62,18 @@ int main(void) {
 
 | Function | Notes |
 |---|---|
-| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.2.0"` |
+| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.3.0"` |
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port`. NULL + `errno` (`EINVAL`, `EADDRINUSE`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_run(app)` | One poll loop thread (plus `cfg.workers` handler threads, started here and joined before it returns). 0 after a graceful stop, -1 + `errno` on a fatal error (including `pthread_create` failure). Run it once. |
 | `ok_app_stop(app)` | Async-signal-safe and thread-safe: it only writes one byte to the app's self-pipe (no shared flag). Works from a handler, a signal handler, another thread, or before `run`. `app` must not be freed while a call is in progress. |
 | `ok_app_stop_on_signals(app)` | SIGINT/SIGTERM → stop. One app per process (`EBUSY`); `ok_app_free` restores the old handlers. |
 | `ok_app_free(app)` | Not while `run` is active. |
-| `ok_req_method/path/query(req)` | `"GET"`/`"HEAD"` (or the write method in `write_handler`); raw path; raw query or `""`. |
+| `ok_req_method/path/query(req)` | `"GET"`/`"HEAD"` (or the write method / `"OPTIONS"` in `write_handler`); raw path; raw query or `""`. |
 | `ok_req_body_fd(req)` / `ok_req_body_size(req)` | Complete request body of a write request as a borrowed, rewindable, unlinked regular fd (-1 if empty); its exact size. See [Transport](#transport-uploads-downloads-and-event-streams-opt-in). |
 | `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`) of keys (any length) and values, strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
 | `ok_req_header(req, name, out, cap)` | Request header value, see [Consumer headers and caching](#consumer-headers-and-caching). |
-| `ok_res_cache(res, etag, immutable)` / `ok_res_not_modified(res, etag)` / `ok_res_header(res, name, value)` | ETag, cache policy, 304 and `X-` reply headers, see the same section. |
+| `ok_res_cache(res, etag, immutable)` / `ok_res_not_modified(res, etag)` / `ok_res_header(res, name, value)` | ETag, cache policy, 304 and `X-` / allowlisted standard reply headers, see the same section. |
 | `ok_res_json(res, status, fields, n)` | Flat object of typed fields: `OK_JSON_STR`, `OK_JSON_NUM` (long long), `OK_JSON_BOOLEAN`, `OK_JSON_NIL`. |
 | `ok_res_error(res, status, msg)` | `{"error":msg}`. |
 | `ok_res_bytes(res, status, mime, data, len)` | Copies the body (≤ `OK_MAX_BYTES` = 2 MiB, else `ENOSPC`) and the mime (printable ASCII, < 128 bytes). Bodies ≤ `OK_MAX_BODY` are stored inline as before; larger ones get a heap copy owned by the host (see below). |
@@ -98,7 +99,9 @@ Config (`ok_config`): `port` (0 = ephemeral, ≤ 65535), `routes`/`route_count`,
 `workers` (0 = inline, default; 1..`OK_MAX_WORKERS` = 16 handler threads),
 `fallback` (NULL = 404), `write_handler` (NULL = writes refused as before) and
 `max_upload` (0 → `OK_DEFAULT_MAX_UPLOAD` = 32 MiB, ≤ `OK_MAX_UPLOAD` = 1 GiB,
-else `EINVAL`; only used with `write_handler`). New fields are appended at the end,
+else `EINVAL`; only used with `write_handler`) and `html_isolation` (0 = off,
+default; 1 = CSP + COOP on HTML replies, see [HTML isolation](#html-isolation-opt-in);
+other values `EINVAL`). New fields are appended at the end,
 so a zero-initialised 0.1 config keeps the 0.1 behaviour. Route and asset
 paths must start with `/` and contain only visible ASCII, without `?` or `#`. They
 must also be unique. Asset `data` may be NULL only when `size` is 0.
@@ -167,17 +170,22 @@ carrying its own copy of the request headers) + 16 MiB (heap bodies).
 
 Everything in this section is opt-in. With `write_handler == NULL` the host
 behaves exactly as before: only GET/HEAD, `405` + `Allow: GET, HEAD` for other
-methods, `400` for any body. GET/HEAD dispatch (routes, assets, fallback, HEAD)
+methods (including `OPTIONS`), `400` for any body. GET/HEAD dispatch (routes, assets, fallback, HEAD)
 is unchanged in both modes; bodies on GET/HEAD are always `400`.
 
 ### Write methods and request bodies
 
-With `cfg.write_handler` set, `POST`, `PUT`, `PATCH`, `DELETE` and the WebDAV
-methods `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK` on
-**any path** go to that one handler (never to routes, assets or the fallback; it
-validates the raw path itself, like the fallback). Method names are
-case-sensitive; anything else (`OPTIONS`, `TRACE`, …) is `405` with an `Allow`
-that lists GET, HEAD and the write methods.
+With `cfg.write_handler` set, `POST`, `PUT`, `PATCH`, `DELETE`, the WebDAV
+methods `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`, and
+`OPTIONS` on **any path** go to that one handler (never to routes, assets or the
+fallback; it validates the raw path itself, like the fallback). `OPTIONS` follows
+exactly the same rules as the write methods below (origin-form path only, so
+`OPTIONS *` is `400`; a cross-site `Origin`/`Sec-Fetch-Site` is `403`, so CORS
+preflights never reach it). The handler answers it itself, typically
+`ok_res_empty(res, 200)` + `ok_res_header(res, "DAV", "1, 2")` +
+`ok_res_header(res, "Allow", "…")`. Method names are case-sensitive; anything else
+(`TRACE`, `post`, …) is `405` with an `Allow` that lists GET, HEAD, the write
+methods and `OPTIONS`.
 
 Before the handler runs, the host checks, in order:
 
@@ -358,9 +366,9 @@ completion and disconnects cannot leak it. Error replies the host makes itself
 * ETag values are passed **without quotes**: 1..`OK_MAX_ETAG` (96) bytes of
   `[A-Za-z0-9._~:+/=-]`, sent as a strong `ETag: "value"`. Anything else is `EINVAL`.
   This fits OkPhotos tags `t-<64 chars>-<int64>` (at most 87 bytes). The reply head
-  buffer (1280 bytes) is checked at compile time against the worst case: longest
+  buffer (1536 bytes) is checked at compile time against the worst case: longest
   status line, a 200-byte Content-Type, 20-digit length, immutable policy, a
-  96-byte ETag, base headers, `Allow` and a full 384-byte extras block (≈1 KiB).
+  96-byte ETag, base headers, `Allow`, CSP + COOP and a full 384-byte extras block.
 * **`int ok_res_cache(res, etag, immutable)`**: only after a successful body setter
   with status 200 (else `EINVAL`). `etag` may be NULL (no ETag). `immutable` = 1
   sends `Cache-Control: private, max-age=31536000, immutable`; 0 keeps
@@ -372,13 +380,24 @@ completion and disconnects cannot leak it. Error replies the host makes itself
   the connection still closes after it. It clears earlier `X-` lines and
   `ok_res_cache` afterwards fails (not 200). `etag` is required.
 * **`int ok_res_header(res, name, value)`**: only after a body setter or
-  `ok_res_not_modified` (`EINVAL` before). `name` is `X-` followed by
+  `ok_res_not_modified` (`EINVAL` before). `name` is either `X-` followed by
   `[A-Za-z0-9-]+`, at most 64 bytes, and not `X-Content-Type-Options` (a host
-  header); `value` is 1..128 printable ASCII bytes without leading or trailing space.
-  `EINVAL` otherwise, `EEXIST` if that name (case-insensitive) is already set,
-  `ENOSPC` beyond `OK_MAX_RES_HEADERS` (4) lines or 384 bytes of lines. Lines are
-  sent after the host headers, in call order. Host headers (`Content-Type`,
-  `Cache-Control`, `Connection`, …) can never be set or overridden.
+  header), or exactly one of the standard headers `DAV`, `Allow`, `Last-Modified`,
+  `Content-Location`, `Location`, `Lock-Token`, `Retry-After`, `ETag`,
+  `Content-Disposition` (matched case-insensitively, sent in that spelling).
+  `value` is 1..128 printable ASCII bytes (no CR, LF, tab or other controls)
+  without leading or trailing space; an `ETag` value must be a quoted entity-tag
+  (`"r42"` or `W/"r42"`). `EINVAL` otherwise, `EEXIST` if that name
+  (case-insensitive) is already set, `ENOSPC` beyond `OK_MAX_RES_HEADERS` (4) lines
+  or 384 bytes of lines (standard and `X-` lines share both limits). Lines are
+  sent after the host headers, in call order. Framing and host headers
+  (`Content-Length`, `Transfer-Encoding`, `Content-Type`, `Content-Range`,
+  `Cache-Control`, `Connection`, `Set-Cookie`, …) can never be set or overridden.
+  Conflicts are refused rather than merged: `ETag` is `EEXIST` after
+  `ok_res_cache(res, tag, …)` or `ok_res_not_modified` (they already send one),
+  and `ok_res_cache` with a non-NULL tag is `EEXIST` after an `ETag` line
+  (`ok_res_cache(res, NULL, 1)` still sets the immutable policy). A handler's own
+  `Allow` on a 405 replaces the host's `Allow` line, so there is only ever one.
 
 ```c
 static int photo(const ok_request *req, ok_response *res, void *user) {
@@ -389,6 +408,40 @@ static int photo(const ok_request *req, ok_response *res, void *user) {
     if (ok_res_bytes(res, 200, "image/jpeg", data, len) != 0) return -1;
     return ok_res_cache(res, "r42", 1) || ok_res_header(res, "X-OKPhotos-Rev", "42");
 }
+
+static int dav(const ok_request *req, ok_response *res, void *user) {  /* cfg.write_handler */
+    if (strcmp(ok_req_method(req), "OPTIONS") == 0)
+        return ok_res_empty(res, 200) || ok_res_header(res, "DAV", "1, 2") ||
+               ok_res_header(res, "Allow", "GET, HEAD, OPTIONS, PROPFIND, PUT, DELETE");
+    if (strcmp(ok_req_method(req), "PUT") == 0)  /* after storing the body */
+        return ok_res_empty(res, 201) || ok_res_header(res, "Location", ok_req_path(req)) ||
+               ok_res_header(res, "ETag", "\"v7\"");
+    return ok_res_error(res, 405, "method not allowed") ||
+           ok_res_header(res, "Allow", "GET, HEAD, OPTIONS, PROPFIND, PUT, DELETE");
+}
+```
+
+### HTML isolation (opt-in)
+
+`cfg.html_isolation = 1` adds two headers to every reply whose `Content-Type` is
+`text/html` (any case, with or without parameters) — embedded assets and
+handler replies alike, GET and HEAD:
+
+```
+Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
+Cross-Origin-Opener-Policy: same-origin
+```
+
+Each is added only if the reply does not already carry it (`ok_res_header` cannot
+set either today, so in practice both are always added). Other types, 204/304 and
+host error replies are unchanged. The policy blocks inline `<script>`/`<style>`,
+`style=` attributes, `eval` and every cross-origin load, so pages must keep
+scripts and styles in same-origin files (as `examples/hello` does). The default
+(0) sends neither header; values other than 0 and 1 make `ok_app_open` fail with
+`EINVAL`.
+
+```c
+ok_config cfg = { .assets = assets, .asset_count = OK_COUNTOF(assets), .html_isolation = 1 };
 ```
 
 ## HTTP behaviour
@@ -404,7 +457,8 @@ static int photo(const ok_request *req, ok_response *res, void *user) {
 * Every response has `Content-Length`, `Connection: close`, `Cache-Control: no-store`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
   `Cross-Origin-Resource-Policy: same-origin`. JSON is `application/json`. There are
-  no CORS headers. The only exceptions are handler replies that use `ok_res_cache`
+  no CORS headers. With `cfg.html_isolation = 1`, HTML replies also get CSP and
+  COOP (see [HTML isolation](#html-isolation-opt-in)). The only exceptions are handler replies that use `ok_res_cache`
   (private immutable `Cache-Control`, `ETag`) or `ok_res_not_modified` (304 without
   `Content-Type`/`Content-Length`), see above; assets always stay `no-store`.
 * Each connection carries exactly one request. After the response the server
@@ -413,7 +467,7 @@ static int photo(const ok_request *req, ok_response *res, void *user) {
 
 | Condition | Status |
 |---|---|
-| Method other than GET/HEAD (valid token) | 405 + `Allow: GET, HEAD` (with `write_handler`: write methods go to it; others 405 + `Allow` listing them too) |
+| Method other than GET/HEAD (valid token) | 405 + `Allow: GET, HEAD` (with `write_handler`: write methods and `OPTIONS` go to it; others 405 + `Allow` listing them too) |
 | Bad method token, double space, bare CR/LF, NUL, obs-fold, space before `:`, control chars in values, non-origin-form target (`http://…`, `*`), `#` | 400 |
 | Version not exactly `HTTP/1.1` (`HTTP/x.y` → 505, other → 400) | 505 / 400 |
 | Missing or duplicate `Host`, duplicate `Origin` | 400 |
@@ -493,11 +547,11 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * The first stdout line is exactly `http://127.0.0.1:PORT/`, flushed. Nothing else
   goes to stdout. On bind failure it prints a message to stderr and exits 1.
-* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.2.0"}`.
+* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.3.0"}`.
   `name` is form-decoded and must be valid UTF-8 of at most 80 bytes. If it is missing
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
-* `GET /api/status` returns `{"ok":true,"version":"0.2.0"}`.
+* `GET /api/status` returns `{"ok":true,"version":"0.3.0"}`.
 * Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
   and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.
@@ -558,13 +612,14 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     and 304-then-body all back to plain `no-store`; assets unchanged; Origin 403 and
     405 still enforced; 20 overwritten/HEAD 2 MiB cached replies without leaking
     the reply budget.
-* `tests/test_transfer.c` (186 checks, about 10 s; in-process servers, inline and
+* `tests/test_transfer.c` (190 checks, about 10 s; in-process servers, inline and
   with workers; counts `/proc/self/fd` and the spool directory before and after)
   covers the opt-in transport:
   * White-box framing: every duplicate/list/signed/hex/overflowing
     `Content-Length`, CL + TE, `chunked` in any case vs other codings (501),
     `Expect`, `Sec-Fetch-Site`, foreign/`null`/other-port `Origin`, WebDAV verbs
-    only with writes, `OPTIONS`/`TRACE`/lowercase 405, the 0.2 rules with writes
+    only with writes, `OPTIONS` only with writes (403/400 guards), `TRACE`/lowercase
+    405, the 0.2 rules with writes
     off, bodies on GET/HEAD, and the 405 `Allow` lists.
   * White-box setters: `ok_res_empty` heads (204, 201), `ok_res_file`/`ok_res_sse`
     argument checks (pipe, write-only, -1, bad mime, regular file), close-on-exec
@@ -594,6 +649,16 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     its client stalls, idle CPU (< 60 ms over 1.2 s with two open streams), one
     worker still free, the `max_clients / 2` cap (503) and recovery, stop with live
     streams (immediate, producers see `EPIPE`), no fd left after each part.
+* `tests/test_compat.c` (54 checks, < 1 s; in-process servers, inline and with 2
+  workers) covers the consumer compatibility additions: every allowlisted
+  standard name (case, canonical spelling), framing/cache/host/policy names
+  refused, CR/LF/control/129-byte values refused, the unchanged 4-line and
+  384-byte limits, entity-tag syntax and the ETag conflicts with `ok_res_cache` /
+  `ok_res_not_modified`, a handler `Allow` replacing the host one on 405;
+  `OPTIONS`, `PROPFIND` 207, `LOCK`, `MOVE` 201 and 503 `Retry-After` replies
+  through `write_handler`; CSP + COOP on HTML assets, HTML routes and HEAD only
+  with `html_isolation = 1`, never on JS/JSON/404; defaults (`OPTIONS` 405, no
+  CSP/COOP) and `EINVAL` for other `html_isolation` values.
 * `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
   with `$CURL` (default `curl`, always `--noproxy '*'`):
   * The exact first stdout line and the API contract, including UTF-8, escaping, the
@@ -609,14 +674,14 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * GET/HEAD only unless `write_handler` is set; no keep-alive, compression or TLS.
   Request bodies only for write methods, spooled whole before the handler runs (no
-  streaming into the handler, no chunk extensions or trailers, no `OPTIONS`, no
+  streaming into the handler, no chunk extensions or trailers, no `OPTIONS *`, no
   access check before the body is received: an unauthorised client can make the
   host spool up to `max_upload` bytes per connection, on disk, before the handler
   refuses it). Ranges only for `ok_res_file`, one range per request, no
   `If-Range` evaluation and no multipart/byteranges. Event streams are relayed
   verbatim (the host does not validate SSE framing or UTF-8). Responses can only
-  add `X-` headers, so WebDAV replies cannot set `DAV:`, `Location`, `Lock-Token`
-  and the like. ETag/304 exist only for handlers that set them; the host
+  add `X-` headers and the nine allowlisted standard headers (4 lines, 384 bytes,
+  128-byte values). ETag/304 exist only for handlers that set them; the host
   never evaluates `If-None-Match` itself and assets have no ETag. IPv4 loopback only; IPv6 `[::1]` is refused.
 * One request per connection. Without workers, handlers run on the loop thread and
   must be fast and non-blocking. With workers they may block but must bound their own

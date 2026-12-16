@@ -167,6 +167,7 @@ static int config_ok(const ok_config *c)
 {
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
         c->workers > OK_MAX_WORKERS || c->max_upload > OK_MAX_UPLOAD ||
+        (c->html_isolation != 0 && c->html_isolation != 1) ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
         return 0;
     for (size_t i = 0; i < c->route_count; i++) {
@@ -394,16 +395,17 @@ void ok_app_free(ok_app *app)
 static int reply(ok_app *app, conn *c, int status, const char *mime, const void *body,
                  size_t len, int copy, int head_only, const ok_response *meta, long long now)
 {
-    int rc = 0, wr = app->cfg.write_handler != NULL;
+    int rc = 0, hflags = (app->cfg.write_handler ? OK_HEAD_WRITES : 0) |
+                         (app->cfg.html_isolation ? OK_HEAD_HTML_ISOLATION : 0);
     conn_release(app, c);
-    c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, mime, len, meta, wr);
+    c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, mime, len, meta, hflags);
     c->out_off = c->body_off = c->body_len = 0;
     c->body = NULL;
     if (!c->out_len) { /* cannot happen with validated mimes; fail safe */
         status = 500;
         len = 0;
         rc = -1;
-        c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, "text/plain", 0, NULL, wr);
+        c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, "text/plain", 0, NULL, hflags);
     }
     if (!head_only && len) {
         if (copy) {

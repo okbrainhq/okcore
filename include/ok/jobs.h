@@ -62,7 +62,10 @@ long long ok_job_id(ok_job *job);
 /* Render JSON into out[cap] (NUL-terminated). id == 0: {"jobs":[...]} in id
  * order; id > 0: one object
  * {"id":N,"kind":"...","state":"queued|running|done|failed|cancelled",
- *  "done":N,"total":N,"message":"..."}.
+ *  "done":N,"total":N,"message":"...","cancelling":true|false}
+ * ("cancelling" is true once cancellation was requested for a job that is
+ * still running, also by ok_jobs_free; false otherwise, including in every
+ * final state).
  * Returns 0, or -1 with errno EINVAL, ENOENT (unknown/evicted id) or ENOSPC
  * (cap too small; out is set to "" when cap > 0). */
 int ok_jobs_json(ok_jobs *jobs, long long id, char *out, size_t cap);

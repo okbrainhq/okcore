@@ -317,6 +317,7 @@ int ok_res_cache(ok_response *res, const char *etag, int immutable)
         errno = EINVAL;
         return -1;
     }
+    if (etag && ok__extra_has(res->extra, "ETag")) { errno = EEXIST; return -1; }
     res->immutable = immutable;
     if (etag) memcpy(res->etag, etag, strlen(etag) + 1);
     else res->etag[0] = '\0';
@@ -336,32 +337,70 @@ int ok_res_not_modified(ok_response *res, const char *etag)
     return 0;
 }
 
+/* Standard reply headers an app may add besides X-*, sent in this canonical
+ * spelling. None of them frames the body, sets the cache policy or is a host
+ * header (ETag is checked against ok_res_cache / ok_res_not_modified). */
+static const char *const std_headers[] = { "DAV", "Allow", "Last-Modified", "Content-Location",
+                                           "Location", "Lock-Token", "Retry-After", "ETag",
+                                           "Content-Disposition" };
+
+/* entity-tag = [ "W/" ] DQUOTE *etagc DQUOTE, etagc = %x21 / %x23-7E */
+static int entity_tag_ok(const char *v)
+{
+    size_t n;
+    if (v[0] == 'W' && v[1] == '/') v += 2;
+    n = strlen(v);
+    if (n < 2 || v[0] != '"' || v[n - 1] != '"') return 0;
+    for (size_t i = 1; i + 1 < n; i++)
+        if (v[i] == '"' || (unsigned char)v[i] < 0x21 || (unsigned char)v[i] > 0x7E) return 0;
+    return 1;
+}
+
+int ok__extra_has(const char *extra, const char *name)
+{
+    size_t nl = strlen(name);
+    for (const char *l = extra; *l; l = strstr(l, "\r\n") + 2) { /* lines we wrote ourselves */
+        size_t k = 0;
+        while (k < nl && l[k] != ':' && (l[k] | 32) == (name[k] | 32)) k++;
+        if (k == nl && l[k] == ':') return 1;
+    }
+    return 0;
+}
+
 int ok_res_header(ok_response *res, const char *name, const char *value)
 {
     size_t nl, vl, used;
-    const char *l;
-    if (!res || !res->status || !name || !value || (name[0] != 'X' && name[0] != 'x') ||
-        name[1] != '-' || !name[2] || ok__ieq(name, "X-Content-Type-Options")) {
-        errno = EINVAL;
-        return -1;
-    }
-    for (nl = 2; name[nl]; nl++) {
-        int c = (unsigned char)name[nl];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'))
-            break;
+    const char *std = NULL;
+    if (!res || !res->status || !name || !value) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < sizeof std_headers / sizeof std_headers[0] && !std; i++)
+        if (ok__ieq(name, std_headers[i])) std = std_headers[i];
+    if (std) {
+        name = std; /* canonical spelling */
+        nl = strlen(name);
+    } else {
+        if ((name[0] != 'X' && name[0] != 'x') || name[1] != '-' || !name[2] ||
+            ok__ieq(name, "X-Content-Type-Options")) {
+            errno = EINVAL;
+            return -1;
+        }
+        for (nl = 2; name[nl]; nl++) {
+            int c = (unsigned char)name[nl];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'))
+                break;
+        }
     }
     vl = strlen(value);
     if (name[nl] || nl > 64 || vl < 1 || vl > 128 || !ok__header_value_ok(value) ||
-        value[0] == ' ' || value[vl - 1] == ' ') {
+        value[0] == ' ' || value[vl - 1] == ' ' || (std && strcmp(std, "ETag") == 0 && !entity_tag_ok(value))) {
         errno = EINVAL;
         return -1;
     }
-    for (l = res->extra; *l; l = strstr(l, "\r\n") + 2) { /* lines we wrote ourselves */
-        size_t k = 0;
-        while (k < nl && l[k] != ':' && (l[k] | 32) == (name[k] | 32)) k++;
-        if (k == nl && l[k] == ':') { errno = EEXIST; return -1; }
+    /* One line per name; an ETag line never joins ok_res_cache's tag. */
+    if (ok__extra_has(res->extra, name) || (std && strcmp(std, "ETag") == 0 && res->etag[0])) {
+        errno = EEXIST;
+        return -1;
     }
-    used = (size_t)(l - res->extra);
+    used = strlen(res->extra);
     if (res->nextra >= OK_MAX_RES_HEADERS || used + nl + vl + 4 > OK_RES_EXTRA_MAX) {
         errno = ENOSPC;
         return -1;
