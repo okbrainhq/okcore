@@ -659,9 +659,15 @@ static void test_parse_unit(void)
         }
         CHECK("WebDAV verbs: writes only when enabled", all);
     }
-    CHECK("OPTIONS/TRACE/lowercase still 405 with writes",
-          parse_w("OPTIONS / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405 &&
-              parse_w("TRACE / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405 &&
+    CHECK("OPTIONS: write_handler only when enabled",
+          parse_w("OPTIONS / HTTP/1.1\r\n" H "\r\n", 1, &q) == 0 && q.is_write &&
+              parse_w("OPTIONS / HTTP/1.1\r\n" H "\r\n", 0, &q) == 405 &&
+              parse_w("OPTIONS / HTTP/1.1\r\n" H "Content-Length: 1\r\n\r\n", 0, &q) == 400 &&
+              parse_w("OPTIONS / HTTP/1.1\r\n" H "Sec-Fetch-Site: cross-site\r\n\r\n", 1, &q) == 403 &&
+              parse_w("OPTIONS / HTTP/1.1\r\n" H "Origin: http://evil.example\r\n\r\n", 1, &q) == 403 &&
+              parse_w("OPTIONS * HTTP/1.1\r\n" H "\r\n", 1, &q) == 400);
+    CHECK("TRACE/lowercase still 405 with writes",
+          parse_w("TRACE / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405 &&
               parse_w("post / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405);
     CHECK("writes off: 0.2 rules (POST 405, body 400, TE 400)",
           parse_w("POST / HTTP/1.1\r\n" H "\r\n", 0, &q) == 405 &&
@@ -677,7 +683,7 @@ static void test_parse_unit(void)
         CHECK("405 Allow lists write methods only when enabled",
               ok__head_ex(head, sizeof head, 405, "application/json", 2, NULL, 1) &&
                   strstr(head, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, "
-                               "MOVE, LOCK, UNLOCK\r\n") &&
+                               "MOVE, LOCK, UNLOCK, OPTIONS\r\n") &&
                   ok__head_ex(head, sizeof head, 405, "application/json", 2, NULL, 0) &&
                   strstr(head, "\r\nAllow: GET, HEAD\r\n"));
     }
@@ -1041,8 +1047,12 @@ static void test_uploads(unsigned workers)
     CHECK(T("HEAD fast path"), r.status == 200 && r.body_len == 0 && has(&r, "Content-Length: 11"));
     free(r.buf);
     fetch(s.port, "OPTIONS", "/x", NULL, NULL, 0, &r);
-    CHECK(T("OPTIONS 405 + full Allow"), r.status == 405 && has(&r, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, "
-                                                                 "PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n"));
+    CHECK(T("OPTIONS reaches write_handler"), echo_ok(&r, "OPTIONS", "/x", NULL, 0));
+    free(r.buf);
+    fetch(s.port, "TRACE", "/x", NULL, NULL, 0, &r);
+    CHECK(T("TRACE 405 + full Allow"), r.status == 405 && has(&r, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, "
+                                                               "PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, "
+                                                               "OPTIONS\r\n"));
     free(r.buf);
     CHECK(T("clean stop"), srv_stop(&s) == 0);
 #undef T
@@ -1593,6 +1603,9 @@ static void test_disabled(void)
     free(r.buf);
     fetch(s.port, "PROPFIND", "/x", NULL, NULL, 0, &r);
     CHECK("no write_handler: PROPFIND 405", r.status == 405);
+    free(r.buf);
+    fetch(s.port, "OPTIONS", "/x", NULL, NULL, 0, &r);
+    CHECK("no write_handler: OPTIONS 405 + Allow: GET, HEAD", r.status == 405 && has(&r, "\r\nAllow: GET, HEAD\r\n"));
     free(r.buf);
     CHECK("disabled: clean stop", srv_stop(&s) == 0);
     {

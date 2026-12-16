@@ -38,7 +38,7 @@ static int authority_ok(const char *v, const char *port)
 
 /* Methods that reach ok_config.write_handler (RFC 9110 + RFC 4918 WebDAV). */
 static const char *const write_methods[] = { "POST", "PUT", "PATCH", "DELETE", "PROPFIND", "PROPPATCH",
-                                             "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK" };
+                                             "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "OPTIONS" };
 
 int ok__is_write_method(const char *m)
 {
@@ -214,14 +214,21 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
     "Connection: close\r\n"
 #define HEAD_ALLOW "Allow: GET, HEAD\r\n"
 #define HEAD_ALLOW_W \
-    "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n"
+    "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, " \
+    "OPTIONS\r\n"
+/* cfg.html_isolation: same-origin document policy for text/html replies. */
+#define HEAD_CSP                                                                                   \
+    "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'; "           \
+    "form-action 'self'; frame-ancestors 'self'\r\n"
+#define HEAD_COOP "Cross-Origin-Opener-Policy: same-origin\r\n"
 #define HEAD_RANGES "Accept-Ranges: bytes\r\n"
 #define LIT(s) (sizeof(s) - 1)
 _Static_assert(63 /* status line: num[64] */ +
                    LIT("Content-Type: ") + OK_MIME_MAX + LIT("\r\nContent-Length: ") + 20 + 2 +
                    LIT(HEAD_RANGES) + LIT("Content-Range: bytes -/\r\n") + 3 * 20 +
                    LIT(HEAD_IMMUTABLE) + LIT("ETag: \"\"\r\n") + OK_MAX_ETAG + LIT(HEAD_BASE) +
-                   LIT(HEAD_ALLOW_W) + OK_RES_EXTRA_MAX + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
+                   LIT(HEAD_ALLOW_W) + LIT(HEAD_CSP) + LIT(HEAD_COOP) + OK_RES_EXTRA_MAX + 2 +
+                   1 /* NUL */ <= OK_HEAD_MAX,
                "OK_HEAD_MAX too small for the worst-case reply head");
 _Static_assert(LIT("Content-Range: bytes -/\r\n") + 3 * 20 < 96, "Content-Range fits num[96]");
 
@@ -231,9 +238,17 @@ size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body
     return ok__head_ex(dst, cap, status, mime, body_len, meta, 0);
 }
 
-size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t body_len,
-                   const ok_response *meta, int allow_write)
+/* text/html, any case, with or without parameters. */
+static int is_html(const char *mime)
 {
+    const char *r = mime ? iprefix(mime, "text/html") : NULL;
+    return r && (*r == '\0' || *r == ';' || *r == ' ' || *r == '\t');
+}
+
+size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t body_len,
+                   const ok_response *meta, int flags)
+{
+    const char *extra = meta ? meta->extra : "";
     char num[96];
     ok_buf b = { dst, cap, 0 };
     int kind = meta ? meta->kind : OK_RK_BODY;
@@ -268,8 +283,13 @@ size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t b
         ok__puts(&b, "\"\r\n");
     }
     ok__puts(&b, HEAD_BASE);
-    if (status == 405) ok__puts(&b, allow_write ? HEAD_ALLOW_W : HEAD_ALLOW);
-    if (meta) ok__puts(&b, meta->extra);
+    if (status == 405 && !ok__extra_has(extra, "Allow"))
+        ok__puts(&b, flags & OK_HEAD_WRITES ? HEAD_ALLOW_W : HEAD_ALLOW);
+    if ((flags & OK_HEAD_HTML_ISOLATION) && status != 304 && status != 204 && is_html(mime)) {
+        if (!ok__extra_has(extra, "Content-Security-Policy")) ok__puts(&b, HEAD_CSP);
+        if (!ok__extra_has(extra, "Cross-Origin-Opener-Policy")) ok__puts(&b, HEAD_COOP);
+    }
+    ok__puts(&b, extra);
     ok__puts(&b, "\r\n");
     if (b.len >= cap) return 0;
     dst[b.len] = '\0';

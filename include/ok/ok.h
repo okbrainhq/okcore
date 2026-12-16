@@ -1,8 +1,8 @@
 /* OkCore: a tiny local HTTP host for C apps.
  *
  * Scope: GET/HEAD on 127.0.0.1 only, one request per connection, no TLS.
- * Request bodies and write methods are refused unless the app opts in with
- * ok_config.write_handler. See docs/host.md for the full contract.
+ * Request bodies, write methods and OPTIONS are refused unless the app opts
+ * in with ok_config.write_handler. See docs/host.md for the full contract.
  * Requires C11 + POSIX.1-2008 with POSIX threads: compile and link with
  * -pthread (libc only on glibc >= 2.34 and musl; no other libraries).
  */
@@ -73,7 +73,7 @@ typedef struct ok_route {
     ok_handler handler;
 } ok_route;
 
-const char *ok_req_method(const ok_request *req); /* "GET"/"HEAD", or a write method */
+const char *ok_req_method(const ok_request *req); /* "GET"/"HEAD", or a write_handler method */
 const char *ok_req_path(const ok_request *req);   /* raw path, no query */
 const char *ok_req_query(const ok_request *req);  /* raw query or "" */
 
@@ -197,7 +197,8 @@ int ok_res_sse(ok_response *res, int read_fd); /* EINVAL: not a readable pipe/st
 /* After a successful 200 body setter or a 200/206 ok_res_file: add ETag
  * (etag may be NULL for none) and, if immutable == 1, the IMMUTABLE policy;
  * immutable == 0 keeps no-store. EINVAL: no such body yet (including
- * ok_res_sse), bad etag, immutable not 0/1. */
+ * ok_res_sse), bad etag, immutable not 0/1. EEXIST: etag given but an ETag
+ * line was added with ok_res_header. */
 int ok_res_cache(ok_response *res, const char *etag, int immutable);
 
 /* Replace the response with 304 Not Modified: ETag "etag" + IMMUTABLE, no
@@ -206,11 +207,16 @@ int ok_res_cache(ok_response *res, const char *etag, int immutable);
 int ok_res_not_modified(ok_response *res, const char *etag);
 
 /* After a body setter or ok_res_not_modified: add "name: value". name is
- * "X-" + [A-Za-z0-9-]+ (<= 64 bytes, not X-Content-Type-Options); value is
- * 1..128 printable ASCII bytes without leading/trailing space. EINVAL for
- * those, EEXIST if the name (case-insensitive) is already set, ENOSPC past
- * OK_MAX_RES_HEADERS lines or 384 bytes of lines. Host error replies never
- * carry them. */
+ * "X-" + [A-Za-z0-9-]+ (<= 64 bytes, not X-Content-Type-Options), or one of
+ * DAV, Allow, Last-Modified, Content-Location, Location, Lock-Token,
+ * Retry-After, ETag, Content-Disposition (any case; sent in that spelling).
+ * value is 1..128 printable ASCII bytes without leading/trailing space (an
+ * ETag value must be a quoted entity-tag, optionally W/). EINVAL for those,
+ * EEXIST if the name (case-insensitive) is already set, or for ETag when
+ * ok_res_cache / ok_res_not_modified set a tag (ok_res_cache with a tag after
+ * an ETag line is EEXIST too), ENOSPC past OK_MAX_RES_HEADERS lines or 384
+ * bytes of lines. A handler's Allow replaces the host's 405 Allow. Host error
+ * replies never carry them. */
 int ok_res_header(ok_response *res, const char *name, const char *value);
 
 /* ---- App / host ------------------------------------------------------- */
@@ -233,12 +239,21 @@ typedef struct ok_config {
                                    validate the raw path itself) */
     ok_handler write_handler;   /* NULL = writes refused exactly as in 0.2 (405,
                                    bodies 400). Else POST, PUT, PATCH, DELETE,
-                                   PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK
-                                   and UNLOCK on any path go to this handler only,
-                                   after the whole body has been received */
+                                   PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK,
+                                   UNLOCK and OPTIONS on any path go to this
+                                   handler only, after the whole body has been
+                                   received */
     size_t max_upload;          /* request body cap with write_handler: 0 =
                                    OK_DEFAULT_MAX_UPLOAD, max OK_MAX_UPLOAD;
                                    larger bodies get 413 */
+    int html_isolation;         /* 0 = off (default). 1 = every text/html reply
+                                   (assets and handlers) also gets
+                                   Content-Security-Policy: default-src 'self';
+                                   object-src 'none'; base-uri 'self';
+                                   form-action 'self'; frame-ancestors 'self'
+                                   and Cross-Origin-Opener-Policy: same-origin,
+                                   each unless already present. Other values:
+                                   EINVAL */
 } ok_config;
 
 typedef struct ok_app ok_app;

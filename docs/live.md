@@ -8,8 +8,8 @@ No mutable module-level state is stored: callers own streams, job arrays, header
 
 | Endpoint | Contract |
 | --- | --- |
-| `GET /api/events` | SSE (`text/event-stream`) emitting `ready` and `job` events with SSE `id` and JSON `data`. |
-| `GET /api/jobs` | `{ "jobs": [{ "id", "kind", "state", "done", "total", "message" }] }` with states `queued`, `running`, `done`, `failed`, `cancelled`. |
+| `GET /api/events` | SSE (`text/event-stream`) emitting `ready` and `job` events with SSE `id` and JSON `data` (a `job` event's data is the same job object, including `cancelling`). |
+| `GET /api/jobs` | `{ "jobs": [{ "id", "kind", "state", "done", "total", "message", "cancelling" }] }` (the `ok_jobs_json` shape of OkCore 0.3.0, see [jobs.md](jobs.md)) with states `queued`, `running`, `done`, `failed`, `cancelled`; `cancelling` is `true` once cancellation of a still-`running` job was requested, else `false` (including every final state). A `running` job with `cancelling: true` shows a busy, disabled Cancel. |
 | `POST /api/jobs/{id}/cancel` | Cancels an active job. Optional admin header is chosen and passed by the calling app via `options.headers`. |
 
 ## Exports (`web/live.js`)
