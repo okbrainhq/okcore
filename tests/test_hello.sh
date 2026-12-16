@@ -90,7 +90,7 @@ else
 fi
 
 # ---------------------------------------------------------------- API
-V='"version":"0.1.0"'
+V='"version":"0.2.0"'
 expect "status" 200 "{\"ok\":true,$V}" /api/status
 has_header 'Content-Type: application/json' && ok "status content-type" || no "status content-type"
 has_header 'Connection: close' && ok "connection: close" || no "connection: close"

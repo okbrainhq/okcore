@@ -91,7 +91,7 @@ sdk_makefile() { cat <<'EOF'
 #   make | make run [PORT=N] | make verify | make fetch DEST=/abs/dir | make clean
 # lib/ and bin/ are native to HOST; HOST_CHECK=0 skips that check.
 CFLAGS   ?= -O2
-OK_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude -Ibuild -Wall -Wextra -Wpedantic
+OK_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic
 EX        = examples/hello
 ASSETS    = /index.html=$(EX)/index.html /app.js=$(EX)/app.js /app.css=$(EX)/app.css \
             /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js

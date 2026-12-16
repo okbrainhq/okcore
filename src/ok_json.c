@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 const char *ok_version(void) { return OK_VERSION; }
@@ -161,12 +162,49 @@ int ok__header_value_ok(const char *s)
     return 1;
 }
 
+int ok__budget_take(ok_budget *b, size_t n)
+{
+    int rc = 0;
+    if (!b) return 0;
+    pthread_mutex_lock(&b->mu);
+    if (n > b->cap - b->used) rc = -1;
+    else b->used += n;
+    pthread_mutex_unlock(&b->mu);
+    return rc;
+}
+
+void ok__budget_give(ok_budget *b, size_t n)
+{
+    if (!b || !n) return;
+    pthread_mutex_lock(&b->mu);
+    b->used -= n;
+    pthread_mutex_unlock(&b->mu);
+}
+
+/* Drop the owned heap body, if any (budget returned). */
+static void drop_heap(ok_response *res)
+{
+    if (!res->heap) return;
+    free(res->heap);
+    ok__budget_give(res->budget, res->len);
+    res->heap = NULL;
+}
+
+void ok__res_reset(ok_response *res)
+{
+    drop_heap(res);
+    res->status = 0;
+    res->overload = 0;
+    res->len = 0;
+}
+
 int ok_res_json(ok_response *res, int status, const ok_json_field *fields, size_t count)
 {
     size_t n;
     char tmp[OK_MAX_BODY + 1];
     if (!res || !ok__status_ok(status)) { errno = EINVAL; return -1; }
     if (ok_json_write(tmp, sizeof tmp, fields, count, &n) != 0) return -1;
+    drop_heap(res);
     memcpy(res->body, tmp, n);
     res->len = n;
     res->status = status;
@@ -180,17 +218,40 @@ int ok_res_error(ok_response *res, int status, const char *message)
     return ok_res_json(res, status, f, 1);
 }
 
+/* Small bodies live in res->body. Larger ones get a fresh heap copy that is
+ * reserved in the app budget first; the old body is dropped only after the
+ * new one is complete, so `data` may even point into the current body. */
 int ok_res_bytes(ok_response *res, int status, const char *mime, const void *data, size_t len)
 {
+    char *heap = NULL;
+    size_t mlen;
     if (!res || !ok__status_ok(status) || !ok__header_value_ok(mime) ||
-        strlen(mime) >= sizeof res->mime || (len && !data)) {
+        (mlen = strlen(mime)) >= sizeof res->mime || (len && !data)) {
         errno = EINVAL;
         return -1;
     }
-    if (len > OK_MAX_BODY) { errno = ENOSPC; return -1; }
-    if (len) memmove(res->body, data, len);
+    if (len > OK_MAX_BYTES) { errno = ENOSPC; return -1; }
+    if (len > OK_MAX_BODY) {
+        if (ok__budget_take(res->budget, len) != 0) {
+            res->overload = 1;
+            errno = ENOBUFS;
+            return -1;
+        }
+        if (!(heap = malloc(len))) {
+            ok__budget_give(res->budget, len);
+            res->overload = 1;
+            errno = ENOMEM;
+            return -1;
+        }
+        memcpy(heap, data, len);
+        drop_heap(res);
+        res->heap = heap;
+    } else {
+        if (len) memmove(res->body, data, len);
+        drop_heap(res);
+    }
     res->len = len;
     res->status = status;
-    memcpy(res->mime, mime, strlen(mime) + 1);
+    memcpy(res->mime, mime, mlen + 1);
     return 0;
 }

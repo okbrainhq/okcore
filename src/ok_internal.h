@@ -4,6 +4,18 @@
 
 #include <ok/ok.h>
 
+#include <pthread.h>
+
+/* Byte budget shared by all heap response bodies of one app
+ * (OK_MAX_REPLY_MEMORY). Thread-safe; NULL means unlimited (tests). */
+typedef struct ok_budget {
+    pthread_mutex_t mu;
+    size_t used, cap;
+} ok_budget;
+
+int ok__budget_take(ok_budget *b, size_t n); /* 0, or -1 if over cap */
+void ok__budget_give(ok_budget *b, size_t n);
+
 struct ok_request {
     const char *method;
     const char *path;
@@ -13,10 +25,16 @@ struct ok_request {
 
 struct ok_response {
     int status;            /* 0 = not set */
+    int overload;          /* a setter failed with ENOBUFS/ENOMEM -> 503 */
     char mime[128];        /* validated Content-Type */
     size_t len;
+    char *heap;            /* owned body of len bytes when len > OK_MAX_BODY */
+    ok_budget *budget;     /* heap is accounted here */
     char body[OK_MAX_BODY];
 };
+
+/* Free res->heap (returning its budget) and clear the response. */
+void ok__res_reset(ok_response *res);
 
 /* Bounded string builder; `overflow` latches once cap is exceeded. */
 typedef struct ok_buf {
