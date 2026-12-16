@@ -1,7 +1,10 @@
 # OkCore
 
-A small C11 core library (`libokcore.a`) with an embedded web UI toolkit,
-an asset embedder (`ok-embed`) and a `hello` example server.
+A small C11 core library (`libokcore.a`, version 0.2.0 = `OK_VERSION`) with an
+embedded web UI toolkit, an asset embedder (`ok-embed`) and a `hello` example
+server. 0.2 adds optional handler worker threads (`workers` 0..16, 64-job queue)
+and bounded large responses (inline ≤ 16 KiB, heap copy ≤ 2 MiB); see
+[docs/host.md](docs/host.md).
 
 ## Quick start
 
@@ -34,11 +37,13 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 | `examples/hello/` | example server (`main.c`) and its UI |
 | `tests/` | unit, HTTP, web and tooling tests |
 | `tools/*.sh` | test selection (`check.sh`) and SDK helper (`sdk.sh`) |
+| `tools/ok-compare.mjs` | optional loopback C vs Go HTTP comparison tool (Node, also in SDK `bin/`) |
 
 ## Docs
 
 - [docs/build.md](docs/build.md) — build, test selection and SDK details
 - [docs/host.md](docs/host.md) — C host API
 - [docs/web.md](docs/web.md) — web toolkit
+- [docs/compare.md](docs/compare.md) — optional `ok-compare.mjs` tool
 
 License: MIT (see `LICENSE`).

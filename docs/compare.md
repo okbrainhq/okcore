@@ -10,11 +10,17 @@ staged in the SDK at `<SDK>/bin/ok-compare.mjs`) using Node built-ins only
 node <SDK>/bin/ok-compare.mjs \
   --c PORT --go PORT --paths FILE \
   [--rounds 6] [--requests 100] [--concurrency 1,4] \
-  [--ignore-keys used_bytes,free_bytes,available_bytes]
+  [--ignore-keys used_bytes,free_bytes,available_bytes] [--disk-admin]
 ```
 
 Optional bounds: `--timeout-ms 5000` (`50..60000`), `--max-bytes 16777216`
 (`1..67108864`), `--max-total-ms 300000` (`500..3600000`).
+
+`--disk-admin` (boolean, off by default; set by OkDisk's comparison script):
+sends the fixed header `X-OKDisk-Admin: 1` on **every** request (preflight,
+warmup, timed) to **both** loopback servers; reported as `workload.disk_admin`.
+It takes no value (`--disk-admin=…` is rejected) and there is no option for
+arbitrary headers.
 
 ### Validation
 
