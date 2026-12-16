@@ -53,6 +53,13 @@ cancelled. A nonzero return is `cancelled` if cancellation was requested and
 `failed` otherwise. Cancelling the same job twice returns 0 both times while it is
 unfinished.
 
+Every job object carries `"cancelling"`: `true` once cancellation was requested
+for a job that is still `running` (also set for running jobs by
+`ok_jobs_free`), `false` otherwise, including in every final state. The cancel
+call publishes the `"cancelling":true` event immediately, without waiting for
+the progress throttle, so a UI can show the request was accepted while `fn`
+winds down. A repeated cancel publishes nothing new.
+
 ## Bounds
 
 - `workers` is 1–64 threads, plus one heartbeat thread.
@@ -63,14 +70,18 @@ unfinished.
   at most `2 × capacity` job records (about 450 B each).
 - Progress messages are cut to 255 bytes on a UTF-8 boundary. Invalid
   UTF-8 bytes become `?`.
-- There are at most 16 subscribers. Each frame is at most 4096 bytes
+- There are at most 16 subscribers. When all 16 slots are taken,
+  `ok_jobs_subscribe` first polls the write ends and frees slots whose reader
+  has closed its end (`POLLERR`), so disconnected clients never hold slots
+  until the next write or heartbeat. Live readers, including slow ones, keep
+  their slots and the call fails with `EAGAIN`. Each frame is at most 4096 bytes
   (`PIPE_BUF`), so each pipe write is atomic and the stream never holds a torn
   frame. Per-subscriber buffering is the kernel pipe (64 KiB by default on Linux).
 
 ## JSON
 
 ```
-{"id":3,"kind":"export","state":"running","done":4,"total":10,"message":"page 4"}
+{"id":3,"kind":"export","state":"running","done":4,"total":10,"message":"page 4","cancelling":false}
 {"jobs":[ ...objects in id order... ]}            // ok_jobs_json(m, 0, ...)
 ```
 
@@ -100,8 +111,14 @@ data: {"id":2,"kind":"export","state":"done",...}
 - `job` events are published automatically on submit, start, progress and
   finish, and they carry the full object. A client can apply them
   idempotently: on `ready`, fetch `ok_jobs_json(m, 0)` once, then apply events.
-  Progress events are throttled to one every 100 ms per job, except when
-  `done == total`. The final state event always carries the last values.
+  Progress events are throttled to at most one every 100 ms per job, except
+  when `done == total`. An update inside that gap is not lost: the job is
+  marked dirty and the heartbeat thread, which doubles as the flush timer,
+  publishes its latest values once the gap has elapsed (any other event for
+  the job delivers them sooner). Bursts are coalesced, so the rate bound holds,
+  and the dirty list only ever holds running jobs (at most `workers`). The
+  final state event always carries the last values. Cancel events are not
+  throttled.
 - `: heartbeat` comments are sent every 15 s. They keep proxies open and detect
   readers that have gone away.
 - Writes are non-blocking. A subscriber whose reader closed its end (`EPIPE`)
@@ -122,9 +139,9 @@ there are at most 16 subscribers.
 
 ## Tests
 
-`tests/test_jobs.c` includes `src/jobs.c` directly. This lets it shorten the
-heartbeat, turn off progress throttling and inject failures into allocation,
-thread creation and `pipe`. It builds on its own:
+`tests/test_jobs.c` includes `src/jobs.c` directly. This lets it set the
+heartbeat and progress throttle per test (both are runtime variables there)
+and inject failures into allocation, thread creation and `pipe`. It builds on its own:
 
 ```
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -g tests/test_jobs.c -o /tmp/test_jobs
@@ -144,7 +161,14 @@ It covers:
 - **Events**: `ready` first, event order, monotonic ids and heartbeat. It checks
   the subscriber cap, readers that closed their end (no `SIGPIPE` death or
   pending signal, including disposal by heartbeat alone), slow consumers (whole
-  frames, then EOF) and pipe failure.
+  frames, then EOF) and pipe failure. With the heartbeat parked, `subscribe`
+  reclaims closed readers' slots on its own while live readers keep theirs.
+- **Throttle and cancelling**: with a 100 ms throttle and no heartbeat, a burst
+  followed by silence still delivers its trailing values (not before the gap),
+  coalesced updates are skipped, a 40-update run stays within the rate bound,
+  and nothing is sent twice. Cancelling a running job publishes
+  `"cancelling":true` at once even with a throttle that would never fire, the
+  JSON shows it, and the final state resets it.
 - **Stress and rollback**: a run with 4 submitters, a canceller, a JSON and
   publish poller and a streaming reader. It also checks rollback when
   allocation or thread creation fails.
@@ -153,9 +177,8 @@ It covers:
 
 - There is no job priority or timeout, and running jobs cannot be forcibly
   stopped.
-- Throttled progress events are dropped, not delayed. If a job updates within
-  100 ms of its last event and then goes quiet, listeners see the update only
-  with the next event or with the final state.
+- Throttled progress is delayed by up to 100 ms (plus scheduling), and
+  intermediate values inside one gap are coalesced into the latest one.
 - `publish` does not validate the JSON and rejects CR/LF instead of splitting
   data across lines.
 - The manager does not replay events by `Last-Event-ID`. A client that

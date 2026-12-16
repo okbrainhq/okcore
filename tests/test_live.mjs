@@ -21,9 +21,13 @@ class MockEventSource {
   close() { this.closed = true; }
 }
 
+// Minimal DOM (compare nodes with ===: they are cyclic): real parent links, and (like browsers) detaching a node that
+// holds focus blurs it, so tests can tell in-place updates from re-creation.
 class MockEl {
-  constructor(tag) {
+  constructor(tag, doc = null) {
     this.tagName = tag.toUpperCase();
+    this.ownerDocument = doc;
+    this.parentNode = null;
     this.attrs = new Map();
     this.children = [];
     this.listeners = new Map();
@@ -31,16 +35,36 @@ class MockEl {
     this.disabled = false;
     this.clicked = false;
     this.removed = false;
+    this.detached = 0;
   }
   set innerHTML(_) { throw new Error("innerHTML forbidden"); }
+  get firstChild() { return this.children[0] ?? null; }
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   removeAttribute(k) { this.attrs.delete(k); }
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = [...nodes]; }
+  contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false; }
+  removeChild(n) {
+    const i = this.children.indexOf(n);
+    if (i >= 0) this.children.splice(i, 1);
+    n.parentNode = null;
+    n.detached += 1;
+    const doc = this.ownerDocument;
+    if (doc?.activeElement && n.contains(doc.activeElement)) doc.activeElement = doc.body;
+    return n;
+  }
+  insertBefore(n, ref) {
+    n.parentNode?.removeChild(n);
+    const i = ref ? this.children.indexOf(ref) : -1;
+    if (i < 0) this.children.push(n); else this.children.splice(i, 0, n);
+    n.parentNode = this;
+    return n;
+  }
+  append(...nodes) { for (const n of nodes) this.insertBefore(n, null); }
+  replaceChildren(...nodes) { for (const c of [...this.children]) this.removeChild(c); this.append(...nodes); }
   addEventListener(type, fn) { this.listeners.set(type, fn); }
   click() { this.clicked = true; return this.listeners.get("click")?.(); }
-  remove() { this.removed = true; }
+  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  remove() { this.removed = true; this.parentNode?.removeChild(this); }
   findAll(pred, out = []) {
     if (pred(this)) out.push(this);
     for (const c of this.children) c.findAll?.(pred, out);
@@ -48,7 +72,13 @@ class MockEl {
   }
 }
 
-const makeDoc = () => ({ body: new MockEl("body"), createElement: (tag) => new MockEl(tag) });
+function makeDoc() {
+  const doc = { created: [], activeElement: null };
+  doc.createElement = (tag) => { const n = new MockEl(tag, doc); doc.created.push(n); return n; };
+  doc.body = new MockEl("body", doc);
+  doc.activeElement = doc.body;
+  return doc;
+}
 
 function makeTimers() {
   let id = 0;
@@ -192,8 +222,9 @@ test("uploadFile sends method, headers, body, and surfaces HTTP/abort errors", a
   await assert.rejects(() => live.uploadFile("./api/upload", "x", { fetch: errFetch }), (e) => e.status === 413 && e.message === "Too large");
 });
 
-test("downloadFile sanitizes filename, triggers save, revokes URL, and respects abort", async () => {
+test("downloadFile sanitizes filename, triggers save, defers URL revoke, and respects abort", async () => {
   const doc = makeDoc();
+  const timers = makeTimers();
   const revoked = [];
   const mockURL = { createObjectURL: () => "blob:mock-1", revokeObjectURL: (u) => revoked.push(u) };
   const mockFetch = async () => ({
@@ -208,12 +239,27 @@ test("downloadFile sanitizes filename, triggers save, revokes URL, and respects 
     fetch: mockFetch,
     document: doc,
     URL: mockURL,
+    setTimeout: timers.setTimeout,
   });
   assert.equal(result.filename, "report.txt");
   assert.equal(result.saved, true);
+  const link = doc.created.find((n) => n.tagName === "A");
+  assert.equal(link.clicked, true);
+  assert.equal(link.removed, true);
+  // Not revoked synchronously: the browser fetches the blob URL after click().
+  assert.deepEqual(revoked, []);
+  assert.equal(timers.tasks.size, 1);
+  assert.ok(timers.runNext() > 0);
   assert.deepEqual(revoked, ["blob:mock-1"]);
-  assert.equal(doc.body.children[0].clicked, true);
-  assert.equal(doc.body.children[0].removed, true);
+
+  // A click that throws starts no download: revoke at once, nothing scheduled.
+  const doc2 = makeDoc();
+  const realCreate = doc2.createElement;
+  doc2.createElement = (tag) => Object.assign(realCreate(tag), { click() { throw new Error("blocked"); } });
+  const timers2 = makeTimers();
+  await assert.rejects(() => live.downloadFile("./f", { fetch: mockFetch, document: doc2, URL: mockURL, setTimeout: timers2.setTimeout }), /blocked/);
+  assert.equal(timers2.tasks.size, 0);
+  assert.equal(revoked.length, 2);
 
   const ac = new AbortController();
   const slowFetch = async () => ({
@@ -226,4 +272,91 @@ test("downloadFile sanitizes filename, triggers save, revokes URL, and respects 
     () => live.downloadFile("./api/files/raw", { signal: ac.signal, fetch: slowFetch, document: doc, URL: mockURL }),
     (e) => e.aborted === true,
   );
+});
+
+test("request helpers pass Headers instances and header lists through unchanged", async () => {
+  const seen = [];
+  const mockFetch = async (url, init) => {
+    seen.push(init);
+    if (init.method === "GET" && url.endsWith("/jobs")) return { ok: true, status: 200, text: async () => '{"jobs":[]}' };
+    return { ok: true, status: 200, headers: new Headers({ "content-type": "text/plain" }), text: async () => "", blob: async () => new Blob(["x"]) };
+  };
+  const h = new Headers({ "X-OKDisk-Admin": "secret" });
+  await live.fetchJobs("./api/jobs", { headers: h, fetch: mockFetch });
+  await live.cancelJob("./api/jobs", 7, { headers: h, fetch: mockFetch });
+  await live.uploadFile("./api/upload", "x", { headers: h, fetch: mockFetch });
+  await live.downloadFile("./f.txt", { headers: h, fetch: mockFetch, save: false });
+  assert.equal(seen.length, 4);
+  for (const init of seen) {
+    assert.equal(init.headers, h);
+    assert.equal(new Headers(init.headers).get("x-okdisk-admin"), "secret");
+  }
+  const pairs = [["X-Token", "t"]];
+  await live.fetchJobs("./api/jobs", { headers: pairs, fetch: mockFetch });
+  assert.equal(new Headers(seen.at(-1).headers).get("x-token"), "t");
+  await live.fetchJobs("./api/jobs", { fetch: mockFetch });
+  assert.equal(seen.at(-1).headers, undefined);
+});
+
+test("showJobs updates keyed rows in place so live events keep Cancel focus and busy state", async () => {
+  const doc = makeDoc();
+  const root = doc.createElement("div");
+  doc.body.append(root);
+  let release;
+  const calls = [];
+  const onCancel = (job) => { calls.push(job); return new Promise((_, reject) => { release = reject; }); };
+  const job = (over) => ({ id: 5, kind: "scan", state: "running", done: 1, total: 10, message: "a", ...over });
+
+  live.showJobs(root, [job()], onCancel, { document: doc });
+  const li = root.findAll((n) => n.tagName === "LI")[0];
+  const btn = li.findAll((n) => n.tagName === "BUTTON")[0];
+  assert.equal(li.getAttribute("data-ok-job-id"), "5");
+  btn.focus();
+  const clicking = btn.click(); // onCancel pending: button busy
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.getAttribute("aria-busy"), "true");
+
+  // Progress event plus a new job listed first: same nodes, nothing detached.
+  live.showJobs(root, [job({ id: 4, kind: "new", state: "queued", done: 0, total: 0, message: "" }), job({ done: 2, message: "b" })], onCancel, { document: doc });
+  const items = root.findAll((n) => n.tagName === "LI");
+  assert.deepEqual(items.map((n) => n.getAttribute("data-ok-job-id")), ["4", "5"]);
+  assert.ok(items[1] === li, "row reused, not re-created");
+  assert.equal(li.detached, 0);
+  assert.ok(li.findAll((n) => n.tagName === "BUTTON")[0] === btn, "Cancel button reused");
+  assert.ok(doc.activeElement === btn, "focus survives the live update");
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.getAttribute("aria-busy"), "true");
+  assert.equal(li.findAll((n) => n.tagName === "PROGRESS")[0].getAttribute("value"), "2");
+  assert.equal(li.findAll((n) => n.getAttribute("class") === "ok-job-message")[0].textContent, "b");
+  await btn.click(); // a second click while busy is ignored
+  assert.equal(calls.length, 1);
+
+  // Server confirms cancelling: stays busy even if the request then fails.
+  live.showJobs(root, [job({ done: 3, cancelling: true })], onCancel, { document: doc });
+  assert.equal(li.getAttribute("data-ok-job-cancelling"), "true");
+  assert.ok(li.findAll((n) => n.textContent === "cancelling").length === 1);
+  release(new Error("network"));
+  await clicking;
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.getAttribute("aria-busy"), "true");
+  assert.equal(calls[0].id, 5);
+
+  // Failed request without server-side cancelling re-enables, focus intact.
+  live.showJobs(root, [job({ done: 4 })], onCancel, { document: doc });
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.getAttribute("aria-busy"), null);
+  assert.ok(doc.activeElement === btn, "focus kept after re-enable");
+  btn.click();
+  assert.equal(calls.at(-1).done, 4, "onCancel receives the latest job object");
+
+  // Finished: the focused Cancel goes away, focus moves to its row.
+  live.showJobs(root, [job({ state: "cancelled", done: 4 })], onCancel, { document: doc });
+  assert.equal(li.findAll((n) => n.tagName === "BUTTON").length, 0);
+  assert.ok(doc.activeElement === li, "focus handed to the row");
+  assert.equal(li.getAttribute("tabindex"), "-1");
+  assert.equal(li.getAttribute("data-ok-job-cancelling"), null);
+
+  live.showJobs(root, [], onCancel, { document: doc });
+  assert.equal(root.children.length, 1);
+  assert.equal(root.children[0].getAttribute("role"), "status");
 });
