@@ -1,7 +1,8 @@
 #!/bin/sh
 # Self-test for the build/check/SDK tooling (Makefile, tools/check.sh,
 # tools/sdk.sh). Copies them into a disposable stub project outside the repo
-# (no git, fake node/curl) and proves selective runs, caching and the SDK.
+# (no git, fake node/curl) and proves selective runs, caching, content-based
+# rebuilds (old-mtime edits), locking, unsafe make flags and the SDK.
 # Usage: sh tests/test_check.sh   (KEEP=1 keeps the fixture for debugging)
 set -u
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,6 +25,7 @@ chmod +x "$work/bin/node" "$work/bin/curl"
 cat > "$P/include/ok/ok.h" <<'EOF'
 #ifndef OK_OK_H
 #define OK_OK_H
+#define OK_VERSION "0.1.0"
 const char *ok_version(void);
 #endif
 EOF
@@ -63,6 +65,7 @@ done
 echo "// web test (run by fake node)" > "$P/tests/test_web.mjs"
 cat > "$P/tests/test_hello.sh" <<'EOF'
 #!/bin/sh
+"${CURL:?CURL not exported}" --version >/dev/null || exit 1
 out=$("$1") || exit 1
 case $out in http://127.0.0.1:*) ;; *) echo "unexpected: $out"; exit 1;; esac
 case $1 in build/hello) echo http;; *) echo sdk;; esac >> "$OKFX_LOG"
@@ -102,6 +105,8 @@ expect() { # description, expected rc, expected ran set
   else echo "     rc=$rc ran=[$(ran)] want rc=$2 ran=[$3]"; bad "$1"; fi
 }
 newer() { [ -n "$(find "$P/$1" -newer "$work/ref" 2>/dev/null)" ]; }
+edit_old() { # file text: append text but keep the file's old mtime (make can't see it)
+  touch -r "$1" "$work/mt" && printf '%s\n' "$2" >> "$1" && touch -r "$work/mt" "$1"; }
 mark() { touch "$work/ref"; tick; }
 check_plan() { # description, RUN suites, SKIP suites
   mk check-plan
@@ -141,6 +146,32 @@ mark; echo "/* edit */" >> "$P/src/priv.h"
 mk check; expect "private header edit: unit+http+sdk" 0 "http sdk unit"
 newer build/obj/src/core.o && ok "depfile rebuilt core.o after priv.h edit" || bad "depfile"
 
+# Content changes that keep (or restore) an old mtime must still rebuild.
+cp -p "$P/src/priv.h" "$work/priv.h.orig"
+edit_old "$P/src/priv.h" '#undef OK_PRIV_VERSION
+#define OK_PRIV_VERSION "0.9.9"'
+mk check; expect "priv.h edit with old mtime: rebuilt, so unit FAILS" fail "http sdk"
+[ "$(status ok-check: unit)" = FAIL ] && ok "unit FAIL is real (no stale test binary)" || bad "old-mtime priv.h"
+cp -p "$work/priv.h.orig" "$P/src/priv.h"
+mk check; expect "priv.h restored with old mtime: rebuilt again and passes" 0 "http sdk unit"
+mark; edit_old "$P/web/ok.css" '/* old mtime */'; mk
+newer build/assets.h && newer build/hello && ! newer build/libokcore.a &&
+  ok "old-mtime web edit: make regenerates assets.h + hello, not the library" || bad "old-mtime web"
+mark; edit_old "$P/tools/embed.c" '/* old mtime */'; mk
+newer build/ok-embed && ! newer build/libokcore.a && ok "old-mtime embed.c edit rebuilds ok-embed" || bad "old-mtime embed"
+mark; edit_old "$P/examples/hello/main.c" '/* old mtime */'; mk
+newer build/obj/hello/main.o && newer build/hello && ! newer build/libokcore.a &&
+  ok "old-mtime example edit rebuilds hello only" || bad "old-mtime example"
+mark; edit_old "$P/tests/test_host.c" '/* old mtime */'; mk tests
+newer build/test_host && ! newer build/libokcore.a && ok "old-mtime test source edit rebuilds test_host" || bad "old-mtime test"
+mark; edit_old "$P/include/ok/ok.h" '/* old mtime */'; mk sdk
+newer build/libokcore.a && cmp -s "$P/build/libokcore.a" "$P/build/sdk/lib/libokcore.a" &&
+  cmp -s "$P/include/ok/ok.h" "$P/build/sdk/include/ok/ok.h" &&
+  ok "old-mtime public header edit: make sdk rebuilds and stages fresh lib/header" || bad "old-mtime sdk"
+mk check; expect "all old-mtime edits are selected by content" 0 "http sdk unit web"
+mark; mk; ! newer build/libokcore.a && ! newer build/hello && ! newer build/assets.h &&
+  ok "no-change make after stamps rebuilds nothing" || bad "stamp no-op"
+
 tick; printf '#include "ok/ok.h"\nint ok_extra(void) { return 42; }\n' > "$P/src/extra.c"
 check_plan "added source plans unit+http+sdk" "unit http sdk" "web selftest"
 grep -q 'added(1): src/extra.c' "$OUT" && ok "plan reports addition" || bad "addition reason"
@@ -157,6 +188,10 @@ check_plan "unknown untracked file conservatively plans all suites" "$ALL" ""
 rm -r "$P/misc"
 mkdir -p "$P/docs" && echo doc > "$P/docs/x.md" && echo readme > "$P/README.md"
 check_plan "docs/README only: nothing to run" "" "$ALL"
+mkdir -p "$P/.idea" && echo x > "$P/.idea/ws.xml" && echo x > "$P/src/.core.c.swo" && echo x > "$P/src/#core.c#"
+check_plan "editor metadata (.idea/, .*.swo, #*#) is ignored" "" "$ALL"
+mark; mk; ! newer build/libokcore.a && ok "editor metadata in src/ does not rebuild the library" || bad "editor metadata rebuild"
+rm -r "$P/.idea" "$P/src/.core.c.swo" "$P/src/#core.c#"
 
 tick; host_test broken
 mk check; expect "failing unit test fails check" fail ""
@@ -172,13 +207,14 @@ check_plan "back to default flags plans C suites again" "unit http sdk selftest"
 mk check; expect "default flags rerun" 0 "http sdk selftest unit"
 
 tick; echo "/* edit */" >> "$P/web/ok.js"
-MKENV="NODE=$work/none/node"; mk check; MKENV=; expect "node missing: web INCOMPLETE, rc 0" 0 "http sdk"
+MKENV="NODE=$work/none/node"; mk check; MKENV=; expect "node missing: web INCOMPLETE fails by default" fail "http sdk"
 [ "$(status ok-check: web)" = INCOMPLETE ] && ok "web reported INCOMPLETE" || bad "INCOMPLETE status"
-MKENV="NODE=$work/none/node STRICT=1"; mk check; MKENV=; expect "STRICT=1 makes INCOMPLETE fail" fail ""
+MKENV="NODE=$work/none/node STRICT=0"; mk check; MKENV=; expect "STRICT=0 accepts INCOMPLETE" 0 ""
+grep -q '^ok-summary: INCOMPLETE' "$OUT" && ok "STRICT=0 summary is labelled INCOMPLETE" || bad "STRICT=0 label"
 mk check; expect "node back: web runs (no false cache)" 0 "web"
 mv "$P/tests/test_web.mjs" "$work/"
-mk check; [ "$(status ok-check: web)" = INCOMPLETE ] && grep -q 'missing tests/test_web.mjs' "$OUT" &&
-  ok "missing web test file is INCOMPLETE, not PASS" || bad "missing test file"
+mk check; [ $rc != 0 ] && [ "$(status ok-check: web)" = INCOMPLETE ] && grep -q 'missing tests/test_web.mjs' "$OUT" &&
+  ok "missing web test file is INCOMPLETE and fails, not PASS" || bad "missing test file"
 mv "$work/test_web.mjs" "$P/tests/"
 mk check; expect "restored test file runs web" 0 "web"
 
@@ -190,6 +226,35 @@ mark; echo "/* edit */" >> "$P/tools/embed.c"
 mk check; expect "embed tool edit runs http+sdk" 0 "http sdk"
 newer build/ok-embed && newer build/hello && ok "embed edit rebuilt ok-embed and hello" || bad "embed rebuild"
 
+cp "$work/bin/curl" "$work/bin/curl2"
+MKENV="CURL=$work/bin/curl2"; check_plan "same curl at another path plans http+sdk" "http sdk" "unit web selftest"; MKENV=
+grep -q 'changed(1): env:curl' "$OUT" && ok "plan names env:curl" || bad "curl path fingerprint"
+MKENV="-u CURL PATH=$work/bin:$PATH"; check_plan "CURL unset resolves curl on PATH (same fingerprint)" "" "$ALL"
+mk test SUITES=http; MKENV=; expect "check.sh exports the CURL it fingerprints" 0 "http"
+
+for f in -i -n -t; do
+  mk $f check SUITES=unit; [ $rc != 0 ] && grep -q refusing "$OUT" && [ -z "$(ran)" ] &&
+    ok "make $f check is refused" || bad "make $f check not refused"
+done
+: > "$LOG"; (cd "$P" && MAKEFLAGS=i sh tools/check.sh test unit) > "$OUT" 2>&1; rc=$?
+[ $rc = 2 ] && grep -q refusing "$OUT" && [ -z "$(ran)" ] && ok "check.sh refuses MAKEFLAGS=i" || bad "check.sh -i probe"
+
+L=$P/build/check.lock
+mkdir "$L" && echo $$ > "$L/pid"
+mk check; [ $rc != 0 ] && grep -q 'another check/test is running' "$OUT" && [ -d "$L" ] &&
+  ok "held lock: second check fails safely, lock kept" || bad "held lock"
+sh -c 'exit 0' & dead=$!; wait $dead; echo $dead > "$L/pid"
+mk check; [ $rc = 0 ] && grep -q 'stale lock' "$OUT" && [ ! -d "$L" ] && ok "stale lock is recovered" || bad "stale lock"
+(cd "$P" && $M -s test SUITES=sdk > "$work/c1" 2>&1; echo $? >> "$work/c1") &
+(cd "$P" && $M -s test SUITES=sdk > "$work/c2" 2>&1; echo $? >> "$work/c2") &
+wait
+n_ok=$(cat "$work/c1" "$work/c2" | grep -c '^ok-check: sdk PASS') n_lk=$(cat "$work/c1" "$work/c2" | grep -c 'another check')
+[ "$n_ok" = 1 ] && [ "$n_lk" = 1 ] && [ ! -d "$L" ] && ok "concurrent make test: one runs, one refused, lock released" ||
+  { cat "$work/c1" "$work/c2" > "$OUT"; bad "concurrent runs"; }
+rm -f "$P/build/check/web.pass"; mkdir -p "$P/build/check/web.pass/x"
+mk test SUITES=web; [ $rc != 0 ] && [ "$(status ok-check: web)" = FAIL ] && ok "unrecordable pass is FAIL, not PASS" || bad "record failure"
+rm -r "$P/build/check/web.pass"
+
 mk test; expect "make test runs everything unconditionally" 0 "http sdk selftest unit web"
 mk run; [ $rc = 0 ] && grep -q 'http://127.0.0.1:8080/' "$OUT" && ok "make run starts hello" || bad "make run"
 
@@ -200,17 +265,32 @@ has_all() { for f in "$@"; do [ -f "$S/$f" ] || { echo "     missing $f"; return
   web/ok.css web/ok.js examples/hello/main.c examples/hello/index.html LICENSE SHA256SUMS Makefile README.md &&
   ok "make sdk stages the 0.1.0 layout" || bad "sdk layout"
 grep -rlF "$P" "$S" >/dev/null && bad "SDK embeds the absolute build path" || ok "SDK has no absolute build paths"
+mk sdk VERSION=9.9.9; [ $rc != 0 ] && grep -q 'does not match OK_VERSION 0.1.0' "$OUT" && [ "$(cat "$S/VERSION")" = 0.1.0 ] &&
+  ok "VERSION override that mismatches ok.h is rejected" || bad "VERSION mismatch"
+cp -p "$P/include/ok/ok.h" "$work/ok.h.orig"; sed 's/"0.1.0"/"0.2.0"/' "$work/ok.h.orig" > "$P/include/ok/ok.h"
+mk sdk; [ $rc = 0 ] && [ "$(cat "$S/VERSION")" = 0.2.0 ] && ok "SDK VERSION follows OK_VERSION" || bad "VERSION from header"
+cp -p "$work/ok.h.orig" "$P/include/ok/ok.h"; mk sdk
 C=$work/consumer/okcore-sdk
-sh "$S/bin/ok-sdk" fetch "$S" "$C" > "$OUT" 2>&1 && ok "offline fetch copies + verifies" || bad "fetch"
+mk -C "$S" fetch DEST=rel; [ $rc != 0 ] && [ ! -e "$S/rel" ] && ok "make fetch rejects a relative DEST" || bad "relative DEST"
+mk -C "$S" fetch DEST="$C"; [ $rc = 0 ] && ok "make -C build/sdk fetch copies + verifies" || bad "fetch"
 mv "$P" "$work/moved"   # the original tree is gone: SDK must stand alone
 (cd "$C" && $M --no-print-directory && build/hello) > "$OUT" 2>&1 && grep -q 'http://127.0.0.1' "$OUT" &&
   ok "copied SDK builds and runs hello with only SDK files" || bad "standalone SDK build"
 (cd "$C" && $M --no-print-directory verify) > "$OUT" 2>&1 && ok "SDK verify passes with consumer build/ present" || bad "verify"
+fresh() { [ -n "$(find "$C/build/$1" -newer "$work/ref")" ]; }
+mark; (cd "$C" && $M --no-print-directory CFLAGS=-O1) > "$OUT" 2>&1 && fresh hello && ok "SDK rebuilds hello when CFLAGS change" || bad "SDK flags"
+mark; edit_old "$C/web/ok.css" '/* old mtime */'; (cd "$C" && $M --no-print-directory CFLAGS=-O1) > "$OUT" 2>&1 &&
+  fresh assets.h && ok "SDK rebuilds after an old-mtime asset edit" || bad "SDK content stamp"
+echo "Other cpu" > "$C/HOST"
+! (cd "$C" && $M --no-print-directory) > "$OUT" 2>&1 && grep -q 'built for Other cpu' "$OUT" &&
+  (cd "$C" && $M --no-print-directory HOST_CHECK=0) > "$OUT" 2>&1 && ok "SDK refuses a foreign HOST unless HOST_CHECK=0" || bad "SDK host check"
 mv "$work/moved" "$P"
 echo "x" >> "$C/include/ok/ok.h"
 ! sh "$C/bin/ok-sdk" verify "$C" > "$OUT" 2>&1 && grep -q 'modified: include/ok/ok.h' "$OUT" &&
   ok "verify detects modified file" || bad "tampered file not detected"
-sh "$S/bin/ok-sdk" fetch "$S" "$C" > "$OUT" 2>&1 && bad "fetch overwrote existing dir" || ok "fetch refuses existing destination"
+cp "$C/HOST" "$work/host.before"
+sh "$S/bin/ok-sdk" fetch "$S" "$C" > "$OUT" 2>&1 && bad "fetch overwrote existing dir" ||
+  { cmp -s "$C/HOST" "$work/host.before" && ok "fetch refuses existing destination, leaves it untouched"; } || bad "fetch clobber"
 echo stray > "$S/stray.txt"
 ! sh "$S/bin/ok-sdk" verify "$S" > "$OUT" 2>&1 && grep -q 'unlisted: stray.txt' "$OUT" &&
   ok "verify detects unlisted file" || bad "unlisted file not detected"

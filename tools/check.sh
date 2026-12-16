@@ -5,12 +5,14 @@
 #   sh tools/check.sh check [suite...]  run changed suites, record passes
 #   sh tools/check.sh test  [suite...]  run suites unconditionally, record passes
 # Normally called by `make check-plan|check|test`. Env: MAKE NODE CURL STRICT
-# OK_BUILD_CONFIG (set by the Makefile). State lives in build/check/.
+# OK_BUILD_CONFIG (set by the Makefile). State lives in build/check/; check and
+# test hold the lock build/check.lock (a second concurrent run fails, rc 2).
 set -u
 cd "$(dirname "$0")/.." || exit 2
 ALL="unit web http sdk selftest"
 STATE=build/check
 MAKE=${MAKE:-make} NODE=${NODE:-node} CURL=${CURL:-curl}
+export NODE CURL   # tests/test_hello.sh uses the same curl that is fingerprinted
 CONFIG=${OK_BUILD_CONFIG:-unknown (not run via make)}
 
 mode=${1:-plan}; [ $# -gt 0 ] && shift
@@ -26,8 +28,26 @@ elif command -v sha256 >/dev/null 2>&1; then HASH="sha256 -r"
 else echo "check: need sha256sum, shasum or sha256" >&2; exit 2; fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/okcheck.XXXXXX") || exit 2
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT TERM
+LOCK=$STATE.lock locked=0
+trap 'rm -rf "$tmp"; if [ $locked = 1 ]; then rm -rf "$LOCK"; fi' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
+if [ "$mode" != plan ]; then
+  # One check/test at a time per tree: pass files, stamps and build/sdk are shared.
+  mkdir -p "$STATE" || exit 2
+  for try in 1 2; do
+    if mkdir "$LOCK" 2>/dev/null; then locked=1; echo $$ > "$LOCK/pid"; break; fi
+    pid=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ $try = 1 ] && [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      echo "check: removing stale lock of dead pid $pid" >&2; rm -rf "$LOCK"; continue
+    fi
+    echo "check: another check/test is running (pid ${pid:-?}); remove $LOCK if not" >&2; exit 2
+  done
+  # make -i/-n/-t would let suites pass on stale or unbuilt binaries.
+  if printf '.PHONY: p\np:\n\t@false\n' | $MAKE -s -f - p >/dev/null 2>&1; then
+    echo "check: refusing to run: \$MAKE ignores errors or does not build (-i/-n/-t in MAKEFLAGS?)" >&2; exit 2
+  fi
+fi
 
 # --- fingerprint every source file (git not needed; untracked files count) ---
 find . \( -name .git -o -path ./build \) -prune -o -type f -exec $HASH {} + > "$tmp/raw" ||
@@ -37,7 +57,8 @@ find . \( -name .git -o -path ./build \) -prune -o -type f -exec $HASH {} + > "$
 awk -v all="$ALL" '{
   h = $1; p = $0; sub(/^[^ ]+ [ *]?/, "", p); sub(/^\.\//, "", p)
   if (p ~ /^docs\// || p ~ /^[^\/]*\.md$/ || p ~ /^\.git(ignore|attributes)$/ ||
-      p ~ /(^|\/)(\.DS_Store|[^\/]*~|\.[^\/]*\.swp)$/) next
+      p ~ /^\.(idea|vscode)\// ||
+      p ~ /(^|\/)(\.DS_Store|[^\/]*~|\.[^\/]*\.sw[a-p]|#[^\/]*#|\.#[^\/]*)$/) next
   if (p == "Makefile" || p == "tools/check.sh")        s = all
   else if (p ~ /^(src|include)\//)                     s = "unit http sdk"
   else if (p ~ /^tests\/[^\/]*\.[ch]$/)                s = "unit"
@@ -57,15 +78,15 @@ awk -v all="$ALL" '{
 
 first() { "$@" 2>/dev/null | sed -n 1p; }
 OS=$(uname -srm 2>/dev/null || echo unknown)
-NODE_V=$(first "$NODE" --version)
-CURL_V=$(first "$CURL" --version)
+NODE_V=$(first "$NODE" --version) NODE_P=$(command -v "$NODE" 2>/dev/null)
+CURL_V=$(first "$CURL" --version) CURL_P=$(command -v "$CURL" 2>/dev/null)
 
 manifest() { # suite -> sorted "path<TAB>hash" lines incl. env:* pseudo-files
   awk -F'\t' -v s="$1" '$1 == s { print $2 "\t" $3 }' "$tmp/files"
   printf 'env:os\t%s\n' "$OS"
-  case $1 in web) printf 'env:node\t%s\n' "$NODE_V" ;;
+  case $1 in web) printf 'env:node\t%s %s\n' "$NODE_P" "$NODE_V" ;;
              *)   printf 'env:build\t%s\n' "$CONFIG" ;; esac
-  case $1 in http|sdk) printf 'env:curl\t%s\n' "$CURL_V" ;; esac
+  case $1 in http|sdk) printf 'env:curl\t%s %s\n' "$CURL_P" "$CURL_V" ;; esac
 }
 
 missing() { # suite -> reason it cannot run here, or nothing
@@ -94,7 +115,8 @@ why() { # old new -> short description of the difference
 # --- plan ---------------------------------------------------------------------
 torun=""
 for s in $suites; do
-  manifest "$s" | LC_ALL=C sort > "$tmp/$s.cur"
+  manifest "$s" | LC_ALL=C sort > "$tmp/$s.cur" && [ -s "$tmp/$s.cur" ] ||
+    { echo "check: cannot write manifest for $s" >&2; exit 2; }
   if [ "$mode" = test ]; then act=RUN reason="full run requested"
   elif [ ! -f "$STATE/$s.pass" ]; then act=RUN reason="no recorded pass"
   elif cmp -s "$STATE/$s.pass" "$tmp/$s.cur"; then act=SKIP reason="unchanged since last pass"
@@ -121,33 +143,41 @@ run_suite() {
             if grep -rlF "$r" build/sdk; then echo "sdk: files above embed absolute path $r"; return 1; fi
           done
           d="$tmp/copy/sdk"   # outside the repo: proves the SDK is self-contained
-          sh build/sdk/bin/ok-sdk fetch build/sdk "$d" &&
-          (cd "$d" && $MAKE --no-print-directory) &&
+          $MAKE --no-print-directory -C build/sdk fetch DEST="$d" &&
+          $MAKE --no-print-directory -C "$d" &&
           sh tests/test_hello.sh "$d/build/hello" &&
-          sh "$d/bin/ok-sdk" verify "$d" || return 1
+          $MAKE --no-print-directory -C "$d" verify || return 1
           rm -rf "$tmp/copy" ;;
     selftest) sh tests/test_check.sh ;;
   esac
 }
 
-mkdir -p "$STATE" || exit 2
 rc=0 passed="" failed="" incomplete="" skipped=""
 for s in $suites; do
   case " $torun " in *" $s "*) ;; *) skipped="$skipped $s"; echo "ok-check: $s SKIP"; continue;; esac
-  rm -f "$STATE/$s.pass"            # never leave a stale pass behind a run
+  pf=$STATE/$s.pass
+  rm -f "$pf" && [ ! -e "$pf" ] ||  # never leave a stale pass behind a run
+    { failed="$failed $s"; rc=1; echo "ok-check: $s FAIL (cannot clear $pf)"; continue; }
   m=$(missing "$s")
   if [ -n "$m" ]; then incomplete="$incomplete $s"; echo "ok-check: $s INCOMPLETE ($m)"; continue; fi
   echo "== $s"
-  if (run_suite "$s"); then
-    cp "$tmp/$s.cur" "$STATE/$s.pass.tmp" && mv -f "$STATE/$s.pass.tmp" "$STATE/$s.pass"
+  if ! (run_suite "$s"); then
+    failed="$failed $s"; rc=1; echo "ok-check: $s FAIL"
+  elif cp "$tmp/$s.cur" "$pf.$$" && mv -f "$pf.$$" "$pf" && cmp -s "$tmp/$s.cur" "$pf"; then
     passed="$passed $s"; echo "ok-check: $s PASS"
   else
-    failed="$failed $s"; rc=1; echo "ok-check: $s FAIL"
+    rm -f "$pf.$$"; failed="$failed $s"; rc=1; echo "ok-check: $s FAIL (passed but could not record $pf)"
   fi
 done
-echo "ok-summary: passed:${passed:- -} failed:${failed:- -} incomplete:${incomplete:- -} skipped:${skipped:- -}"
+result=PASS; [ $rc = 0 ] || result=FAIL
 if [ -n "$incomplete" ]; then
-  echo "warning: INCOMPLETE suites were not run and not recorded (STRICT=1 makes this an error)" >&2
-  [ "${STRICT:-0}" = 1 ] && rc=1
+  if [ "${STRICT:-1}" = 0 ]; then
+    [ $rc = 0 ] && result=INCOMPLETE
+    echo "warning: STRICT=0: INCOMPLETE suites were not run and not recorded:$incomplete" >&2
+  else
+    rc=1 result=FAIL
+    echo "error: INCOMPLETE suites were not run:$incomplete (STRICT=0 to accept)" >&2
+  fi
 fi
+echo "ok-summary: $result passed:${passed:- -} failed:${failed:- -} incomplete:${incomplete:- -} skipped:${skipped:- -}"
 exit $rc
