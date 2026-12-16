@@ -8,8 +8,8 @@
 | POSIX `sh`, `find`, `awk`, `sed`, `cmp`, `mktemp` | everything | standard base system |
 | C11 `cc` + `ar` | build | override with `CC=clang`, `AR=...` |
 | `sha256sum`, `shasum` or `sha256` | `check`, `sdk` | whichever exists |
-| `curl` | `http`, `sdk` suites | otherwise those suites are `INCOMPLETE` |
-| `node` | `web` suite only | otherwise `INCOMPLETE`; never needed to build |
+| `curl` | `http`, `sdk` suites | otherwise those suites are `INCOMPLETE` (fails unless `STRICT=0`) |
+| `node` | `web` suite only | otherwise `INCOMPLETE` (fails unless `STRICT=0`); never needed to build |
 
 Nothing is downloaded; no git, Go, Python or npm is required. The tree does not
 need to be a git checkout.
@@ -35,7 +35,17 @@ Incremental and parallel-safe:
   so changing compiler or flags rebuilds everything.
 - `build/lib.stamp` / `build/hello.stamp` hold object lists, so adding or deleting
   a source re-archives/relinks (a deleted `.c` disappears from `libokcore.a`).
-- Generated files are written to `*.tmp` and renamed; `.DELETE_ON_ERROR` is set.
+- Content stamps hash each input group (SHA-256, else `cksum`) and get a new mtime
+  only when the content changes, so edits that keep or restore an *old* mtime
+  (`cp -p`, `touch -r`, VCS checkouts, archive extraction) still rebuild:
+  `src.stamp` = `src/` + `include/` (library objects, `hello` objects, tests),
+  `embed.stamp` = `tools/embed.c`, `assets.stamp` = the embedded web files,
+  `example.stamp` = `examples/hello/*.[ch]`, `tests.stamp` = `tests/*.[ch]`.
+  A web-only edit therefore regenerates `assets.h`/`hello` but never the library.
+  Dotfiles, `*~` and `#*` editor files are not hashed. A no-change `make` only
+  re-hashes (milliseconds) and rebuilds nothing.
+- Generated files are written to unique `*.tmp.<pid>` files and renamed;
+  `.DELETE_ON_ERROR` is set.
 
 Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 `make run [PORT=N] [ARGS=...]`, `make clean`, `make help`.
@@ -50,8 +60,13 @@ Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 | `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths | as `http` plus `examples/`, `tools/sdk.sh`, `LICENSE` | as `http` |
 | `selftest` | `sh tests/test_check.sh` | `tests/test_check.sh`, `tools/sdk.sh` | build config, OS |
 
+`env:curl` / `env:node` are the resolved tool path plus its `--version` line, so
+switching to another `curl`/`node` re-runs the suites that use it. `check.sh`
+exports `CURL` and `NODE`, so the tests use exactly the tool that was fingerprinted.
+
 Ignored (never trigger tests): `docs/`, top-level `*.md`, `.gitignore`,
-`.gitattributes`, `.DS_Store`, `*~`, `.*.swp`, and `build/`, `.git`.
+`.gitattributes`, `.idea/`, `.vscode/`, and anywhere `.DS_Store`, `*~`, `.*.sw[a-p]`,
+`#*#`, `.#*`, plus `build/`, `.git`.
 Any other file not matched above is **unknown** and conservatively affects every suite.
 
 So: a web-only edit runs `web`, `http`, `sdk` (not `unit`), and rebuilds
@@ -78,17 +93,36 @@ Each suite's *manifest* is its input files' hashes plus environment lines
 - `make test` / `make test-full` — runs every requested suite unconditionally
   (and records passes).
 
+A pass is recorded only if the manifest is written and read back intact; if
+recording fails the suite is reported `FAIL`, never `PASS`.
+
 `INCOMPLETE` means a requirement is missing (`node`/`curl` not found, or a test file
-such as `tests/test_web.mjs` absent). The suite is not run and not recorded; the exit
-status stays 0 unless `STRICT=1` (use that in CI).
+such as `tests/test_web.mjs` absent). The suite is not run and not recorded, and
+`make check`/`make test` **fail** (`ok-summary: FAIL`). `STRICT=0` is the explicit
+opt-out: exit status 0, but the summary reads `ok-summary: INCOMPLETE …` and a
+warning lists the suites that did not run.
+
+Safety:
+
+- `check`/`test` take the lock `build/check.lock` (a directory holding the pid),
+  released on exit, `INT`, `TERM` or `HUP`. A second concurrent run fails at once
+  (exit 2) without touching passes, stamps or `build/sdk`; a lock whose pid is dead is
+  removed automatically. `check-plan` takes no lock and writes nothing. Parallel
+  builds (`make -jN check`) are unaffected.
+- `make -i`, `-n` or `-t` with `check`/`test` is refused: they would let suites pass
+  on stale or unbuilt binaries. The Makefile stops with an error, and `check.sh`
+  probes `$MAKE` itself (so `MAKEFLAGS=i sh tools/check.sh check` is refused too).
+  Nothing is run or recorded.
 
 Options (make variables or environment): `SUITES="unit web"` limits suites,
-`NODE=/path/node`, `CURL=/path/curl`, `STRICT=1`, plus `CC`, `CFLAGS`, `CPPFLAGS`,
+`NODE=/path/node`, `CURL=/path/curl`, `STRICT=0`, plus `CC`, `CFLAGS`, `CPPFLAGS`,
 `LDFLAGS`, `LDLIBS`, `AR`. `make clean` drops all recorded passes.
 
-Limits: like any make build, edits within the same second as a build on a
-1-second-mtime filesystem may be missed by make; content fingerprints still select the
-suite. File names with spaces/newlines are not supported.
+Limits: an edit made within the same filesystem timestamp tick as the previous build
+(1 s on some filesystems) can still be missed by make; content fingerprints still
+select the suite. Concurrency protection covers `check`/`test`; two plain `make`
+runs in the same tree at once are not serialized (temp files are unique, but the
+results race). File names with spaces/newlines are not supported.
 
 ### Self-test
 
@@ -96,12 +130,21 @@ suite. File names with spaces/newlines are not supported.
 disposable stub project in `$TMPDIR` (not a git repo; fake `node`/`curl`) and proves:
 first run runs all, re-run skips all, `check-plan` writes nothing, mtime-only touches
 skip, web edit → web+http+sdk with library untouched, `main.c` edit → http+sdk, private
-header edit rebuilds via depfiles, source addition/deletion updates the archive, unknown
-files run everything, docs run nothing, failures are never cached, `CFLAGS` change
-rebuilds objects and reruns C suites only, missing node/test file → `INCOMPLETE`
-(fails with `STRICT=1`), tool edits rerun all, `make test` runs all, `make run`, the SDK
-layout/manifest/fetch/tamper detection, a copied SDK builds after the source tree is
-moved away, `make clean`, and `make -j8 check`. The fixture is deleted afterwards
+header edit rebuilds via depfiles, a `priv.h` change that keeps its old mtime makes
+`unit` fail (and restoring it with `cp -p` passes again), old-mtime edits of web assets,
+`embed.c`, the example, a test source and the public header rebuild exactly the right
+artifacts for `make`, `make tests` and `make sdk`, source addition/deletion updates the
+archive, unknown files run everything, docs and editor metadata run nothing, failures
+are never cached, `CFLAGS` change rebuilds objects and reruns C suites only, missing
+node/test file → `INCOMPLETE` and failure (accepted and labelled with `STRICT=0`),
+tool edits rerun all, a different `curl` path reruns http+sdk and `CURL` is exported,
+`make -i/-n/-t check` and `MAKEFLAGS=i` are refused, a held lock refuses a second run,
+a stale lock is recovered, two concurrent `make test` runs → one runs, one is refused,
+an unrecordable pass is `FAIL`, `make test` runs all, `make run`, the SDK layout,
+`VERSION` from `OK_VERSION` (mismatching override rejected), `make -C build/sdk fetch`
+(relative `DEST` rejected, existing `DEST` untouched), manifest/tamper detection, a
+copied SDK builds after the source tree is moved away and rebuilds on `CFLAGS` or
+old-mtime edits, the `HOST` check, `make clean`, and `make -j8 check`. The fixture is deleted afterwards
 (`KEEP=1` keeps it).
 
 ## SDK
@@ -110,23 +153,32 @@ moved away, `make clean`, and `make -j8 check`. The fixture is deleted afterward
 
 ```
 include/ok/*.h  lib/libokcore.a  bin/ok-embed  bin/ok-sdk
-web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION (0.1.0)  SHA256SUMS
+web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION  HOST  SHA256SUMS
 ```
 
-It is staged in `build/sdk.tmp`, checksummed, verified and then renamed. It contains
-no absolute build paths and does not refer back to the repository. `lib/` and `bin/`
-are native binaries for the build host.
+`VERSION` is `OK_VERSION` from `include/ok/ok.h` (the single source of truth);
+`make sdk VERSION=x` is rejected unless it equals that value. `HOST` is `uname -sm`
+of the build host. The SDK is staged in `build/sdk.tmp.<pid>`, checksummed, verified
+and then renamed. It contains no absolute build paths and does not refer back to the
+repository. `lib/` and `bin/` are native binaries for the build host.
 
-From the SDK root (any copy, anywhere):
+Offline copy, then use it (no network, no repo needed):
 
 ```sh
-make                 # build/hello from examples/hello using only SDK files
-make run PORT=8080
-make verify          # SHA256SUMS must list exactly the SDK's files (build/ ignored)
-make fetch DEST=../vendor/okcore-sdk
+make sdk
+make -C build/sdk fetch DEST="$PWD/vendor/okcore-sdk"   # DEST must be absolute
+make -C vendor/okcore-sdk verify      # SHA256SUMS must list exactly the SDK's files
+make -C vendor/okcore-sdk             # build/hello using only SDK files
+make -C vendor/okcore-sdk run PORT=8080
 ```
 
-`sh bin/ok-sdk fetch SRC DEST` is the offline "fetch" for consumers: it verifies a
-local SDK directory, copies exactly the files in its manifest to `DEST.partial.<pid>`,
-verifies the copy and renames it to `DEST` (refuses an existing `DEST`).
+The SDK Makefile keeps a content stamp (`cksum` of its inputs plus compiler and
+flags), so `CFLAGS` changes and edits with old mtimes rebuild `build/hello`. It
+refuses to build when `HOST` differs from `uname -sm` (`HOST_CHECK=0` overrides).
+
+`sh bin/ok-sdk fetch SRC DEST` verifies a local SDK directory, copies exactly the
+files in its manifest to `DEST.partial.<pid>`, verifies the copy and renames it to
+`DEST`. It never overwrites: an existing `DEST` (or one appearing during the copy) is
+an error, as is a `DEST` inside `SRC`. Any unreadable, missing, modified, unlisted or
+non-regular file fails it and the partial copy is removed.
 `sh bin/ok-sdk verify [DIR]` reports `missing:`, `modified:` and `unlisted:` files.

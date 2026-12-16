@@ -13,12 +13,15 @@ make run          # prints the loopback URL; make run PORT=8080 -> --port 8080
 make check-plan   # read-only: which test suites would run, and why
 make check        # run only suites affected since their last pass
 make test         # run every suite (alias: make test-full)
-make sdk          # stage a copyable SDK in build/sdk (version 0.1.0)
+make sdk          # stage a copyable SDK in build/sdk (version = OK_VERSION)
 make clean        # remove build/
 ```
 
 `curl` is needed for the HTTP checks and `node` for the web checks; when one is
-missing that suite is reported `INCOMPLETE` (never cached as passed).
+missing that suite is reported `INCOMPLETE` and the check fails (never cached as
+passed). `make check STRICT=0` accepts that explicitly and labels the run INCOMPLETE.
+Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
+`make -C /abs/dir verify` and `make -C /abs/dir run`.
 
 ## Layout
 

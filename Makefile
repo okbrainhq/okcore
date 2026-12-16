@@ -2,7 +2,8 @@
 # Needs: GNU make (3.81+), POSIX sh, a C11 cc and ar. Offline; no downloads.
 # See docs/build.md for details. `make help` lists the targets.
 
-VERSION    = 0.1.0
+# SDK version comes from the public header (tools/sdk.sh rejects a mismatching VERSION=).
+VERSION   := $(shell sed -n 's/^\#define OK_VERSION "\([^"]*\)".*/\1/p' include/ok/ok.h 2>/dev/null)
 B          = build
 CFLAGS    ?= -O2
 OK_CFLAGS  = -std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude -Ibuild -Wall -Wextra -Wpedantic
@@ -12,8 +13,18 @@ DEPFLAGS   = -MMD -MP
 PREFIX_MAP := $(shell $(CC) -ffile-prefix-map=a=b -x c -E - </dev/null >/dev/null 2>&1 && echo '-ffile-prefix-map=$(CURDIR)=.')
 ALL_CFLAGS  = $(OK_CFLAGS) $(PREFIX_MAP) $(CPPFLAGS) $(CFLAGS)
 CC_VERSION := $(shell $(CC) --version 2>/dev/null | sed -n 1p)
+CC_PATH    := $(shell command -v $(firstword $(CC)) 2>/dev/null)
 # Anything that changes this string rebuilds every object and re-runs C suites.
-BUILD_CONFIG = make=$(MAKE_VERSION) cc=$(CC) [$(CC_VERSION)] ar=$(AR) cflags=$(ALL_CFLAGS) ldflags=$(LDFLAGS) ldlibs=$(LDLIBS)
+BUILD_CONFIG = make=$(MAKE_VERSION) cc=$(CC) [$(CC_PATH) $(CC_VERSION)] ar=$(AR) cflags=$(ALL_CFLAGS) ldflags=$(LDFLAGS) ldlibs=$(LDLIBS)
+
+# -i/-n/-t would let check/test pass on stale or unbuilt binaries (GNU make 4+
+# keeps single-letter flags in the first word; tools/check.sh also probes).
+MF1 = $(filter-out --%,$(firstword -$(MAKEFLAGS)))
+ifneq ($(filter check test test-full,$(MAKECMDGOALS)),)
+ifneq ($(findstring i,$(MF1))$(findstring n,$(MF1))$(findstring t,$(MF1)),)
+$(error refusing -i/-n/-t with check/test: results would not reflect a real build)
+endif
+endif
 
 SRCS      := $(wildcard src/*.c)
 OBJS      := $(SRCS:src/%.c=$(B)/obj/src/%.o)
@@ -29,16 +40,27 @@ CHECK = MAKE='$(MAKE)' OK_BUILD_CONFIG=$(call sq,$(BUILD_CONFIG)) sh tools/check
 
 all: $(B)/libokcore.a $(B)/ok-embed $(B)/hello
 
-# --- stamps: rewritten only when their content changes ---------------------
-STAMP_config = $(BUILD_CONFIG)
-STAMP_lib    = $(OBJS)
-STAMP_hello  = $(EX_OBJS)
+# --- stamps: rewritten (new mtime) only when their content changes ----------
+# Content stamps hash each input group, so edits that keep or restore an old
+# mtime still rebuild; a web-only edit leaves the library alone.
+HASH := $(shell if command -v sha256sum >/dev/null 2>&1; then echo sha256sum; \
+          elif command -v shasum >/dev/null 2>&1; then echo 'shasum -a 256'; else echo cksum; fi)
+files = $(sort $(shell find $(1) -type f ! -name '.*' ! -name '*~' ! -name '\#*' 2>/dev/null))
+STAMP_config  = $(BUILD_CONFIG)
+STAMP_lib     = $(OBJS)
+STAMP_hello   = $(EX_OBJS)
+HASH_src      = $(call files,src include)
+HASH_embed    = tools/embed.c
+HASH_assets   = $(ASSET_FILES)
+HASH_example  = $(call files,examples/hello -name '*.[ch]')
+HASH_tests    = $(call files,tests -name '*.[ch]')
 $(B)/%.stamp: FORCE
-	@mkdir -p $(@D); printf '%s\n' $(call sq,$(STAMP_$*)) > $@.tmp; \
-	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+	@mkdir -p $(@D); t=$@.tmp.$$$$; { printf '%s\n' $(call sq,$(STAMP_$*)) && \
+	$(if $(strip $(HASH_$*)),$(HASH) $(HASH_$*),:); } > $$t || { rm -f $$t; exit 1; }; \
+	if cmp -s $$t $@; then rm -f $$t; else mv -f $$t $@; fi
 
 # --- library ---------------------------------------------------------------
-$(B)/obj/src/%.o: src/%.c $(B)/config.stamp
+$(B)/obj/src/%.o: src/%.c $(B)/src.stamp $(B)/config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
@@ -48,23 +70,22 @@ $(B)/libokcore.a: $(OBJS) $(B)/lib.stamp
 	$(AR) rcs $@ $(OBJS)
 
 # --- embed tool and generated assets ---------------------------------------
-$(B)/ok-embed: tools/embed.c $(B)/config.stamp
+$(B)/ok-embed: tools/embed.c $(B)/embed.stamp $(B)/config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) -o $@ tools/embed.c $(LDLIBS)
 
-$(B)/assets.h: $(B)/ok-embed $(ASSET_FILES)
-	$(B)/ok-embed $(ASSETS) > $@.tmp || { rm -f $@.tmp; exit 1; }
-	@mv -f $@.tmp $@
+$(B)/assets.h: $(B)/ok-embed $(ASSET_FILES) $(B)/assets.stamp
+	$(B)/ok-embed $(ASSETS) > $@.tmp.$$$$ || { rm -f $@.tmp.$$$$; exit 1; }; mv -f $@.tmp.$$$$ $@
 
 # --- example and tests ------------------------------------------------------
-$(B)/obj/hello/%.o: examples/hello/%.c $(B)/assets.h $(B)/config.stamp
+$(B)/obj/hello/%.o: examples/hello/%.c $(B)/assets.h $(B)/src.stamp $(B)/example.stamp $(B)/config.stamp
 	@mkdir -p $(@D)
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(B)/hello: $(EX_OBJS) $(B)/libokcore.a $(B)/hello.stamp
 	$(CC) $(LDFLAGS) -o $@ $(EX_OBJS) $(B)/libokcore.a $(LDLIBS)
 
-$(B)/test_%: tests/test_%.c $(B)/libokcore.a $(B)/config.stamp
+$(B)/test_%: tests/test_%.c $(B)/libokcore.a $(B)/src.stamp $(B)/tests.stamp $(B)/config.stamp
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) -o $@ $< $(B)/libokcore.a $(LDLIBS)
 
 tests: $(TEST_BINS)
@@ -94,7 +115,7 @@ help:
 	@echo 'make check-plan read-only: which suites would run and why'
 	@echo 'make check      run only suites whose inputs changed since last pass'
 	@echo 'make test       run all suites unconditionally (alias: test-full)'
-	@echo 'make sdk        stage build/sdk (version $(VERSION))'
+	@echo 'make sdk        stage build/sdk (version $(VERSION) = OK_VERSION in include/ok/ok.h)'
 	@echo 'make clean      remove build/'
 
 -include $(wildcard $(B)/*.d $(B)/obj/*/*.d)
