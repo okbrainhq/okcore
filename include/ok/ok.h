@@ -66,7 +66,7 @@ const char *ok_req_query(const ok_request *req);  /* raw query or "" */
 /* Query parameter lookup results. */
 enum {
     OK_PARAM_OK = 0,
-    OK_PARAM_MISSING = 1,   /* key absent; out is set to "" */
+    OK_PARAM_MISSING = 1,   /* key absent (keys of any length match); out = "" */
     OK_PARAM_INVALID = -1,  /* bad %-escape, invalid UTF-8, NUL, or duplicate key */
     OK_PARAM_TOO_LONG = -2  /* decoded value needs more than cap-1 bytes */
 };
@@ -149,8 +149,11 @@ unsigned ok_app_port(const ok_app *app);
  * closed at once, responses in flight get at most 1 s to finish. */
 int ok_app_run(ok_app *app);
 
-/* Request stop. Async-signal-safe; may be called from a handler, a signal
- * handler or another thread, and before ok_app_run (which then returns 0). */
+/* Request stop. Async-signal-safe and thread-safe: it only writes one byte to
+ * the app's internal wake pipe. May be called from a handler, a signal handler
+ * or another thread, and before ok_app_run (which then returns 0 at once).
+ * `app` must stay valid until the call returns: never race it with
+ * ok_app_free. A stop requested after ok_app_run returned is a no-op. */
 void ok_app_stop(ok_app *app);
 
 /* Install SIGINT/SIGTERM handlers that call ok_app_stop(app). One app per

@@ -3,16 +3,18 @@
 #
 #   sh tests/test_hello.sh build/hello
 #
-# Needs POSIX sh + curl. Compares embedded assets with the source files under
-# ${OK_SRC_ROOT:-.} (examples/hello/{index.html,app.js}, web/{ok.css,ok.js}).
+# Needs POSIX sh + curl ($CURL, default curl). Compares embedded assets with
+# the source files of this checkout (examples/hello/{index.html,app.js,app.css},
+# web/{ok.css,ok.js}), found relative to this script.
 # Only talks to the hello instances it starts; kills them and removes its
 # temp dir (next to the binary) on exit.
 set -u
 
 HELLO=${1:?usage: sh tests/test_hello.sh path/to/hello}
-ROOT=${OK_SRC_ROOT:-.}
+CURL=${CURL:-curl}
+ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 2
 [ -x "$HELLO" ] || { echo "not executable: $HELLO" >&2; exit 2; }
-command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 2; }
+command -v "$CURL" >/dev/null 2>&1 || { echo "curl is required (CURL=$CURL)" >&2; exit 2; }
 
 WORK=$(mktemp -d "$(dirname "$HELLO")/test_hello.XXXXXX") || exit 2
 PIDS=
@@ -29,7 +31,7 @@ FAIL=0
 ok() { PASS=$((PASS + 1)); echo "ok - $1"; }
 no() { FAIL=$((FAIL + 1)); echo "not ok - $1"; [ $# -lt 2 ] || echo "#   $2"; }
 
-c() { curl -q -sS --noproxy '*' --max-time 5 "$@"; }
+c() { "$CURL" -q -sS --noproxy '*' --max-time 5 "$@"; }
 
 # req URL-PATH [curl args...]: sets CODE, $WORK/body, $WORK/hdr
 req() {
@@ -129,6 +131,7 @@ asset() { # URL-PATH FILE MIME-PREFIX
 asset / "$ROOT/examples/hello/index.html" text/html
 asset /index.html "$ROOT/examples/hello/index.html" text/html
 asset /app.js "$ROOT/examples/hello/app.js" text/javascript
+asset /app.css "$ROOT/examples/hello/app.css" text/css
 asset /ok/ok.css "$ROOT/web/ok.css" text/css
 asset /ok/ok.js "$ROOT/web/ok.js" text/javascript
 
@@ -164,9 +167,9 @@ done
 
 # ---------------------------------------------------------------- shutdown
 IDLE=
-if curl -q -V 2>/dev/null | grep -qi 'protocols:.*telnet'; then
+if "$CURL" -q -V 2>/dev/null | grep -qi 'protocols:.*telnet'; then
     printf 'GET / HT' >"$WORK/partial"
-    curl -q -s --noproxy '*' --max-time 10 "telnet://127.0.0.1:$PORT" <"$WORK/partial" >/dev/null 2>&1 &
+    "$CURL" -q -s --noproxy '*' --max-time 10 "telnet://127.0.0.1:$PORT" <"$WORK/partial" >/dev/null 2>&1 &
     IDLE=$!
     PIDS="$PIDS $IDLE"
     sleep 0.3

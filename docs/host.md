@@ -15,10 +15,11 @@ CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude -Ibuild -Wall -Wextra -Wpe
 src/*.c            -> each compiled separately -> build/libokcore.a
 tools/embed.c      -> build/ok-embed (standalone, no library)
 build/ok-embed /index.html=examples/hello/index.html /app.js=examples/hello/app.js \
-               /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js > build/assets.h
+               /app.css=examples/hello/app.css /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js \
+               > build/assets.h
 examples/hello/main.c (+ build/assets.h) + libokcore.a -> build/hello
 tests/test_host.c + libokcore.a -> test binary (uses only <ok/ok.h>)
-sh tests/test_hello.sh build/hello      # needs curl; run from repo root
+sh tests/test_hello.sh build/hello      # needs curl (CURL=path overrides)
 ```
 
 `src/ok_internal.h` is private. Nothing is generated except `build/assets.h`.
@@ -57,11 +58,11 @@ int main(void) {
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port`. NULL + `errno` (`EINVAL`, `EADDRINUSE`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_run(app)` | Single-threaded poll loop. 0 after a graceful stop, -1 + `errno` on a fatal error. Run it once. |
-| `ok_app_stop(app)` | Async-signal-safe. Works from a handler, a signal handler, another thread, or before `run`. |
+| `ok_app_stop(app)` | Async-signal-safe and thread-safe: it only writes one byte to the app's self-pipe (no shared flag). Works from a handler, a signal handler, another thread, or before `run`. `app` must not be freed while a call is in progress. |
 | `ok_app_stop_on_signals(app)` | SIGINT/SIGTERM → stop. One app per process (`EBUSY`); `ok_app_free` restores the old handlers. |
 | `ok_app_free(app)` | Not while `run` is active. |
 | `ok_req_method/path/query(req)` | `"GET"`/`"HEAD"`; raw path; raw query or `""`. |
-| `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`), strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
+| `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`) of keys (any length) and values, strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
 | `ok_res_json(res, status, fields, n)` | Flat object of typed fields: `OK_JSON_STR`, `OK_JSON_NUM` (long long), `OK_JSON_BOOLEAN`, `OK_JSON_NIL`. |
 | `ok_res_error(res, status, msg)` | `{"error":msg}`. |
 | `ok_res_bytes(res, status, mime, data, len)` | Copies the body (≤ `OK_MAX_BODY`) and the mime (printable ASCII, < 128 bytes). |
@@ -87,7 +88,9 @@ must also be unique. Asset `data` may be NULL only when `size` is 0.
   then assets (`/` is served as `/index.html`), else `404 {"error":"not found"}`.
   The query is ignored for assets. Paths are never mapped to the filesystem.
 * HEAD runs the GET handler and sends identical headers without a body. Error
-  replies to HEAD also have no body.
+  replies to HEAD also have no body, including those raised before the head is
+  complete (400 bare LF, 414, 431, 408): a request that starts with `HEAD ` never
+  gets one.
 * Every response has `Content-Length`, `Connection: close`, `Cache-Control: no-store`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
   `Cross-Origin-Resource-Policy: same-origin`. JSON is `application/json`. There are
@@ -102,13 +105,13 @@ must also be unique. Asset `data` may be NULL only when `size` is 0.
 | Bad method token, double space, bare CR/LF, NUL, obs-fold, space before `:`, control chars in values, non-origin-form target (`http://…`, `*`), `#` | 400 |
 | Version not exactly `HTTP/1.1` (`HTTP/x.y` → 505, other → 400) | 505 / 400 |
 | Missing or duplicate `Host`, duplicate `Origin` | 400 |
-| `Host` not `127.0.0.1:PORT` or `localhost:PORT` (exact listener port) | 403 |
-| `Origin` present but not `http://127.0.0.1:PORT` or `http://localhost:PORT` | 403 |
+| `Host` not `127.0.0.1:PORT` or `localhost:PORT` (exact listener port; `:PORT` may be omitted only when bound to port 80) | 403 |
+| `Origin` present but not `http://127.0.0.1:PORT` or `http://localhost:PORT` (same port rule) | 403 |
 | `Transfer-Encoding` or `Content-Length` ≠ `0` (bodies refused) | 400 |
 | Target > 2048 bytes, or request line not finished within 8 KiB | 414 |
 | Head > 8 KiB or > 64 header lines | 431 |
 | Partial request at timeout / silent connection at timeout | 408 / closed |
-| More than `max_clients` connections | 503 `{"error":"busy"}`, sent immediately |
+| More than `max_clients` connections | 503 with no body (`Content-Length: 0`), sent immediately |
 
 Error bodies are `{"error":"…"}`. Host and Origin checks block DNS rebinding and
 cross-site use of the API.
@@ -124,6 +127,11 @@ cross-site use of the API.
 * On stop, the listener closes at once, so new connects are refused. Connections
   without a complete request, including idle ones, close at once. Responses still
   being written get at most 1 s to finish. Then `ok_app_run` returns 0.
+* A stop wins over all other work as soon as the loop sees it: if the wake-up
+  arrives in the same `poll` batch as readable clients or a readable listener,
+  nothing more is read or accepted. A stop from a handler is checked right after
+  that handler, so later requests in the same batch are not served; the stopping
+  handler's own response is still delivered.
 * SIGPIPE is suppressed per send with `MSG_NOSIGNAL`. If a platform does not define
   it (some macOS SDKs under strict POSIX), `ok_app_run` ignores SIGPIPE for the whole
   process.
@@ -156,32 +164,39 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
 * `GET /api/status` returns `{"ok":true,"version":"0.1.0"}`.
-* Embedded assets are served at `/` (`/index.html`), `/app.js`, `/ok/ok.css` and `/ok/ok.js`.
+* Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
+  and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.
 
 ## Tests
 
-* `tests/test_host.c` (145 checks, about 1 s) covers:
-  * JSON escaping and writing, and query and UTF-8 decoding.
-  * Config validation, `EADDRINUSE`, signal registration rules, stop-before-run and
-    stop from a handler.
+* `tests/test_host.c` (181 checks, about 1 s) covers:
+  * JSON escaping and writing, and query and UTF-8 decoding (including keys over
+    128 bytes, escaped and duplicated).
+  * White-box Host/Origin parsing for a port-80 listener, without binding it (this
+    part includes the private `src/ok_internal.h`).
+  * Config validation, `EADDRINUSE`, signal registration rules, stop-before-run
+    (also with a queued client and with a full wake pipe), stop from a handler
+    (also with a second request in the same poll batch) and stop from several
+    threads while running. Build it with `-fsanitize=thread` to check for races.
   * Every error status above, sent as raw sockets to forked servers.
-  * HEAD semantics, binary and empty assets, pipelining and byte-at-a-time requests.
-  * Idle timeout, 408, the `max_clients` 503 and slot recovery.
+  * HEAD semantics (including bodyless 400/403/414/431/505/408), binary and empty
+    assets, pipelining and byte-at-a-time requests.
+  * Idle timeout, 408, the bodyless `max_clients` 503 and slot recovery.
   * SIGTERM/SIGINT with idle and partial clients connected, and the port being
     released afterwards.
   * Isolation: two apps with separate routes, user pointers and Host checks.
   * On Linux, that the server cannot be reached via 127.0.0.2.
-* `tests/test_hello.sh` (57 checks) starts its own `hello` instances and talks to them
-  with curl (`--noproxy '*'`):
+* `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
+  with `$CURL` (default `curl`, always `--noproxy '*'`):
   * The exact first stdout line and the API contract, including UTF-8, escaping, the
     80/81-byte boundary and invalid input.
   * Byte-exact asset comparisons against the source files, HEAD, 403/404/405/505, and
     20 parallel requests.
   * SIGTERM with a stalled client (needs curl telnet support), clean stdout and
     stderr, `--port`, port-in-use and bad arguments.
-  * It cleans up its processes and temp dir on exit. Set `OK_SRC_ROOT` to compare
-    against fixture files somewhere other than `.`.
+  * It cleans up its processes and temp dir on exit. Assets are compared with the
+    source files next to the script, so it works from any directory.
 
 ## Limitations (by design for milestone 1)
 
@@ -193,9 +208,9 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   nesting or arrays. Integers are `long long`; there are no floats.
 * There is no percent-decoding or normalisation of paths, and query decoding covers
   form encoding only.
-* The 503 busy reply is sent before the request is read, so it carries a body even
-  for HEAD.
 * `ok_app_stop_on_signals` covers one app per process. Other code that installs
-  SIGINT/SIGTERM handlers afterwards takes precedence.
+  SIGINT/SIGTERM handlers afterwards takes precedence. Call it and `ok_app_free`
+  while no other thread can deliver those signals to a handler mid-flight: the
+  registration is a plain `sig_atomic_t` fd, not an atomic shared across threads.
 * macOS: written for it (no `accept4`/`pipe2`/`epoll`, and a SIGPIPE fallback) but
   only tested on Linux (gcc 16, clang 23, ASan+UBSan).

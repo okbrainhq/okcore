@@ -1,11 +1,15 @@
 /* OkCore host tests: unit tests for JSON/query helpers plus real loopback
- * HTTP against forked servers. Uses only <ok/ok.h> and libokcore.a.
+ * HTTP against forked servers. Uses <ok/ok.h> and libokcore.a; only the
+ * white-box parser tests also use the private src/ok_internal.h.
  * Prints "ok N - name" / "not ok N - name"; exit status 0 iff all pass. */
 #include <ok/ok.h>
+
+#include "../src/ok_internal.h" /* white-box: ok__parse_request */
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +117,59 @@ static void test_query(void)
     CHECK("param NUL", ok_query_param("name=a%00b", "name", v, sizeof v, &n) == OK_PARAM_INVALID);
     CHECK("param duplicate", ok_query_param("name=a&name=b", "name", v, sizeof v, &n) == OK_PARAM_INVALID);
     CHECK("param other bad pair ignored", ok_query_param("x=%ZZ&name=ok", "name", v, sizeof v, &n) == OK_PARAM_OK);
+    {   /* Keys longer than any internal buffer: compared while decoding. */
+        char key[301], q[1400], esc[1000];
+        size_t o = 0;
+        memset(key, 'k', 300);
+        key[300] = '\0';
+        for (int i = 0; i < 300; i++) o += (size_t)snprintf(esc + o, sizeof esc - o, "%%%02X", 'k');
+        snprintf(q, sizeof q, "a=1&%s=long", key);
+        CHECK("param 300-byte key", ok_query_param(q, key, v, sizeof v, &n) == OK_PARAM_OK && strcmp(v, "long") == 0);
+        snprintf(q, sizeof q, "%s=esc", esc);
+        CHECK("param 300-byte %-escaped key", ok_query_param(q, key, v, sizeof v, &n) == OK_PARAM_OK &&
+                                                  strcmp(v, "esc") == 0);
+        snprintf(q, sizeof q, "%s=1&%s=2", key, esc);
+        CHECK("param long duplicate key", ok_query_param(q, key, v, sizeof v, &n) == OK_PARAM_INVALID && v[0] == 0);
+        snprintf(q, sizeof q, "%sk=1&%.299s=2", key, key);
+        CHECK("param long key: prefix/extension missing", ok_query_param(q, key, v, sizeof v, &n) == OK_PARAM_MISSING);
+        CHECK("param key+space via plus", ok_query_param("a+b=1", "a b", v, sizeof v, &n) == OK_PARAM_OK);
+        CHECK("param key with bad escape ignored", ok_query_param("na%G=1", "na%G", v, sizeof v, &n) == OK_PARAM_MISSING);
+    }
+}
+
+/* White-box: Host/Origin authority rules for a given bound port. */
+static int parse(const char *head, unsigned port, int *is_head)
+{
+    static char buf[1024];
+    ok_request req;
+    int st;
+    size_t len = strlen(head);
+    memcpy(buf, head, len + 1);
+    memset(&req, 0, sizeof req);
+    st = ok__parse_request(buf, len, port, &req);
+    if (is_head) *is_head = req.is_head;
+    return st;
+}
+
+static void test_parser(void)
+{
+    int h = 0;
+    CHECK("port 80: Host without port ok", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 80, NULL) == 0);
+    CHECK("port 80: localhost without port ok", parse("GET / HTTP/1.1\r\nHost: LOCALHOST\r\n\r\n", 80, NULL) == 0);
+    CHECK("port 80: explicit :80 ok", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n", 80, NULL) == 0);
+    CHECK("port 80: Origin without port ok",
+          parse("GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1\r\n\r\n", 80, NULL) == 0);
+    CHECK("port 80: empty port 403", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1:\r\n\r\n", 80, NULL) == 403);
+    CHECK("port 80: :080 403", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1:080\r\n\r\n", 80, NULL) == 403);
+    CHECK("port 80: suffix host 403", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1.evil\r\n\r\n", 80, NULL) == 403);
+    CHECK("port 80: other port 403", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", 80, NULL) == 403);
+    CHECK("port 8080: Host without port 403", parse("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 8080, NULL) == 403);
+    CHECK("port 8080: Origin without port 403",
+          parse("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost\r\n\r\n", 8080, NULL) == 403);
+    CHECK("port 8080: explicit port ok", parse("GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", 8080, NULL) == 0);
+    CHECK("bare CR on HEAD: 400, is_head",
+          parse("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:80\rX\r\n\r\n", 80, &h) == 400 && h == 1);
+    CHECK("bad version on HEAD: is_head", parse("HEAD / HTTP/1.0\r\n\r\n", 80, &h) == 505 && h == 1);
 }
 
 /* ------------------------------------------------------------ server fixture */
@@ -466,6 +523,18 @@ static void test_http_errors(unsigned port)
     RAW("non-ASCII target 400", 400, "GET /\xc3\xbc HTTP/1.1\r\nHost: {H}\r\n\r\n");
     RAW("leading CRLF 400", 400, "\r\nGET / HTTP/1.1\r\nHost: {H}\r\n\r\n");
 #undef RAW
+    /* HEAD error replies never carry a body, however early they are raised. */
+#define RAWH(name, code, s)                                                   \
+    do {                                                                      \
+        size_t n_ = tmpl(req, sizeof req, s, port);                           \
+        r = raw(port, req, n_);                                               \
+        CHECK(name, r->status == code && body_is(r, "") && has_header(r, "\r\nContent-Length: ")); \
+    } while (0)
+    RAWH("HEAD bare LF: bodyless 400", 400, "HEAD / HTTP/1.1\nHost: {H}\n\n");
+    RAWH("HEAD bare CR: bodyless 400", 400, "HEAD / HTTP/1.1\r\nHost: {H}\rX: y\r\n\r\n");
+    RAWH("HEAD foreign Host: bodyless 403", 403, "HEAD / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    RAWH("HEAD HTTP/1.0: bodyless 505", 505, "HEAD / HTTP/1.0\r\nHost: {H}\r\n\r\n");
+#undef RAWH
     {
         size_t n = tmpl(req, sizeof req, "GET / HTTP/1.1\r\nHost: {H}\r\nX: a#b\r\n\r\n", port);
         *strchr(req, '#') = '\0';
@@ -484,12 +553,23 @@ static void test_http_errors(unsigned port)
         memset(t, 'a', sizeof req - 16);
         req[sizeof req - 1] = '\0';
         CHECK("endless request line 414", raw(port, req, OK_MAX_REQUEST + 100)->status == 414);
+        memcpy(req, "HEAD /", 6);
+        r = raw(port, req, OK_MAX_REQUEST + 100);
+        CHECK("HEAD endless request line: bodyless 414", r->status == 414 && body_is(r, ""));
+        t = req + snprintf(req, sizeof req, "HEAD /");
+        memset(t, 'a', OK_MAX_TARGET + 1);
+        snprintf(t + OK_MAX_TARGET + 1, 64, " HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", port);
+        r = raw(port, req, strlen(req));
+        CHECK("HEAD target over limit: bodyless 414", r->status == 414 && body_is(r, ""));
     }
-    {
-        size_t n = (size_t)snprintf(req, sizeof req, "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n", port);
+    for (int head = 0; head < 2; head++) {
+        size_t n = (size_t)snprintf(req, sizeof req, "%s / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n",
+                                    head ? "HEAD" : "GET", port);
         while (n < OK_MAX_REQUEST + 200) n += (size_t)snprintf(req + n, sizeof req - n, "X-Pad: %0100d\r\n", 0);
         n += (size_t)snprintf(req + n, sizeof req - n, "\r\n");
-        CHECK("huge headers 431", raw(port, req, n)->status == 431);
+        r = raw(port, req, n);
+        if (!head) CHECK("huge headers 431", r->status == 431);
+        else CHECK("HEAD huge headers: bodyless 431", r->status == 431 && body_is(r, ""));
     }
     {
         size_t n = (size_t)snprintf(req, sizeof req, "GET / HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n", port);
@@ -574,6 +654,13 @@ static void test_timeouts_and_limits(void)
     parse_resp(&R);
     CHECK("slow client gets 408", R.status == 408);
     if (fd >= 0) close(fd);
+    fd = dial(s.port);
+    if (fd >= 0) send_all(fd, "HEAD / HTTP/1.1\r\nHo", 19);
+    memset(&R, 0, sizeof R);
+    if (fd >= 0) R.len = recv_all(fd, R.raw, sizeof R.raw);
+    parse_resp(&R);
+    CHECK("slow HEAD client gets bodyless 408", R.status == 408 && body_is(&R, ""));
+    if (fd >= 0) close(fd);
 
     /* Slot limit: 3 idle clients, the 4th gets 503. */
     for (int i = 0; i < 3; i++) fds[i] = dial(s.port);
@@ -582,7 +669,9 @@ static void test_timeouts_and_limits(void)
     memset(&R, 0, sizeof R);
     if (extra >= 0) R.len = recv_all(extra, R.raw, sizeof R.raw);
     parse_resp(&R);
-    CHECK("over max_clients -> 503", R.status == 503 && body_is(&R, "{\"error\":\"busy\"}"));
+    CHECK("over max_clients -> bodyless 503", R.status == 503 && body_is(&R, "") &&
+                                                  has_header(&R, "\r\nContent-Length: 0\r\n") &&
+                                                  has_header(&R, "\r\nConnection: close\r\n"));
     if (extra >= 0) close(extra);
     for (int i = 0; i < 3; i++)
         if (fds[i] >= 0) close(fds[i]);
@@ -682,6 +771,120 @@ static void test_lifecycle(void)
     CHECK("SIGINT exits 0", s.port != 0 && reap(&s, 2000) == 0);
 }
 
+/* ------------------------------------------------- stop (in-process) */
+
+static ok_app *open_local(fixture *fx, const char *tag)
+{
+    ok_config cfg;
+    memset(&cfg, 0, sizeof cfg);
+    fx->tag = tag;
+    cfg.routes = routes_a;
+    cfg.route_count = OK_COUNTOF(routes_a);
+    cfg.user = fx;
+    cfg.timeout_ms = 2000;
+    return fx->app = ok_app_open(&cfg);
+}
+
+/* Connect and send a full request; the server need not be running yet
+ * (the connection waits in the listen backlog). */
+static int queue_get(unsigned port, const char *target)
+{
+    char req[256];
+    int fd = dial(port);
+    snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", target, port);
+    if (fd >= 0 && send_all(fd, req, strlen(req)) != 0) { close(fd); fd = -1; }
+    return fd;
+}
+
+typedef struct worker {
+    ok_app *app;
+    unsigned port;
+    int status, stops;
+} worker;
+
+static void *stop_only(void *arg)
+{
+    worker *w = arg;
+    for (int i = 0; i < w->stops; i++) ok_app_stop(w->app);
+    return NULL;
+}
+
+/* Get one response from the running app, then stop it from 4 threads at once. */
+static void *stop_worker(void *arg)
+{
+    worker *w = arg;
+    pthread_t th[3];
+    int made = 0, fd = queue_get(w->port, "/api/echo?name=w");
+    memset(&R, 0, sizeof R); /* only this thread touches R until joined */
+    if (fd >= 0) { R.len = recv_all(fd, R.raw, sizeof R.raw); close(fd); }
+    parse_resp(&R);
+    w->status = R.status;
+    while (made < 3 && pthread_create(&th[made], NULL, stop_only, w) == 0) made++;
+    stop_only(w);
+    for (int i = 0; i < made; i++) pthread_join(th[i], NULL);
+    return NULL;
+}
+
+static void test_stop(void)
+{
+    fixture fx;
+    ok_app *app;
+    int fd, fd2;
+    long long t0;
+    char buf[512];
+
+    /* Stop before run wins over a request already waiting to be accepted. */
+    app = open_local(&fx, "P");
+    CHECK("stop: app opens", app != NULL);
+    if (!app) return;
+    fd = queue_get(ok_app_port(app), "/api/echo");
+    ok_app_stop(app);
+    t0 = now_ms();
+    CHECK("stop before run, client queued: run returns 0", ok_app_run(app) == 0 && now_ms() - t0 < 500);
+    CHECK("queued client is not served", fd >= 0 && recv_all(fd, buf, sizeof buf) == 0);
+    if (fd >= 0) close(fd);
+    ok_app_free(app);
+
+    /* More stops than the pipe holds: EAGAIN is a pending wake, never a block. */
+    app = open_local(&fx, "F");
+    if (app) {
+        for (int i = 0; i < 200000; i++) ok_app_stop(app);
+        CHECK("stop x200000 before run: no block, run returns 0", ok_app_run(app) == 0);
+        ok_app_free(app);
+    }
+
+    /* A handler's stop is honoured before the next ready request of the same
+     * poll batch is read; the stopping handler's own response is delivered. */
+    app = open_local(&fx, "H");
+    if (app) {
+        fd = queue_get(ok_app_port(app), "/api/stop");
+        fd2 = queue_get(ok_app_port(app), "/api/echo?name=late");
+        CHECK("handler stop: run returns 0", ok_app_run(app) == 0);
+        memset(&R, 0, sizeof R);
+        if (fd >= 0) R.len = recv_all(fd, R.raw, sizeof R.raw);
+        parse_resp(&R);
+        CHECK("handler stop: own response delivered", R.status == 200 && body_is(&R, "{\"error\":\"stopping\"}"));
+        CHECK("handler stop: later request in same batch not served",
+              fd2 >= 0 && recv_all(fd2, buf, sizeof buf) == 0);
+        if (fd >= 0) close(fd);
+        if (fd2 >= 0) close(fd2);
+        ok_app_free(app);
+    }
+
+    /* Another thread stops a running app (run under TSan to check races). */
+    app = open_local(&fx, "W");
+    if (app) {
+        pthread_t th;
+        worker w = { app, ok_app_port(app), 0, 1000 };
+        int made = pthread_create(&th, NULL, stop_worker, &w) == 0;
+        t0 = now_ms();
+        CHECK("thread stop: run returns 0", made && ok_app_run(app) == 0 && now_ms() - t0 < 2000);
+        if (made) pthread_join(th, NULL);
+        CHECK("thread stop: request served, then 4 threads stop it", w.status == 200);
+        ok_app_free(app);
+    }
+}
+
 int main(void)
 {
     server a;
@@ -689,7 +892,9 @@ int main(void)
     test_version();
     test_json();
     test_query();
+    test_parser();
     test_lifecycle();
+    test_stop();
 
     a = spawn(routes_a, OK_COUNTOF(routes_a), "A", 0, 2000);
     CHECK("server A starts", a.port != 0);

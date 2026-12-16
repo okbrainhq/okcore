@@ -1,5 +1,11 @@
 /* Single-threaded poll(2) host: loopback listener, bounded connections,
- * one request per connection, graceful stop. */
+ * one request per connection, graceful stop.
+ *
+ * Stop requests travel only through the non-blocking self-pipe wake[]: the
+ * writer side (ok_app_stop, signal handler) does nothing but write(2) one
+ * byte, and the loop keeps its "stopping" state in locals. There is no
+ * shared flag, so no data race between threads and nothing that is not
+ * async-signal-safe. A full pipe (EAGAIN) already holds a pending wake. */
 #include "ok_internal.h"
 
 #include <arpa/inet.h>
@@ -43,8 +49,7 @@ struct ok_app {
     ok_config cfg;
     unsigned port;
     int lfd;
-    int wake[2];
-    volatile sig_atomic_t stop;
+    int wake[2];           /* self-pipe; any byte in wake[0] means "stop" */
     long long accept_pause; /* after EMFILE etc.: stop polling the listener */
     size_t nconns;
     conn **conns;          /* cfg.max_clients slots */
@@ -142,27 +147,37 @@ fail:
 
 unsigned ok_app_port(const ok_app *app) { return app ? app->port : 0; }
 
-void ok_app_stop(ok_app *app)
+/* Async-signal-safe: write(2) only. EAGAIN means a byte is already pending,
+ * which is just as good; other errors cannot happen on a valid pipe. */
+static void wake_write(int fd)
 {
     int e = errno;
     char b = 1;
-    ssize_t r;
-    if (!app) return;
-    app->stop = 1;
-    r = write(app->wake[1], &b, 1); /* EAGAIN: a wake byte is already pending */
-    (void)r;
+    while (write(fd, &b, 1) < 0 && errno == EINTR) {}
     errno = e;
+}
+
+/* Loop side: empty the pipe. Returns 1 if a stop byte was pending. */
+static int wake_drain(ok_app *app)
+{
+    char buf[64];
+    ssize_t n;
+    int seen = 0;
+    while ((n = read(app->wake[0], buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR))
+        if (n > 0) seen = 1;
+    return seen;
+}
+
+void ok_app_stop(ok_app *app)
+{
+    if (app) wake_write(app->wake[1]);
 }
 
 static void on_signal(int sig)
 {
-    int e = errno, fd = (int)g_sig_fd;
-    char b = 1;
-    ssize_t r = 0;
+    int fd = (int)g_sig_fd;
     (void)sig;
-    if (fd >= 0) r = write(fd, &b, 1);
-    (void)r;
-    errno = e;
+    if (fd >= 0) wake_write(fd);
 }
 
 int ok_app_stop_on_signals(ok_app *app)
@@ -263,7 +278,7 @@ static void reply_error(ok_app *app, conn *c, int status, int head_only, long lo
     reply(app, c, status, app->res.mime, app->res.body, app->res.len, 1, head_only, now);
 }
 
-static void dispatch(ok_app *app, conn *c, size_t head_len, long long now)
+static int dispatch(ok_app *app, conn *c, size_t head_len, long long now)
 {
     ok_request req;
     const char *path;
@@ -271,7 +286,7 @@ static void dispatch(ok_app *app, conn *c, size_t head_len, long long now)
 
     memset(&req, 0, sizeof req);
     st = ok__parse_request(c->in, head_len, app->port, &req);
-    if (st) { reply_error(app, c, st, req.is_head, now); return; }
+    if (st) { reply_error(app, c, st, req.is_head, now); return 0; }
     for (size_t i = 0; i < app->cfg.route_count; i++) {
         if (strcmp(app->cfg.routes[i].path, req.path) != 0) continue;
         app->res.status = 0;
@@ -281,43 +296,51 @@ static void dispatch(ok_app *app, conn *c, size_t head_len, long long now)
         else
             reply(app, c, app->res.status, app->res.mime, app->res.body, app->res.len, 1,
                   req.is_head, now);
-        return;
+        return 1;
     }
     path = strcmp(req.path, "/") == 0 ? "/index.html" : req.path;
     for (size_t i = 0; i < app->cfg.asset_count; i++) {
         const ok_asset *a = &app->cfg.assets[i];
         if (strcmp(a->path, path) == 0) {
             reply(app, c, 200, a->mime, a->data, a->size, 0, req.is_head, now);
-            return;
+            return 0;
         }
     }
     reply_error(app, c, 404, req.is_head, now);
+    return 0;
 }
 
 /* ---- connection I/O ---- */
 
-static void on_read(ok_app *app, conn *c, long long now)
+/* Errors raised before the head is parsed (bare LF, 414/431, 408) still
+ * honour HEAD: no body if the bytes so far start with the HEAD method. */
+static int head_method(const conn *c)
+{
+    return c->in_len >= 5 && memcmp(c->in, "HEAD ", 5) == 0;
+}
+
+/* Returns 1 if a route handler ran (it may have called ok_app_stop). */
+static int on_read(ok_app *app, conn *c, long long now)
 {
     size_t old = c->in_len;
     ssize_t n = recv(c->fd, c->in + c->in_len, sizeof c->in - c->in_len, 0);
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
         c->state = 0; /* peer gone before a full request */
-        return;
+        return 0;
     }
-    if (n < 0) return;
+    if (n < 0) return 0;
     c->in_len += (size_t)n;
     for (size_t i = old ? old - 1 : 0; i < c->in_len; i++) {
         if (c->in[i] == '\0' || (c->in[i] == '\n' && (i == 0 || c->in[i - 1] != '\r'))) {
-            reply_error(app, c, 400, 0, now); /* fail fast on bare LF / NUL */
-            return;
+            reply_error(app, c, 400, head_method(c), now); /* fail fast on bare LF / NUL */
+            return 0;
         }
-        if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0) {
-            dispatch(app, c, i + 1, now);
-            return;
-        }
+        if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0)
+            return dispatch(app, c, i + 1, now);
     }
     if (c->in_len == sizeof c->in)
-        reply_error(app, c, memchr(c->in, '\n', c->in_len) ? 431 : 414, 0, now);
+        reply_error(app, c, memchr(c->in, '\n', c->in_len) ? 431 : 414, head_method(c), now);
+    return 0;
 }
 
 static void on_write(ok_app *app, conn *c, int stopping, long long now)
@@ -358,10 +381,10 @@ static void on_linger(conn *c)
 
 static void accept_some(ok_app *app, long long now)
 {
-    static const char busy[] =
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-        "Content-Length: 16\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        "{\"error\":\"busy\"}";
+    /* Sent before the request is read, so the method is unknown: no body,
+     * which is correct for GET and HEAD alike. */
+    char busy[HEAD_MAX];
+    size_t busy_len = ok__head(busy, sizeof busy, 503, "text/plain; charset=utf-8", 0, NULL);
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
         conn *c;
@@ -373,7 +396,7 @@ static void accept_some(ok_app *app, long long now)
         }
         if (set_flags(fd) < 0) { close(fd); continue; }
         if (app->nconns >= app->cfg.max_clients || !(c = malloc(sizeof *c))) {
-            ssize_t r = send(fd, busy, sizeof busy - 1, SEND_FLAGS);
+            ssize_t r = send(fd, busy, busy_len, SEND_FLAGS);
             (void)r;
             close(fd);
             continue;
@@ -388,6 +411,16 @@ static void accept_some(ok_app *app, long long now)
     }
 }
 
+/* Enter the stopping phase: no more accepts or reads. Only responses already
+ * being written survive, for at most DRAIN_MS. */
+static void begin_stop(ok_app *app)
+{
+    close(app->lfd);
+    app->lfd = -1;
+    for (size_t i = 0; i < app->cfg.max_clients; i++) /* idle/partial and lingering go now */
+        if (app->conns[i] && app->conns[i]->state != C_WRITE) conn_close(app, i);
+}
+
 int ok_app_run(ok_app *app)
 {
     int stopping = 0, e;
@@ -398,25 +431,18 @@ int ok_app_run(ok_app *app)
     signal(SIGPIPE, SIG_IGN);
 #endif
     for (;;) {
-        size_t n = 0, max = app->cfg.max_clients;
+        size_t n = 0, first, max = app->cfg.max_clients;
         long long now = now_ms(), next = -1;
         int rc, timeout;
 
-        if (app->stop && !stopping) {
-            stopping = 1;
-            drain_until = now + DRAIN_MS;
-            close(app->lfd);
-            app->lfd = -1;
-            for (size_t i = 0; i < max; i++) /* idle/partial and lingering clients go now */
-                if (app->conns[i] && app->conns[i]->state != C_WRITE) conn_close(app, i);
-        }
         if (stopping && (app->nconns == 0 || now >= drain_until)) break;
 
         /* Expire deadlines. */
         for (size_t i = 0; i < max; i++) {
             conn *c = app->conns[i];
             if (!c || c->deadline > now) continue;
-            if (c->state == C_READ && c->in_len > 0 && !stopping) reply_error(app, c, 408, 0, now);
+            if (c->state == C_READ && c->in_len > 0 && !stopping)
+                reply_error(app, c, 408, head_method(c), now);
             else conn_close(app, i);
         }
 
@@ -427,6 +453,7 @@ int ok_app_run(ok_app *app)
             app->pfd[n++].events = POLLIN;
             if (now < app->accept_pause) next = app->accept_pause;
         }
+        first = n;
         for (size_t i = 0; i < max; i++) {
             conn *c = app->conns[i];
             if (!c) continue;
@@ -444,17 +471,25 @@ int ok_app_run(ok_app *app)
             goto fatal;
         }
         now = now_ms();
-        if (app->pfd[0].revents) {
-            char buf[64];
-            while (read(app->wake[0], buf, sizeof buf) > 0) {}
-            app->stop = 1;
+        /* A stop seen in this batch wins over every other event in it. */
+        if (app->pfd[0].revents && wake_drain(app) && !stopping) {
+            stopping = 1;
+            drain_until = now + DRAIN_MS;
+            begin_stop(app);
         }
-        for (size_t k = stopping ? 1 : 2; k < n; k++) {
+        for (size_t k = first; k < n; k++) {
             size_t i = app->pmap[k];
             conn *c = app->conns[i];
-            if (!app->pfd[k].revents || !c) continue;
-            if (c->state == C_READ) on_read(app, c, now);
-            else if (c->state == C_WRITE) on_write(app, c, stopping, now);
+            if (!app->pfd[k].revents || !c) continue; /* !c: closed by begin_stop */
+            if (c->state == C_READ) {
+                /* A handler may have called ok_app_stop: honour it before
+                 * reading any further connection of this batch. */
+                if (on_read(app, c, now) && !stopping && wake_drain(app)) {
+                    stopping = 1;
+                    drain_until = now + DRAIN_MS;
+                    begin_stop(app); /* keeps c: it is now in C_WRITE */
+                }
+            } else if (c->state == C_WRITE) on_write(app, c, stopping, now);
             else on_linger(c);
             if (c->state == C_WRITE && app->pfd[k].events == POLLIN)
                 on_write(app, c, stopping, now); /* try at once; usually completes */
@@ -471,7 +506,7 @@ fatal:
     e = errno;
     for (size_t i = 0; i < app->cfg.max_clients; i++)
         if (app->conns[i]) conn_close(app, i);
-    close(app->lfd);
+    if (app->lfd >= 0) close(app->lfd);
     app->lfd = -1;
     errno = e;
     return -1;
