@@ -1,0 +1,1665 @@
+/* OkCore transport: opt-in write methods with spooled request bodies
+ * (Content-Length and chunked framing, limits, truncation, slow clients,
+ * Origin/Sec-Fetch-Site guards), ok_res_file downloads with single ranges,
+ * ok_res_sse event streams (concurrency, backpressure, cancellation, idle
+ * CPU, stream cap, stop) and ok_res_empty. White-box parser/setter checks
+ * first, then raw HTTP over 127.0.0.1 against in-process servers (inline and
+ * with workers), so ASan/LSan and TSan see everything. File descriptors and
+ * spool files are counted before and after. Linux (uses /proc/self/fd).
+ * Prints "ok N - name"; exit status 0 iff all pass. */
+#include <ok/ok.h>
+
+#include "../src/ok_internal.h" /* white-box: ok__parse_request_ex, struct ok_response */
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static int g_run, g_fail;
+static pthread_mutex_t g_check_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#define CHECK(name, cond)                                                      \
+    do {                                                                       \
+        int ok_ = (cond);                                                      \
+        pthread_mutex_lock(&g_check_mu);                                       \
+        g_run++;                                                               \
+        if (!ok_) g_fail++;                                                    \
+        printf("%s %d - %s\n", ok_ ? "ok" : "not ok", g_run, (name));          \
+        if (!ok_) printf("#   at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+        fflush(stdout);                                                        \
+        pthread_mutex_unlock(&g_check_mu);                                     \
+    } while (0)
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void msleep(long ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+static int count_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    struct dirent *e;
+    int n = 0;
+    if (!d) return -1;
+    while ((e = readdir(d)) != NULL)
+        if (e->d_name[0] != '.') n++;
+    closedir(d);
+    return n - 1; /* the DIR's own fd */
+}
+
+/* Wait (up to ms) for the fd count to drop back to `want`. */
+static int fds_settle(int want, long ms)
+{
+    long long end = now_ms() + ms;
+    int n;
+    while ((n = count_fds()) != want && now_ms() < end) msleep(10);
+    return n;
+}
+
+static int dir_entries(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    int n = 0;
+    if (!d) return -1;
+    while ((e = readdir(d)) != NULL)
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) n++;
+    closedir(d);
+    return n;
+}
+
+static unsigned long long fnv(const unsigned char *p, size_t n, unsigned long long h)
+{
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ULL;
+    return h;
+}
+#define FNV0 14695981039346656037ULL
+
+/* Deterministic test data. */
+#define MAIN_SIZE (3 * 1024 * 1024 + 5)
+#define BIG_SIZE (16 * 1024 * 1024)
+#define UP_BIG (3 * 1024 * 1024 + 17)
+static unsigned char *g_data; /* BIG_SIZE pattern bytes */
+static char g_dir[64], g_main_path[128], g_big_path[128], g_empty_path[128];
+
+static void make_data(void)
+{
+    unsigned x = 2463534242u;
+    g_data = malloc(BIG_SIZE);
+    for (size_t i = 0; i < BIG_SIZE; i++) {
+        x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+        g_data[i] = (unsigned char)x;
+    }
+}
+
+static int write_file(const char *path, const unsigned char *p, size_t n)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    while (fd >= 0 && n) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) break;
+        p += w, n -= (size_t)w;
+    }
+    if (fd >= 0) close(fd);
+    return fd >= 0 && n == 0 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------ handlers */
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_calls; /* write_handler invocations */
+
+static int calls(void)
+{
+    int n;
+    pthread_mutex_lock(&g_mu);
+    n = g_calls;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+/* Echo method, path, size and FNV-1a of the body, and verify the borrowed fd:
+ * regular, at offset 0, exactly body_size bytes, rewindable. */
+static int w_handler(const ok_request *req, ok_response *res, void *user)
+{
+    const char *path = ok_req_path(req);
+    int fd = ok_req_body_fd(req), good = 1;
+    size_t n = ok_req_body_size(req), got = 0;
+    unsigned long long h = FNV0;
+    char hex[24], tok[32];
+    (void)user;
+    pthread_mutex_lock(&g_mu);
+    g_calls++;
+    pthread_mutex_unlock(&g_mu);
+    if (strcmp(path, "/deny") == 0 &&
+        (ok_req_header(req, "X-Token", tok, sizeof tok) != OK_PARAM_OK || strcmp(tok, "secret") != 0))
+        return ok_res_error(res, 401, "denied"); /* app-level access check */
+    if (strcmp(path, "/empty") == 0) return ok_res_empty(res, 204);
+    if (strcmp(path, "/created") == 0) return ok_res_empty(res, 201);
+    if (fd >= 0) {
+        struct stat st;
+        unsigned char buf[65536], first[16];
+        ssize_t r;
+        size_t nfirst = 0;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != n ||
+            lseek(fd, 0, SEEK_CUR) != 0)
+            good = 0;
+        while ((r = read(fd, buf, sizeof buf)) > 0) {
+            if (!got) memcpy(first, buf, nfirst = (size_t)r < sizeof first ? (size_t)r : sizeof first);
+            h = fnv(buf, (size_t)r, h);
+            got += (size_t)r;
+        }
+        if (got != n || lseek(fd, 0, SEEK_SET) != 0 || read(fd, buf, nfirst) != (ssize_t)nfirst ||
+            memcmp(buf, first, nfirst) != 0)
+            good = 0;
+    } else if (n != 0) {
+        good = 0;
+    }
+    snprintf(hex, sizeof hex, "%016llx", h);
+    {
+        ok_json_field f[] = { OK_JSON_STR("m", ok_req_method(req)), OK_JSON_STR("p", path),
+                              OK_JSON_NUM("n", (long long)n), OK_JSON_STR("h", hex),
+                              OK_JSON_BOOLEAN("fd", fd >= 0), OK_JSON_BOOLEAN("good", good) };
+        return ok_res_json(res, 200, f, OK_COUNTOF(f));
+    }
+}
+
+static int h_ping(const ok_request *req, ok_response *res, void *user)
+{
+    ok_json_field f[] = { OK_JSON_BOOLEAN("ok", 1) };
+    (void)req, (void)user;
+    return ok_res_json(res, 200, f, OK_COUNTOF(f));
+}
+
+/* /file?w=main|big|empty[&etag=1]: opens, moves its own offset to 7, hands
+ * the fd to ok_res_file, checks the offset is untouched and closes it. */
+static int h_file(const ok_request *req, ok_response *res, void *user)
+{
+    char w[16], e[4];
+    const char *path = g_main_path;
+    int fd, rc;
+    (void)user;
+    if (ok_req_param(req, "w", w, sizeof w, NULL) == OK_PARAM_OK)
+        path = strcmp(w, "big") == 0 ? g_big_path : strcmp(w, "empty") == 0 ? g_empty_path : g_main_path;
+    if ((fd = open(path, O_RDONLY)) < 0) return -1;
+    lseek(fd, 7, SEEK_SET);
+    rc = ok_res_file(res, req, fd, "application/octet-stream");
+    if (rc == 0 && lseek(fd, 0, SEEK_CUR) != 7) rc = -1;
+    close(fd);
+    if (rc == 0 && ok_req_param(req, "etag", e, sizeof e, NULL) == OK_PARAM_OK) rc = ok_res_cache(res, "f1", 0);
+    return rc;
+}
+
+/* ---- event-stream producers ---- */
+
+enum { P_COUNT, P_FOREVER, P_FLOOD, P_WAIT };
+
+typedef struct producer {
+    pthread_t th;
+    int used, wfd, mode, n, delay, epipe;
+    long long epipe_at, started;
+    size_t written, flood;
+} producer;
+
+#define MAX_PROD 160
+static producer g_prod[MAX_PROD];
+static int g_nprod, g_go;
+static pthread_cond_t g_go_cv = PTHREAD_COND_INITIALIZER;
+
+static size_t event(char *buf, size_t cap, int i)
+{
+    int n = snprintf(buf, cap, "id: %d\ndata: event %d of the stream\n\n", i, i);
+    return (size_t)n;
+}
+
+static void expected_events(char *buf, size_t cap, int n)
+{
+    size_t len = 0;
+    buf[0] = '\0';
+    for (int i = 0; i < n && len < cap; i++) len += event(buf + len, cap - len, i);
+}
+
+/* epipe/epipe_at/flood/written are read by the test thread: under g_mu. */
+static void saw_epipe(producer *p)
+{
+    pthread_mutex_lock(&g_mu);
+    p->epipe = 1;
+    p->epipe_at = now_ms();
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int pwrite_all(producer *p, const char *s, size_t n)
+{
+    while (n) {
+        ssize_t w = write(p->wfd, s, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EPIPE) saw_epipe(p);
+            return -1;
+        }
+        s += w, n -= (size_t)w;
+    }
+    return 0;
+}
+
+static void *producer_main(void *arg)
+{
+    producer *p = arg;
+    char ev[256];
+    long long give_up = now_ms() + 15000; /* never hang the suite */
+    if (p->mode == P_COUNT) {
+        for (int i = 0; i < p->n; i++) {
+            if (pwrite_all(p, ev, event(ev, sizeof ev, i)) != 0) break;
+            if (p->delay) msleep(p->delay);
+        }
+    } else if (p->mode == P_FOREVER) {
+        for (int i = 0; now_ms() < give_up; i++) {
+            if (pwrite_all(p, ev, event(ev, sizeof ev, i)) != 0) break;
+            msleep(p->delay ? p->delay : 10);
+        }
+    } else if (p->mode == P_FLOOD) {
+        /* Non-blocking until the pipe is full: measures how much the host
+         * accepts from a producer whose client does not read. Then wait for
+         * the host to cut the stalled client (EPIPE). */
+        char line[1024];
+        size_t written = 0;
+        memset(line, 'x', sizeof line);
+        memcpy(line, "data: ", 6);
+        line[1022] = '\n', line[1023] = '\n';
+        fcntl(p->wfd, F_SETFL, fcntl(p->wfd, F_GETFL) | O_NONBLOCK);
+        while (now_ms() < give_up) {
+            ssize_t w = write(p->wfd, line, sizeof line);
+            if (w > 0) {
+                written += (size_t)w;
+                pthread_mutex_lock(&g_mu);
+                p->written = written;
+                pthread_mutex_unlock(&g_mu);
+                continue;
+            }
+            if (w < 0 && errno == EAGAIN) {
+                struct pollfd q = { p->wfd, POLLOUT, 0 };
+                pthread_mutex_lock(&g_mu);
+                if (!p->flood) p->flood = written ? written : 1;
+                pthread_mutex_unlock(&g_mu);
+                poll(&q, 1, 50);
+                continue;
+            }
+            if (w < 0 && errno == EPIPE) saw_epipe(p);
+            break;
+        }
+    } else { /* P_WAIT: one event, wait for g_go, one more, close */
+        if (pwrite_all(p, ev, event(ev, sizeof ev, 0)) == 0) {
+            pthread_mutex_lock(&g_mu);
+            while (!g_go) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += 1;
+                pthread_cond_timedwait(&g_go_cv, &g_mu, &ts);
+                if (now_ms() > give_up) break;
+            }
+            pthread_mutex_unlock(&g_mu);
+            pwrite_all(p, ev, event(ev, sizeof ev, 1));
+        }
+    }
+    close(p->wfd);
+    return NULL;
+}
+
+/* /sse?mode=count|forever|flood|wait&n=N&delay=MS */
+static int h_sse(const ok_request *req, ok_response *res, void *user)
+{
+    char v[16];
+    int fds[2], idx;
+    producer *p;
+    (void)user;
+    pthread_mutex_lock(&g_mu);
+    idx = g_nprod < MAX_PROD ? g_nprod++ : -1;
+    pthread_mutex_unlock(&g_mu);
+    if (idx < 0 || pipe(fds) != 0) return -1;
+    p = &g_prod[idx];
+    memset(p, 0, sizeof *p);
+    p->wfd = fds[1];
+    p->n = ok_req_param(req, "n", v, sizeof v, NULL) == OK_PARAM_OK ? atoi(v) : 3;
+    p->delay = ok_req_param(req, "delay", v, sizeof v, NULL) == OK_PARAM_OK ? atoi(v) : 0;
+    p->mode = P_COUNT;
+    if (ok_req_param(req, "mode", v, sizeof v, NULL) == OK_PARAM_OK)
+        p->mode = strcmp(v, "forever") == 0 ? P_FOREVER : strcmp(v, "flood") == 0 ? P_FLOOD
+                : strcmp(v, "wait") == 0 ? P_WAIT : P_COUNT;
+    p->started = now_ms();
+    if (ok_res_sse(res, fds[0]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    close(fds[0]); /* the host holds its own duplicate */
+    if (pthread_create(&p->th, NULL, producer_main, p) != 0) {
+        close(fds[1]);
+        return -1;
+    }
+    pthread_mutex_lock(&g_mu);
+    p->used = 1;
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+static void join_producers(void)
+{
+    for (int i = 0; i < MAX_PROD; i++) {
+        int used;
+        pthread_mutex_lock(&g_mu);
+        used = g_prod[i].used;
+        g_prod[i].used = 0;
+        pthread_mutex_unlock(&g_mu);
+        if (used) pthread_join(g_prod[i].th, NULL);
+    }
+    pthread_mutex_lock(&g_mu);
+    g_nprod = 0;
+    g_go = 0;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static const ok_route routes[] = { { "/ping", h_ping }, { "/file", h_file }, { "/sse", h_sse } };
+
+/* ------------------------------------------------------------ server */
+
+typedef struct server {
+    ok_app *app;
+    pthread_t th;
+    int rc;
+    unsigned port;
+    long long stopped_in; /* ms from ok_app_stop to ok_app_run returning */
+} server;
+
+static void *run_main(void *arg)
+{
+    server *s = arg;
+    s->rc = ok_app_run(s->app);
+    return NULL;
+}
+
+static int srv_start(server *s, unsigned workers, int writes, size_t max_upload, unsigned timeout_ms,
+                     unsigned max_clients)
+{
+    ok_config cfg;
+    memset(s, 0, sizeof *s);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.routes = routes;
+    cfg.route_count = OK_COUNTOF(routes);
+    cfg.workers = workers;
+    cfg.timeout_ms = timeout_ms;
+    cfg.max_clients = max_clients;
+    if (writes) cfg.write_handler = w_handler;
+    cfg.max_upload = max_upload;
+    if (!(s->app = ok_app_open(&cfg))) return -1;
+    s->port = ok_app_port(s->app);
+    if (pthread_create(&s->th, NULL, run_main, s) != 0) {
+        ok_app_free(s->app);
+        return -1;
+    }
+    return 0;
+}
+
+static int srv_stop(server *s)
+{
+    long long t = now_ms();
+    ok_app_stop(s->app);
+    pthread_join(s->th, NULL);
+    s->stopped_in = now_ms() - t;
+    ok_app_free(s->app);
+    return s->rc;
+}
+
+/* ------------------------------------------------------------ client */
+
+static int lo_connect(unsigned port, int rcvbuf)
+{
+    struct sockaddr_in sa;
+    struct timeval tv = { 10, 0 };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (rcvbuf) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int send_all(int fd, const void *p, size_t n)
+{
+    const char *s = p;
+    while (n) {
+        ssize_t w = send(fd, s, n, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        s += w, n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int send_str(int fd, const char *s) { return send_all(fd, s, strlen(s)); }
+
+typedef struct hres {
+    int status;
+    char *buf; /* whole reply, NUL-terminated */
+    size_t len;
+    char head[4096];
+    const char *body;
+    size_t body_len;
+} hres;
+
+static void parse_resp(hres *r)
+{
+    char *e;
+    r->status = 0;
+    r->head[0] = '\0';
+    r->body = NULL;
+    r->body_len = 0;
+    if (!r->buf) return;
+    if (sscanf(r->buf, "HTTP/1.1 %d", &r->status) != 1) r->status = 0;
+    if ((e = strstr(r->buf, "\r\n\r\n")) != NULL && (size_t)(e + 4 - r->buf) < sizeof r->head) {
+        memcpy(r->head, r->buf, (size_t)(e + 4 - r->buf));
+        r->head[e + 4 - r->buf] = '\0';
+        r->body = e + 4;
+        r->body_len = r->len - (size_t)(r->body - r->buf);
+    }
+}
+
+/* Read to EOF (or error/timeout) and parse. */
+static void read_resp(int fd, hres *r)
+{
+    size_t cap = 1 << 16;
+    memset(r, 0, sizeof *r);
+    if (!(r->buf = malloc(cap))) return;
+    for (;;) {
+        ssize_t k;
+        if (r->len + 1 >= cap) {
+            char *nb = realloc(r->buf, cap * 2);
+            if (!nb) break;
+            r->buf = nb, cap *= 2;
+        }
+        if ((k = recv(fd, r->buf + r->len, cap - 1 - r->len, 0)) <= 0) {
+            if (k < 0 && errno == EINTR) continue;
+            break;
+        }
+        r->len += (size_t)k;
+    }
+    r->buf[r->len] = '\0';
+    parse_resp(r);
+}
+
+/* One request: head (method, target, extra header lines) + body bytes. */
+static int fetch(unsigned port, const char *method, const char *target, const char *extra, const void *body,
+                 size_t blen, hres *r)
+{
+    char head[4096];
+    int fd = lo_connect(port, 0);
+    memset(r, 0, sizeof *r);
+    if (fd < 0) return -1;
+    snprintf(head, sizeof head, "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s\r\n", method, target, port,
+             extra ? extra : "");
+    if (send_str(fd, head) == 0 && blen) send_all(fd, body, blen);
+    read_resp(fd, r);
+    close(fd);
+    return 0;
+}
+
+static int has(const hres *r, const char *s) { return strstr(r->head, s) != NULL; }
+
+static int body_is(const hres *r, const char *s)
+{
+    return r->body && r->body_len == strlen(s) && memcmp(r->body, s, r->body_len) == 0;
+}
+
+/* Expected JSON of w_handler for a body. */
+static void echo_json(char *out, size_t cap, const char *m, const char *p, const unsigned char *b, size_t n)
+{
+    snprintf(out, cap, "{\"m\":\"%s\",\"p\":\"%s\",\"n\":%zu,\"h\":\"%016llx\",\"fd\":%s,\"good\":true}", m, p,
+             n, fnv(b, n, FNV0), n ? "true" : "false");
+}
+
+static int echo_ok(const hres *r, const char *m, const char *p, const unsigned char *b, size_t n)
+{
+    char want[256];
+    echo_json(want, sizeof want, m, p, b, n);
+    return r->status == 200 && body_is(r, want);
+}
+
+/* Chunked encoding of data[0..n) with sizes cycling through `sizes`. */
+static char *chunked(const unsigned char *data, size_t n, const size_t *sizes, size_t nsizes, size_t *out_len)
+{
+    size_t cap = 2 * n + 64, len = 0, k = 0, i = 0;
+    char *b = malloc(cap + 64);
+    while (b && i < n) {
+        size_t c = sizes[k++ % nsizes], need;
+        if (c > n - i) c = n - i;
+        need = len + 32 + c;
+        if (need > cap) {
+            char *nb = realloc(b, (cap = need * 2) + 64);
+            if (!nb) { free(b); return NULL; }
+            b = nb;
+        }
+        len += (size_t)sprintf(b + len, k % 3 == 0 ? "%zX\r\n" : k % 3 == 1 ? "%zx\r\n" : "000%zx\r\n", c);
+        memcpy(b + len, data + i, c);
+        len += c;
+        memcpy(b + len, "\r\n", 2);
+        len += 2;
+        i += c;
+    }
+    if (b) {
+        memcpy(b + len, "0\r\n\r\n", 5);
+        len += 5;
+    }
+    *out_len = len;
+    return b;
+}
+
+/* ------------------------------------------------------------ white-box */
+
+static int parse_w(const char *text, int writes, ok_request *req)
+{
+    static char buf[4096];
+    size_t n = strlen(text);
+    memcpy(buf, text, n + 1);
+    memset(req, 0, sizeof *req);
+    return ok__parse_request_ex(buf, n, 8080, writes, req);
+}
+
+#define H "Host: 127.0.0.1:8080\r\n"
+
+static void test_parse_unit(void)
+{
+    ok_request q;
+    CHECK("PUT with Content-Length", parse_w("PUT /a HTTP/1.1\r\n" H "Content-Length: 5\r\n\r\n", 1, &q) == 0 &&
+                                         q.is_write && q.body_mode == OK_BODY_LENGTH && q.content_length == 5 &&
+                                         strcmp(q.method, "PUT") == 0);
+    CHECK("19-digit length ok", parse_w("POST / HTTP/1.1\r\n" H "Content-Length: 9999999999999999999\r\n\r\n", 1,
+                                        &q) == 0 && q.content_length == 9999999999999999999ULL);
+    CHECK("Content-Length 0 = no body", parse_w("POST / HTTP/1.1\r\n" H "Content-Length: 0\r\n\r\n", 1, &q) == 0 &&
+                                            q.body_mode == OK_BODY_NONE);
+    CHECK("no framing = no body", parse_w("DELETE /x HTTP/1.1\r\n" H "\r\n", 1, &q) == 0 && q.is_write &&
+                                      q.body_mode == OK_BODY_NONE);
+    {
+        static const char *bad[] = { "Content-Length: 5\r\nContent-Length: 5\r\n", "Content-Length: 5, 5\r\n",
+                                     "Content-Length: +5\r\n", "Content-Length: -1\r\n", "Content-Length: 0x5\r\n",
+                                     "Content-Length:\r\n", "Content-Length: 1 2\r\n",
+                                     "Content-Length: 10000000000000000000\r\n",
+                                     "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+                                     "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                                     "Expect: 100-continue\r\nExpect: 100-continue\r\n",
+                                     "Sec-Fetch-Site: none\r\nSec-Fetch-Site: none\r\n" };
+        int all = 1;
+        for (size_t i = 0; i < OK_COUNTOF(bad); i++) {
+            char t[512];
+            snprintf(t, sizeof t, "POST / HTTP/1.1\r\n" H "%s\r\n", bad[i]);
+            if (parse_w(t, 1, &q) != 400) all = 0, printf("# bad framing accepted: %s", bad[i]);
+        }
+        CHECK("duplicate/list/signed/hex/overflow/CL+TE framing -> 400", all);
+    }
+    CHECK("chunked (any case)", parse_w("PATCH / HTTP/1.1\r\n" H "Transfer-Encoding: ChUnKeD\r\n\r\n", 1, &q) == 0 &&
+                                    q.body_mode == OK_BODY_CHUNKED);
+    CHECK("other codings -> 501", parse_w("PUT / HTTP/1.1\r\n" H "Transfer-Encoding: gzip, chunked\r\n\r\n", 1, &q) ==
+                                          501 &&
+                                      parse_w("PUT / HTTP/1.1\r\n" H "Transfer-Encoding: chunked, chunked\r\n\r\n", 1,
+                                              &q) == 501 &&
+                                      parse_w("PUT / HTTP/1.1\r\n" H "Transfer-Encoding: identity\r\n\r\n", 1, &q) == 501);
+    CHECK("Expect: 100-continue", parse_w("PUT / HTTP/1.1\r\n" H "Expect: 100-Continue\r\nContent-Length: 1\r\n\r\n", 1,
+                                          &q) == 0 && q.expect_continue);
+    CHECK("other Expect -> 417", parse_w("PUT / HTTP/1.1\r\n" H "Expect: something\r\n\r\n", 1, &q) == 417);
+    CHECK("Sec-Fetch-Site cross-site/same-site -> 403",
+          parse_w("POST / HTTP/1.1\r\n" H "Sec-Fetch-Site: cross-site\r\n\r\n", 1, &q) == 403 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Sec-Fetch-Site: same-site\r\n\r\n", 1, &q) == 403 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Sec-Fetch-Site: SAME-ORIGIN\r\n\r\n", 1, &q) == 403);
+    CHECK("Sec-Fetch-Site same-origin/none ok",
+          parse_w("POST / HTTP/1.1\r\n" H "Sec-Fetch-Site: same-origin\r\n\r\n", 1, &q) == 0 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Sec-Fetch-Site: none\r\n\r\n", 1, &q) == 0);
+    CHECK("foreign Origin on a write -> 403",
+          parse_w("POST / HTTP/1.1\r\n" H "Origin: http://evil.example\r\nContent-Length: 1\r\n\r\n", 1, &q) == 403 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Origin: null\r\n\r\n", 1, &q) == 403 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Origin: http://127.0.0.1:8081\r\n\r\n", 1, &q) == 403 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Origin: http://localhost:8080\r\n\r\n", 1, &q) == 0);
+    {
+        static const char *dav[] = { "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "PATCH" };
+        int all = 1;
+        for (size_t i = 0; i < OK_COUNTOF(dav); i++) {
+            char t[256];
+            snprintf(t, sizeof t, "%s /d HTTP/1.1\r\n" H "\r\n", dav[i]);
+            if (parse_w(t, 1, &q) != 0 || !q.is_write || parse_w(t, 0, &q) != 405) all = 0;
+        }
+        CHECK("WebDAV verbs: writes only when enabled", all);
+    }
+    CHECK("OPTIONS/TRACE/lowercase still 405 with writes",
+          parse_w("OPTIONS / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405 &&
+              parse_w("TRACE / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405 &&
+              parse_w("post / HTTP/1.1\r\n" H "\r\n", 1, &q) == 405);
+    CHECK("writes off: 0.2 rules (POST 405, body 400, TE 400)",
+          parse_w("POST / HTTP/1.1\r\n" H "\r\n", 0, &q) == 405 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Content-Length: 5\r\n\r\n", 0, &q) == 400 &&
+              parse_w("PUT / HTTP/1.1\r\n" H "Transfer-Encoding: chunked\r\n\r\n", 0, &q) == 400 &&
+              parse_w("POST / HTTP/1.1\r\n" H "Content-Length: 0\r\n\r\n", 0, &q) == 405);
+    CHECK("writes on: GET/HEAD keep refusing bodies",
+          parse_w("GET / HTTP/1.1\r\n" H "Content-Length: 3\r\n\r\n", 1, &q) == 400 &&
+              parse_w("HEAD / HTTP/1.1\r\n" H "Transfer-Encoding: chunked\r\n\r\n", 1, &q) == 400 &&
+              parse_w("GET / HTTP/1.1\r\n" H "Content-Length: 0\r\n\r\n", 1, &q) == 0 && !q.is_write);
+    {
+        char head[OK_HEAD_MAX];
+        CHECK("405 Allow lists write methods only when enabled",
+              ok__head_ex(head, sizeof head, 405, "application/json", 2, NULL, 1) &&
+                  strstr(head, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, "
+                               "MOVE, LOCK, UNLOCK\r\n") &&
+                  ok__head_ex(head, sizeof head, 405, "application/json", 2, NULL, 0) &&
+                  strstr(head, "\r\nAllow: GET, HEAD\r\n"));
+    }
+}
+
+static void test_setters_unit(void)
+{
+    static ok_response res, res2;
+    ok_request q;
+    char head[OK_HEAD_MAX];
+    int p[2], sp[2], fd, wfd, base = count_fds();
+    long long size = MAIN_SIZE;
+
+    memset(&res, 0, sizeof res);
+    CHECK("empty 204", ok_res_empty(&res, 204) == 0 && res.status == 204 && res.len == 0 && !res.mime[0]);
+    ok__head(head, sizeof head, 204, res.mime, 0, &res);
+    CHECK("204 head: no Content-Type/Length", !strstr(head, "\r\nContent-Length:") && !strstr(head, "\r\nContent-Type:") &&
+                                                  strncmp(head, "HTTP/1.1 204 No Content\r\n", 25) == 0);
+    CHECK("empty 201", ok_res_empty(&res, 201) == 0);
+    ok__head(head, sizeof head, 201, res.mime, 0, &res);
+    CHECK("201 empty head: Content-Length 0, no type",
+          strstr(head, "\r\nContent-Length: 0\r\n") && !strstr(head, "\r\nContent-Type:"));
+    errno = 0;
+    CHECK("empty: bad statuses EINVAL, previous kept",
+          ok_res_empty(&res, 205) == -1 && errno == EINVAL && ok_res_empty(&res, 304) == -1 &&
+              ok_res_empty(&res, 199) == -1 && ok_res_empty(&res, 600) == -1 && ok_res_empty(NULL, 204) == -1 &&
+              res.status == 201);
+
+    if (pipe(p) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+        CHECK("pipe", 0);
+        return;
+    }
+    fd = open(g_main_path, O_RDONLY);
+    wfd = open(g_main_path, O_WRONLY);
+    errno = 0;
+    CHECK("file: pipe/write-only/-1/bad mime -> EINVAL, previous kept",
+          ok_res_file(&res, NULL, p[0], "a/b") == -1 && errno == EINVAL &&
+              ok_res_file(&res, NULL, wfd, "a/b") == -1 && ok_res_file(&res, NULL, -1, "a/b") == -1 &&
+              ok_res_file(&res, NULL, fd, "bad\r\nmime") == -1 && ok_res_file(&res, NULL, fd, NULL) == -1 &&
+              ok_res_file(&res, NULL, fd, "") == -1 && res.status == 201 && res.kind == OK_RK_BODY);
+    CHECK("file: full 200", ok_res_file(&res, NULL, fd, "video/mp4") == 0 && res.kind == OK_RK_FILE &&
+                                res.status == 200 && res.fd != fd && res.file_off == 0 && res.file_len == size &&
+                                !res.crange && count_fds() == base + 7);
+    ok__head(head, sizeof head, res.status, res.mime, res.len, &res);
+    CHECK("file head: length, type, Accept-Ranges", strstr(head, "\r\nContent-Type: video/mp4\r\nContent-Length: 3145733\r\n") &&
+                                                        strstr(head, "\r\nAccept-Ranges: bytes\r\n") &&
+                                                        !strstr(head, "Content-Range"));
+    CHECK("file: dup is close-on-exec", (fcntl(res.fd, F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK("cache on a file reply", ok_res_cache(&res, "v1", 1) == 0 && res.immutable);
+    CHECK("json replaces the file and closes the dup", ok_res_error(&res, 404, "x") == 0 &&
+                                                            res.kind == OK_RK_BODY && count_fds() == base + 6);
+    CHECK("sse: regular file / write end / -1 -> EINVAL",
+          ok_res_sse(&res, fd) == -1 && errno == EINVAL && ok_res_sse(&res, p[1]) == -1 &&
+              ok_res_sse(&res, -1) == -1 && res.status == 404);
+    CHECK("sse: pipe read end", ok_res_sse(&res, p[0]) == 0 && res.kind == OK_RK_SSE && res.status == 200 &&
+                                    strcmp(res.mime, "text/event-stream") == 0 &&
+                                    (fcntl(res.fd, F_GETFL) & O_NONBLOCK) && count_fds() == base + 7);
+    ok__head(head, sizeof head, res.status, res.mime, res.len, &res);
+    CHECK("sse head: event-stream, no-store, no Content-Length",
+          strstr(head, "\r\nContent-Type: text/event-stream\r\n") && strstr(head, "Cache-Control: no-store\r\n") &&
+              !strstr(head, "Content-Length"));
+    CHECK("cache on an event stream: EINVAL", ok_res_cache(&res, "v1", 0) == -1 && errno == EINVAL);
+    CHECK("X- header on an event stream ok", ok_res_header(&res, "X-Stream", "1") == 0);
+    CHECK("sse: AF_UNIX stream socket", ok_res_sse(&res, sp[0]) == 0 && res.kind == OK_RK_SSE &&
+                                            count_fds() == base + 7);
+    CHECK("304 replaces the stream and closes it", ok_res_not_modified(&res, "e") == 0 && res.kind == OK_RK_BODY &&
+                                                       count_fds() == base + 6);
+    /* Ranges, white-box: parse real request heads. */
+    {
+        static const struct { const char *hdr; int status; long long off, len; } rc[] = {
+            { "Range: bytes=0-0\r\n", 206, 0, 1 },
+            { "Range: bytes=10-19\r\n", 206, 10, 10 },
+            { "Range: bytes=-5\r\n", 206, MAIN_SIZE - 5, 5 },
+            { "Range: bytes=3145700-\r\n", 206, 3145700, MAIN_SIZE - 3145700 },
+            { "Range: bytes=3145732-3145732\r\n", 206, MAIN_SIZE - 1, 1 },
+            { "Range: bytes=0-99999999999999999999999\r\n", 206, 0, MAIN_SIZE },
+            { "Range: bytes=-99999999\r\n", 206, 0, MAIN_SIZE },
+            { "Range: BYTES=1-2\r\n", 206, 1, 2 },
+            { "Range: bytes=3145733-\r\n", 416, 0, 0 },
+            { "Range: bytes=99999999999999999999999-\r\n", 416, 0, 0 },
+            { "Range: bytes=-0\r\n", 416, 0, 0 },
+            { "Range: bytes=5-2\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes=0-1,5-6\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes=0-1, 5-6\r\n", 200, 0, MAIN_SIZE },
+            { "Range: items=0-1\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes= 0-1\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes=-\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes=a-b\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes=0-0\r\nIf-Range: \"x\"\r\n", 200, 0, MAIN_SIZE },
+            { "Range: bytes=0-0\r\nRange: bytes=1-1\r\n", 200, 0, MAIN_SIZE },
+        };
+        int all = 1;
+        for (size_t i = 0; i < OK_COUNTOF(rc); i++) {
+            char t[512];
+            int st;
+            snprintf(t, sizeof t, "GET /f HTTP/1.1\r\n" H "%s\r\n", rc[i].hdr);
+            memset(&res2, 0, sizeof res2);
+            if (parse_w(t, 0, &q) != 0 || ok_res_file(&res2, &q, fd, "a/b") != 0) {
+                all = 0;
+                continue;
+            }
+            st = res2.status;
+            if (st != rc[i].status ||
+                (st != 416 && (res2.kind != OK_RK_FILE || res2.file_off != rc[i].off || res2.file_len != rc[i].len ||
+                               res2.crange != (st == 206))) ||
+                (st == 416 && (res2.kind != OK_RK_BODY || res2.crange != 2 || res2.file_size != MAIN_SIZE))) {
+                all = 0;
+                printf("# range case %zu (%s) -> %d off %lld len %lld\n", i, rc[i].hdr, st, res2.file_off,
+                       res2.file_len);
+            }
+            ok__res_reset(&res2);
+        }
+        CHECK("single ranges: 206/416/ignored", all && count_fds() == base + 6);
+        parse_w("GET /f HTTP/1.1\r\n" H "Range: bytes=10-19\r\n\r\n", 0, &q);
+        ok_res_file(&res2, &q, fd, "a/b");
+        ok__head(head, sizeof head, res2.status, res2.mime, res2.len, &res2);
+        CHECK("206 head", strncmp(head, "HTTP/1.1 206 Partial Content\r\n", 30) == 0 &&
+                              strstr(head, "\r\nContent-Length: 10\r\n") &&
+                              strstr(head, "\r\nContent-Range: bytes 10-19/3145733\r\n"));
+        ok__res_reset(&res2);
+        parse_w("HEAD /f HTTP/1.1\r\n" H "Range: bytes=-1\r\n\r\n", 0, &q);
+        CHECK("HEAD honours Range like GET", ok_res_file(&res2, &q, fd, "a/b") == 0 && res2.status == 206);
+        ok__res_reset(&res2);
+        parse_w("POST /f HTTP/1.1\r\n" H "Range: bytes=0-0\r\n\r\n", 1, &q);
+        CHECK("write methods ignore Range", ok_res_file(&res2, &q, fd, "a/b") == 0 && res2.status == 200);
+        ok__res_reset(&res2);
+        parse_w("GET /f HTTP/1.1\r\n" H "Range: bytes=5000000-\r\n\r\n", 0, &q);
+        ok_res_file(&res2, &q, fd, "a/b");
+        ok__head(head, sizeof head, res2.status, res2.mime, res2.len, &res2);
+        CHECK("416 head + JSON body", strncmp(head, "HTTP/1.1 416 Range Not Satisfiable\r\n", 36) == 0 &&
+                                          strstr(head, "\r\nContent-Range: bytes */3145733\r\n") &&
+                                          strstr(head, "\r\nContent-Type: application/json\r\n") && res2.len > 0);
+        CHECK("cache after 416: EINVAL", ok_res_cache(&res2, "x", 0) == -1);
+        ok__res_reset(&res2);
+    }
+    ok__res_reset(&res);
+    close(fd);
+    close(wfd);
+    close(p[0]), close(p[1]), close(sp[0]), close(sp[1]);
+    CHECK("white-box setters leak no fd", count_fds() == base);
+}
+
+/* ------------------------------------------------------------ uploads */
+
+static void test_uploads(unsigned workers)
+{
+    server s;
+    hres r;
+    char name[200], hdr[512];
+    const char *mode = workers ? "workers" : "inline";
+    int c0;
+    size_t clen;
+    char *enc;
+#define T(what) (snprintf(name, sizeof name, "%s: %s", mode, what), name)
+
+    if (srv_start(&s, workers, 1, 4 * 1024 * 1024, 2000, 0) != 0) {
+        CHECK(T("server start"), 0);
+        return;
+    }
+    c0 = calls();
+    snprintf(hdr, sizeof hdr, "Content-Length: %d\r\n", 11);
+    fetch(s.port, "PUT", "/a/b.txt?x=1", hdr, g_data, 11, &r);
+    CHECK(T("PUT small body"), echo_ok(&r, "PUT", "/a/b.txt", g_data, 11) && has(&r, "Connection: close"));
+    free(r.buf);
+    fetch(s.port, "POST", "/none", NULL, NULL, 0, &r);
+    CHECK(T("POST without body: fd -1, size 0"), echo_ok(&r, "POST", "/none", NULL, 0));
+    free(r.buf);
+    fetch(s.port, "POST", "/zero", "Content-Length: 0\r\n", NULL, 0, &r);
+    CHECK(T("POST Content-Length 0"), echo_ok(&r, "POST", "/zero", NULL, 0));
+    free(r.buf);
+    fetch(s.port, "DELETE", "/x", NULL, NULL, 0, &r);
+    CHECK(T("DELETE reaches write_handler"), echo_ok(&r, "DELETE", "/x", NULL, 0));
+    free(r.buf);
+    fetch(s.port, "PROPFIND", "/dav/", "Content-Length: 5\r\nDepth: 1\r\n", "<x/>\n", 5, &r);
+    CHECK(T("PROPFIND with body (method kept)"), echo_ok(&r, "PROPFIND", "/dav/", (const unsigned char *)"<x/>\n", 5));
+    free(r.buf);
+    fetch(s.port, "MKCOL", "/ping", NULL, NULL, 0, &r);
+    CHECK(T("write methods ignore routes"), echo_ok(&r, "MKCOL", "/ping", NULL, 0));
+    free(r.buf);
+
+    snprintf(hdr, sizeof hdr, "Content-Length: %d\r\n", UP_BIG);
+    fetch(s.port, "PUT", "/big", hdr, g_data, UP_BIG, &r);
+    CHECK(T("PUT 3 MiB + 17 (Content-Length), byte-exact"), echo_ok(&r, "PUT", "/big", g_data, UP_BIG));
+    free(r.buf);
+    {
+        static const size_t sizes[] = { 1, 7, 4096, 65536, 100003, 3, 2 * 1024 * 1024 };
+        enc = chunked(g_data + 5, UP_BIG, sizes, OK_COUNTOF(sizes), &clen);
+        fetch(s.port, "POST", "/chunked", "Transfer-Encoding: chunked\r\n", enc, clen, &r);
+        CHECK(T("POST 3 MiB chunked (mixed sizes, hex case, leading zeros)"),
+              echo_ok(&r, "POST", "/chunked", g_data + 5, UP_BIG));
+        free(r.buf);
+        free(enc);
+    }
+    fetch(s.port, "POST", "/c0", "Transfer-Encoding: chunked\r\n", "0\r\n\r\n", 5, &r);
+    CHECK(T("empty chunked body: fd -1"), echo_ok(&r, "POST", "/c0", NULL, 0));
+    free(r.buf);
+    {
+        static const size_t sizes[] = { 1 };
+        enc = chunked(g_data, 300, sizes, 1, &clen);
+        fetch(s.port, "PATCH", "/tiny", "Transfer-Encoding: chunked\r\n", enc, clen, &r);
+        CHECK(T("300 one-byte chunks"), echo_ok(&r, "PATCH", "/tiny", g_data, 300));
+        free(r.buf);
+        free(enc);
+    }
+    snprintf(hdr, sizeof hdr, "Content-Length: %d\r\n", 4 * 1024 * 1024);
+    fetch(s.port, "PUT", "/max", hdr, g_data, 4 * 1024 * 1024, &r);
+    CHECK(T("exactly max_upload accepted"), echo_ok(&r, "PUT", "/max", g_data, 4 * 1024 * 1024));
+    free(r.buf);
+
+    /* Expect: 100-continue: interim reply before any body byte. */
+    {
+        int fd = lo_connect(s.port, 0);
+        char buf[64];
+        ssize_t n;
+        snprintf(hdr, sizeof hdr,
+                 "PUT /cont HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nExpect: 100-continue\r\nContent-Length: 70000\r\n\r\n",
+                 s.port);
+        send_str(fd, hdr);
+        n = recv(fd, buf, 25, MSG_WAITALL);
+        CHECK(T("100 Continue first"), n == 25 && memcmp(buf, "HTTP/1.1 100 Continue\r\n\r\n", 25) == 0);
+        send_all(fd, g_data, 70000);
+        read_resp(fd, &r);
+        CHECK(T("then the final reply"), echo_ok(&r, "PUT", "/cont", g_data, 70000));
+        free(r.buf);
+        close(fd);
+    }
+    c0 = calls();
+    snprintf(hdr, sizeof hdr, "Expect: 100-continue\r\nContent-Length: %d\r\n", 4 * 1024 * 1024 + 1);
+    fetch(s.port, "PUT", "/over", hdr, NULL, 0, &r);
+    CHECK(T("over max_upload + Expect: 413 at once, no 100"),
+          r.status == 413 && strncmp(r.buf, "HTTP/1.1 413 Content Too Large\r\n", 32) == 0 &&
+              body_is(&r, "{\"error\":\"content too large\"}"));
+    free(r.buf);
+    fetch(s.port, "PUT", "/x", "Expect: gimme\r\nContent-Length: 1\r\n", "x", 1, &r);
+    CHECK(T("Expect other -> 417"), r.status == 417);
+    free(r.buf);
+
+    /* Framing errors never reach the handler. */
+    {
+        static const struct { const char *hdr, *body; int status; } fe[] = {
+            { "Content-Length: 1\r\nContent-Length: 1\r\n", "x", 400 },
+            { "Content-Length: 1, 1\r\n", "x", 400 },
+            { "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n", "1\r\nx\r\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: gzip\r\n", "", 501 },
+            { "Transfer-Encoding: chunked\r\n", "5;ext=1\r\nhello\r\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "5\r\nhelloX\r\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "zz\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "5\nhello\r\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", " 5\r\nhello\r\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "00000000000000005\r\nhello\r\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "5\r\nhello\n0\r\n\r\n", 400 },
+            { "Transfer-Encoding: chunked\r\n", "FFFFFFFFFFFFFFFF\r\n", 413 },
+            { "Transfer-Encoding: chunked\r\n", "400001\r\n", 413 },
+            { "Content-Length: 4194305\r\n", "", 413 },
+            { "Content-Length: 99999999999999999\r\n", "", 413 },
+        };
+        int all = 1;
+        for (size_t i = 0; i < OK_COUNTOF(fe); i++) {
+            fetch(s.port, "POST", "/bad", fe[i].hdr, fe[i].body, strlen(fe[i].body), &r);
+            if (r.status != fe[i].status) {
+                all = 0;
+                printf("# framing case %zu -> %d (want %d)\n", i, r.status, fe[i].status);
+            }
+            free(r.buf);
+        }
+        CHECK(T("malformed/conflicting/oversized framing rejected (400/413/501)"), all);
+    }
+    /* Cumulative chunked limit: the chunk that would cross max is refused
+     * from its size line, before its data. */
+    {
+        int fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /cum HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                  "300000\r\n", s.port);
+        send_str(fd, hdr);
+        send_all(fd, g_data, 0x300000);
+        send_str(fd, "\r\n100001\r\n");
+        read_resp(fd, &r);
+        CHECK(T("chunked total over max_upload -> 413"), r.status == 413);
+        free(r.buf);
+        close(fd);
+    }
+    /* Truncated bodies: half-close (400) and abort; handler never runs. */
+    {
+        int fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /trunc HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 100000\r\n\r\n", s.port);
+        send_str(fd, hdr);
+        send_all(fd, g_data, 50000);
+        shutdown(fd, SHUT_WR);
+        read_resp(fd, &r);
+        CHECK(T("truncated Content-Length body -> 400"), r.status == 400);
+        free(r.buf);
+        close(fd);
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /trunc HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                  "1000\r\nabc", s.port);
+        send_str(fd, hdr);
+        shutdown(fd, SHUT_WR);
+        read_resp(fd, &r);
+        CHECK(T("truncated chunk -> 400"), r.status == 400);
+        free(r.buf);
+        close(fd);
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /trunc HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                  "3\r\nabc\r\n", s.port);
+        send_str(fd, hdr);
+        shutdown(fd, SHUT_WR);
+        read_resp(fd, &r);
+        CHECK(T("chunked without last-chunk -> 400"), r.status == 400);
+        free(r.buf);
+        close(fd);
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /trunc HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 900000\r\n\r\n", s.port);
+        send_str(fd, hdr);
+        send_all(fd, g_data, 300000);
+        {
+            struct linger lg = { 1, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg); /* RST */
+        }
+        close(fd);
+        fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+        CHECK(T("aborted upload: server fine"), r.status == 200);
+        free(r.buf);
+    }
+    /* Guards: foreign Origin / cross-site fetch metadata; app access checks. */
+    fetch(s.port, "POST", "/g", "Origin: http://evil.example\r\nContent-Length: 1\r\n", "x", 1, &r);
+    CHECK(T("cross-origin write -> 403"), r.status == 403);
+    free(r.buf);
+    fetch(s.port, "DELETE", "/g", "Sec-Fetch-Site: cross-site\r\n", NULL, 0, &r);
+    CHECK(T("Sec-Fetch-Site cross-site -> 403"), r.status == 403);
+    free(r.buf);
+    fetch(s.port, "DELETE", "/g", "Sec-Fetch-Site: same-site\r\n", NULL, 0, &r);
+    CHECK(T("Sec-Fetch-Site same-site -> 403"), r.status == 403);
+    free(r.buf);
+    CHECK(T("rejected requests never reached the handler"), calls() == c0);
+    snprintf(hdr, sizeof hdr, "Origin: http://127.0.0.1:%u\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\n",
+             s.port);
+    fetch(s.port, "POST", "/g", hdr, "hi", 2, &r);
+    CHECK(T("same-origin browser write ok"), echo_ok(&r, "POST", "/g", (const unsigned char *)"hi", 2));
+    free(r.buf);
+    fetch(s.port, "POST", "/deny", "Content-Length: 2\r\n", "hi", 2, &r);
+    CHECK(T("app access check: 401 without token"), r.status == 401 && body_is(&r, "{\"error\":\"denied\"}"));
+    free(r.buf);
+    fetch(s.port, "POST", "/deny", "X-Token: secret\r\nContent-Length: 2\r\n", "hi", 2, &r);
+    CHECK(T("app access check: token accepted"), echo_ok(&r, "POST", "/deny", (const unsigned char *)"hi", 2));
+    free(r.buf);
+    fetch(s.port, "DELETE", "/empty", NULL, NULL, 0, &r);
+    CHECK(T("204 No Content: no type/length/body"),
+          r.status == 204 && !has(&r, "\r\nContent-Length:") && !has(&r, "\r\nContent-Type:") && r.body_len == 0);
+    free(r.buf);
+    fetch(s.port, "PUT", "/created", "Content-Length: 1\r\n", "x", 1, &r);
+    CHECK(T("201 empty: Content-Length 0"), r.status == 201 && has(&r, "\r\nContent-Length: 0\r\n") &&
+                                               !has(&r, "\r\nContent-Type:") && r.body_len == 0);
+    free(r.buf);
+    /* Fast path untouched. */
+    fetch(s.port, "GET", "/ping", "Content-Length: 3\r\n", "abc", 3, &r);
+    CHECK(T("GET with body still 400"), r.status == 400);
+    free(r.buf);
+    fetch(s.port, "HEAD", "/ping", NULL, NULL, 0, &r);
+    CHECK(T("HEAD fast path"), r.status == 200 && r.body_len == 0 && has(&r, "Content-Length: 11"));
+    free(r.buf);
+    fetch(s.port, "OPTIONS", "/x", NULL, NULL, 0, &r);
+    CHECK(T("OPTIONS 405 + full Allow"), r.status == 405 && has(&r, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, "
+                                                                 "PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n"));
+    free(r.buf);
+    CHECK(T("clean stop"), srv_stop(&s) == 0);
+#undef T
+}
+
+typedef struct up_arg {
+    unsigned port;
+    int idx, ok;
+} up_arg;
+
+static void *upload_thread(void *arg)
+{
+    up_arg *a = arg;
+    hres r;
+    char hdr[128], path[32];
+    size_t n = 2 * 1024 * 1024 + 512 * 1024 + (size_t)a->idx * 1031;
+    const unsigned char *src = g_data + a->idx * 4099;
+    snprintf(path, sizeof path, "/up%d", a->idx);
+    if (a->idx % 2) {
+        static const size_t sizes[] = { 65536, 17, 300000 };
+        size_t clen;
+        char *enc = chunked(src, n, sizes, OK_COUNTOF(sizes), &clen);
+        fetch(a->port, "PUT", path, "Transfer-Encoding: chunked\r\n", enc, clen, &r);
+        free(enc);
+    } else {
+        snprintf(hdr, sizeof hdr, "Content-Length: %zu\r\n", n);
+        fetch(a->port, "PUT", path, hdr, src, n, &r);
+    }
+    a->ok = echo_ok(&r, "PUT", path, src, n);
+    free(r.buf);
+    return NULL;
+}
+
+static void test_concurrent_uploads(void)
+{
+    server s;
+    pthread_t th[8];
+    up_arg a[8];
+    int all = 1;
+    if (srv_start(&s, 2, 1, 0, 5000, 0) != 0) {
+        CHECK("concurrent uploads: server start", 0);
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        a[i].port = s.port, a[i].idx = i, a[i].ok = 0;
+        pthread_create(&th[i], NULL, upload_thread, &a[i]);
+    }
+    for (int i = 0; i < 8; i++) {
+        pthread_join(th[i], NULL);
+        all &= a[i].ok;
+    }
+    CHECK("8 concurrent 2.5 MiB uploads (CL + chunked), 2 workers, default cap", all);
+    CHECK("concurrent uploads: clean stop", srv_stop(&s) == 0);
+}
+
+/* Slow clients: a trickling upload is cut (408) without blocking anyone; an
+ * upload that keeps moving MIN_PROGRESS per window may outlast timeout_ms. */
+static void test_slow_uploads(void)
+{
+    server s;
+    hres r;
+    char hdr[256];
+    int fd, c0, base;
+    long long t0, t1;
+    if (srv_start(&s, 0, 1, 0, 600, 0) != 0) {
+        CHECK("slow: server start", 0);
+        return;
+    }
+    base = count_fds();
+    c0 = calls();
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "PUT /slow HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 100000\r\n\r\n", s.port);
+    send_str(fd, hdr);
+    t0 = now_ms();
+    {
+        int pings_ok = 1;
+        struct pollfd q = { fd, POLLIN, 0 };
+        for (int i = 0; i < 30; i++) {
+            long long p0;
+            if (poll(&q, 1, 0) > 0) break; /* the server answered */
+            send_all(fd, g_data + i * 10, 10);
+            p0 = now_ms();
+            fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+            if (r.status != 200 || now_ms() - p0 > 300) pings_ok = 0;
+            free(r.buf);
+            msleep(100);
+        }
+        CHECK("trickling upload does not block other clients", pings_ok);
+    }
+    read_resp(fd, &r);
+    t1 = now_ms() - t0;
+    CHECK("trickling upload cut with 408 near timeout_ms", r.status == 408 && t1 >= 500 && t1 < 2000);
+    free(r.buf);
+    close(fd);
+    CHECK("trickling upload never reached the handler", calls() == c0);
+    /* 4 x 70 KiB, 400 ms apart: 1.2 s total > 600 ms timeout, but each
+     * window sees >= 64 KiB. */
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "PUT /steady HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %d\r\n\r\n", s.port,
+             4 * 70 * 1024);
+    send_str(fd, hdr);
+    t0 = now_ms();
+    for (int i = 0; i < 4; i++) {
+        send_all(fd, g_data + i * 70 * 1024, 70 * 1024);
+        if (i < 3) msleep(400);
+    }
+    read_resp(fd, &r);
+    CHECK("steady upload outlasting timeout_ms succeeds",
+          now_ms() - t0 >= 1100 && echo_ok(&r, "PUT", "/steady", g_data, 4 * 70 * 1024));
+    free(r.buf);
+    close(fd);
+    CHECK("slow uploads: no fd left", fds_settle(base, 2000) == base);
+    /* Stop while an upload is in progress: dropped at once, handler never runs. */
+    c0 = calls();
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "PUT /stop HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 1000000\r\n\r\n", s.port);
+    send_str(fd, hdr);
+    send_all(fd, g_data, 200000);
+    msleep(100);
+    CHECK("stop during upload", srv_stop(&s) == 0 && s.stopped_in < 500 && calls() == c0);
+    read_resp(fd, &r);
+    CHECK("stopped upload got no reply", r.status == 0);
+    free(r.buf);
+    close(fd);
+}
+
+/* ------------------------------------------------------------ downloads */
+
+static void test_downloads(unsigned workers)
+{
+    server s;
+    hres r;
+    char name[200];
+    const char *mode = workers ? "workers" : "inline";
+#define T(what) (snprintf(name, sizeof name, "%s: %s", mode, what), name)
+    if (srv_start(&s, workers, 0, 0, 2000, 0) != 0) {
+        CHECK(T("server start"), 0);
+        return;
+    }
+    fetch(s.port, "GET", "/file", NULL, NULL, 0, &r);
+    CHECK(T("GET file 3 MiB + 5, byte-exact"),
+          r.status == 200 && has(&r, "\r\nContent-Length: 3145733\r\n") && has(&r, "\r\nAccept-Ranges: bytes\r\n") &&
+              has(&r, "Cache-Control: no-store") && r.body_len == MAIN_SIZE && memcmp(r.body, g_data, MAIN_SIZE) == 0);
+    free(r.buf);
+    fetch(s.port, "HEAD", "/file", NULL, NULL, 0, &r);
+    CHECK(T("HEAD file: headers only"), r.status == 200 && has(&r, "\r\nContent-Length: 3145733\r\n") &&
+                                            r.body_len == 0);
+    free(r.buf);
+    fetch(s.port, "GET", "/file?etag=1", NULL, NULL, 0, &r);
+    CHECK(T("file + ETag"), r.status == 200 && has(&r, "\r\nETag: \"f1\"\r\n") && r.body_len == MAIN_SIZE);
+    free(r.buf);
+    {
+        static const struct { const char *range; long long off, len; } rr[] = {
+            { "bytes=0-0", 0, 1 }, { "bytes=1000-200999", 1000, 200000 }, { "bytes=-5", MAIN_SIZE - 5, 5 },
+            { "bytes=3145732-", MAIN_SIZE - 1, 1 }, { "bytes=17-", 17, MAIN_SIZE - 17 },
+            { "bytes=2000000-99999999", 2000000, MAIN_SIZE - 2000000 },
+        };
+        int all = 1;
+        for (size_t i = 0; i < OK_COUNTOF(rr); i++) {
+            char h2[128], cr[128];
+            snprintf(h2, sizeof h2, "Range: %s\r\n", rr[i].range);
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes %lld-%lld/%d\r\n", rr[i].off,
+                     rr[i].off + rr[i].len - 1, MAIN_SIZE);
+            fetch(s.port, "GET", "/file", h2, NULL, 0, &r);
+            if (r.status != 206 || !has(&r, cr) || r.body_len != (size_t)rr[i].len ||
+                memcmp(r.body, g_data + rr[i].off, (size_t)rr[i].len) != 0) {
+                all = 0;
+                printf("# range %s -> %d len %zu\n", rr[i].range, r.status, r.body_len);
+            }
+            free(r.buf);
+        }
+        CHECK(T("206 ranges byte-exact"), all);
+    }
+    fetch(s.port, "GET", "/file", "Range: bytes=3145733-\r\n", NULL, 0, &r);
+    CHECK(T("416 past the end"), r.status == 416 && has(&r, "\r\nContent-Range: bytes */3145733\r\n") &&
+                                     body_is(&r, "{\"error\":\"range not satisfiable\"}"));
+    free(r.buf);
+    fetch(s.port, "HEAD", "/file", "Range: bytes=-10\r\n", NULL, 0, &r);
+    CHECK(T("HEAD + Range: 206 headers, no body"),
+          r.status == 206 && has(&r, "\r\nContent-Length: 10\r\n") && r.body_len == 0);
+    free(r.buf);
+    fetch(s.port, "GET", "/file", "Range: bytes=0-0,10-20\r\n", NULL, 0, &r);
+    CHECK(T("multiple ranges: full 200"), r.status == 200 && r.body_len == MAIN_SIZE);
+    free(r.buf);
+    fetch(s.port, "GET", "/file", "Range: bytes=0-0\r\nIf-Range: \"zz\"\r\n", NULL, 0, &r);
+    CHECK(T("If-Range: full 200"), r.status == 200 && r.body_len == MAIN_SIZE);
+    free(r.buf);
+    fetch(s.port, "GET", "/file?w=empty", NULL, NULL, 0, &r);
+    CHECK(T("empty file: 200, length 0"), r.status == 200 && has(&r, "\r\nContent-Length: 0\r\n") && r.body_len == 0);
+    free(r.buf);
+    fetch(s.port, "GET", "/file?w=empty", "Range: bytes=0-\r\n", NULL, 0, &r);
+    CHECK(T("empty file + Range: 416"), r.status == 416 && has(&r, "bytes */0\r\n"));
+    free(r.buf);
+    fetch(s.port, "GET", "/file?w=empty", "Range: bytes=-5\r\n", NULL, 0, &r);
+    CHECK(T("empty file + suffix range: 200, empty"), r.status == 200 && has(&r, "\r\nContent-Length: 0\r\n") &&
+                                                         r.body_len == 0);
+    free(r.buf);
+    CHECK(T("clean stop"), srv_stop(&s) == 0);
+#undef T
+}
+
+/* Stalled and vanishing readers release the file at once / at the window. */
+static void test_download_cancel(void)
+{
+    server s;
+    hres r;
+    char hdr[256];
+    int fd, base;
+    long long t0;
+    size_t got = 0;
+    if (srv_start(&s, 1, 0, 0, 600, 0) != 0) {
+        CHECK("download cancel: server start", 0);
+        return;
+    }
+    base = count_fds();
+    /* Disconnect after 100 KiB. */
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "GET /file?w=big HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+    send_str(fd, hdr);
+    while (got < 100 * 1024) {
+        char buf[16384];
+        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    CHECK("client gone mid-download: file and socket released", fds_settle(base, 2000) == base);
+    /* Stalled reader (tiny receive buffer): cut after a window without progress. */
+    fd = lo_connect(s.port, 4096);
+    send_str(fd, hdr);
+    t0 = now_ms();
+    msleep(1500);
+    {
+        int pings = 1;
+        fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+        pings = r.status == 200;
+        free(r.buf);
+        CHECK("stalled download does not block others", pings);
+    }
+    read_resp(fd, &r);
+    CHECK("stalled reader cut before the whole 16 MiB", r.status == 200 && r.len < BIG_SIZE && now_ms() - t0 < 12000);
+    free(r.buf);
+    close(fd);
+    CHECK("stalled download: no fd left", fds_settle(base, 2000) == base);
+    /* Stop with a stalled download in flight: drained for at most ~1 s. */
+    fd = lo_connect(s.port, 4096);
+    send_str(fd, hdr);
+    msleep(100);
+    CHECK("stop with a stalled download returns within the drain", srv_stop(&s) == 0 && s.stopped_in < 1500);
+    close(fd);
+}
+
+/* Read `want` bytes in `chunk` pieces every `every` ms (a steady reader well
+ * above the minimum rate). Returns bytes read before EOF/error/`want`. */
+static size_t steady_read(int fd, size_t want, size_t chunk, long every)
+{
+    static char buf[1 << 16];
+    size_t got = 0;
+    if (chunk > sizeof buf) chunk = sizeof buf;
+    while (got < want) {
+        size_t part = 0;
+        while (part < chunk) {
+            ssize_t n = recv(fd, buf, chunk - part, 0);
+            if (n <= 0) return got + part;
+            part += (size_t)n;
+        }
+        got += part;
+        msleep(every);
+    }
+    return got;
+}
+
+/* Large kernel send buffers make POLLOUT rare for a steady reader: the
+ * deadline must follow bytes the client actually took, not POLLOUT. 200 ms
+ * timeout -> 320 KB/s minimum; the client reads ~1.6 MB/s. */
+static void test_steady_readers(void)
+{
+    server s;
+    char hdr[256];
+    int fd;
+    size_t got;
+    if (srv_start(&s, 1, 0, 0, 200, 0) != 0) {
+        CHECK("steady: server start", 0);
+        return;
+    }
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "GET /file?w=big HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+    send_str(fd, hdr);
+    got = steady_read(fd, 6 * 1024 * 1024, 32 * 1024, 20);
+    printf("# steady file reader: %zu bytes before close\n", got);
+    CHECK("steady file reader above the minimum rate is not cut", got >= 6 * 1024 * 1024);
+    close(fd);
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "GET /sse?mode=flood HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+    send_str(fd, hdr);
+    got = steady_read(fd, 6 * 1024 * 1024, 32 * 1024, 20);
+    printf("# steady event-stream reader: %zu bytes before close\n", got);
+    CHECK("steady event-stream reader behind a fast producer is throttled, not cut", got >= 6 * 1024 * 1024);
+    close(fd);
+    CHECK("steady: clean stop", srv_stop(&s) == 0);
+    join_producers();
+}
+
+/* ------------------------------------------------------------ SSE */
+
+typedef struct sse_arg {
+    unsigned port;
+    int n, delay, ok;
+} sse_arg;
+
+static void *sse_client(void *arg)
+{
+    sse_arg *a = arg;
+    hres r;
+    char target[64];
+    char *w = malloc(64 * 1024);
+    snprintf(target, sizeof target, "/sse?n=%d&delay=%d", a->n, a->delay);
+    fetch(a->port, "GET", target, NULL, NULL, 0, &r);
+    expected_events(w, 64 * 1024, a->n);
+    a->ok = r.status == 200 && has(&r, "\r\nContent-Type: text/event-stream\r\n") && !has(&r, "Content-Length") &&
+            body_is(&r, w);
+    free(w);
+    free(r.buf);
+    return NULL;
+}
+
+static producer *last_producer(void)
+{
+    producer *p = NULL;
+    pthread_mutex_lock(&g_mu);
+    if (g_nprod) p = &g_prod[g_nprod - 1];
+    pthread_mutex_unlock(&g_mu);
+    return p;
+}
+
+static int wait_epipe(producer *p, long ms)
+{
+    long long end = now_ms() + ms;
+    int e = 0;
+    while (!e && now_ms() < end) {
+        pthread_mutex_lock(&g_mu);
+        e = p->epipe;
+        pthread_mutex_unlock(&g_mu);
+        if (!e) msleep(10);
+    }
+    return e;
+}
+
+static double cpu_ms(void)
+{
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_utime.tv_sec * 1000.0 + ru.ru_utime.tv_usec / 1000.0 + ru.ru_stime.tv_sec * 1000.0 +
+           ru.ru_stime.tv_usec / 1000.0;
+}
+
+static void test_sse(unsigned workers)
+{
+    server s;
+    hres r;
+    char name[200], want[4096], hdr[256];
+    const char *mode = workers ? "workers" : "inline";
+    int base;
+#define T(what) (snprintf(name, sizeof name, "%s: %s", mode, what), name)
+    if (srv_start(&s, workers, 0, 0, 800, 64) != 0) {
+        CHECK(T("server start"), 0);
+        return;
+    }
+    base = count_fds();
+    fetch(s.port, "GET", "/sse?n=5", NULL, NULL, 0, &r);
+    expected_events(want, sizeof want, 5);
+    CHECK(T("5 events then EOF"), r.status == 200 && has(&r, "\r\nContent-Type: text/event-stream\r\n") &&
+                                      has(&r, "\r\nCache-Control: no-store\r\n") && !has(&r, "Content-Length") &&
+                                      body_is(&r, want));
+    free(r.buf);
+    fetch(s.port, "HEAD", "/sse", NULL, NULL, 0, &r);
+    CHECK(T("HEAD event stream: headers only"), r.status == 200 && r.body_len == 0 &&
+                                                    has(&r, "text/event-stream"));
+    free(r.buf);
+    join_producers();
+    /* 16 concurrent streams of 40 events while plain requests stay fast. */
+    {
+        pthread_t th[16];
+        sse_arg a[16];
+        int all = 1, pings = 1;
+        for (int i = 0; i < 16; i++) {
+            a[i].port = s.port, a[i].n = 40, a[i].delay = 3 + i % 3, a[i].ok = 0;
+            pthread_create(&th[i], NULL, sse_client, &a[i]);
+        }
+        msleep(30);
+        for (int i = 0; i < 10; i++) {
+            long long t = now_ms();
+            fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+            if (r.status != 200 || now_ms() - t > 400) pings = 0;
+            free(r.buf);
+        }
+        for (int i = 0; i < 16; i++) {
+            pthread_join(th[i], NULL);
+            all &= a[i].ok;
+        }
+        CHECK(T("16 concurrent streams x 40 events exact"), all);
+        CHECK(T("plain requests served while streams run (no worker held)"), pings);
+        join_producers();
+    }
+    /* Client cancels: the producer sees EPIPE promptly. */
+    {
+        int fd = lo_connect(s.port, 0), e;
+        char buf[256];
+        producer *p;
+        snprintf(hdr, sizeof hdr, "GET /sse?mode=forever&delay=20 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+        send_str(fd, hdr);
+        recv(fd, buf, sizeof buf, 0);
+        msleep(50);
+        p = last_producer();
+        close(fd);
+        e = p && wait_epipe(p, 2000);
+        CHECK(T("client close -> producer EPIPE"), e);
+        join_producers();
+        CHECK(T("cancelled stream: no fd left"), fds_settle(base, 2000) == base);
+    }
+    /* Backpressure: a client that never reads bounds what the producer can
+     * write; then the stalled stream is cut and the producer sees EPIPE. */
+    {
+        int fd = lo_connect(s.port, 4096), e;
+        producer *p;
+        snprintf(hdr, sizeof hdr, "GET /sse?mode=flood HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+        send_str(fd, hdr);
+        msleep(400);
+        p = last_producer();
+        e = p && wait_epipe(p, 5000);
+        if (p) {
+            size_t flood, written;
+            long long took;
+            pthread_mutex_lock(&g_mu);
+            flood = p->flood, written = p->written, took = p->epipe_at - p->started;
+            pthread_mutex_unlock(&g_mu);
+            printf("# flood: first EAGAIN after %zu bytes, %zu written before EPIPE after %lld ms\n", flood,
+                   written, took);
+            CHECK(T("flooding producer throttled: bounded bytes accepted"),
+                  flood > 0 && written < 16 * 1024 * 1024);
+            CHECK(T("stalled client cut -> producer EPIPE"), e && took < 5000);
+        } else {
+            CHECK(T("flood producer started"), 0);
+        }
+        close(fd);
+        join_producers();
+        CHECK(T("backpressure: no fd left"), fds_settle(base, 2000) == base);
+    }
+    CHECK(T("clean stop"), srv_stop(&s) == 0);
+    join_producers();
+#undef T
+}
+
+/* Idle streams cost no CPU and no worker; the stream cap leaves slots for
+ * other clients; stop ends every stream at once. */
+static void test_sse_idle_cap_stop(void)
+{
+    server s;
+    hres r;
+    char hdr[256], buf[512];
+    int fds[3], base, pings = 1;
+    double c0, c1;
+    if (srv_start(&s, 1, 0, 0, 800, 4) != 0) { /* cap = 2 streams */
+        CHECK("sse idle: server start", 0);
+        return;
+    }
+    base = count_fds();
+    snprintf(hdr, sizeof hdr, "GET /sse?mode=wait HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+    for (int i = 0; i < 2; i++) {
+        fds[i] = lo_connect(s.port, 0);
+        send_str(fds[i], hdr);
+        recv(fds[i], buf, sizeof buf, 0); /* head (+ first event) */
+    }
+    msleep(200);
+    c0 = cpu_ms();
+    msleep(1200);
+    c1 = cpu_ms();
+    printf("# idle: %.1f ms CPU over 1.2 s with 2 open streams\n", c1 - c0);
+    CHECK("idle streams: (almost) no CPU", c1 - c0 < 60);
+    for (int i = 0; i < 3; i++) {
+        long long t = now_ms();
+        fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+        if (r.status != 200 || now_ms() - t > 300) pings = 0;
+        free(r.buf);
+    }
+    CHECK("single worker still free with 2 open streams", pings);
+    fetch(s.port, "GET", "/sse?n=1", NULL, NULL, 0, &r);
+    CHECK("third stream over the cap -> 503 busy", r.status == 503 && body_is(&r, "{\"error\":\"busy\"}"));
+    free(r.buf);
+    /* Release the waiting producers: each stream gets event 1 and EOF. */
+    pthread_mutex_lock(&g_mu);
+    g_go = 1;
+    pthread_cond_broadcast(&g_go_cv);
+    pthread_mutex_unlock(&g_mu);
+    {
+        int all = 1;
+        for (int i = 0; i < 2; i++) {
+            read_resp(fds[i], &r);
+            if (!strstr(r.buf ? r.buf : "", "id: 1\n")) all = 0;
+            free(r.buf);
+            close(fds[i]);
+        }
+        CHECK("waiting streams resume and end on producer EOF", all);
+    }
+    join_producers();
+    fetch(s.port, "GET", "/sse?n=2", NULL, NULL, 0, &r);
+    expected_events(buf, sizeof buf, 2);
+    CHECK("slot back after streams ended", r.status == 200 && body_is(&r, buf));
+    free(r.buf);
+    join_producers();
+    CHECK("idle/cap: no fd left", fds_settle(base, 2000) == base);
+    /* Stop with two live streams: run returns at once, producers see EPIPE. */
+    snprintf(hdr, sizeof hdr, "GET /sse?mode=forever&delay=30 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+    for (int i = 0; i < 2; i++) {
+        fds[i] = lo_connect(s.port, 0);
+        send_str(fds[i], hdr);
+        recv(fds[i], buf, sizeof buf, 0);
+    }
+    msleep(100);
+    CHECK("stop with live streams is immediate", srv_stop(&s) == 0 && s.stopped_in < 500);
+    {
+        int all = 1;
+        for (int i = 0; i < 2; i++) {
+            read_resp(fds[i], &r); /* EOF */
+            free(r.buf);
+            close(fds[i]);
+        }
+        for (int i = 0; i < 2; i++)
+            if (!wait_epipe(&g_prod[i], 2000)) all = 0;
+        CHECK("producers see EPIPE after stop", all);
+    }
+    join_producers();
+}
+
+static void test_disabled(void)
+{
+    server s;
+    hres r;
+    if (srv_start(&s, 0, 0, 0, 0, 0) != 0) {
+        CHECK("disabled: server start", 0);
+        return;
+    }
+    fetch(s.port, "POST", "/x", NULL, NULL, 0, &r);
+    CHECK("no write_handler: POST 405 + Allow: GET, HEAD", r.status == 405 && has(&r, "\r\nAllow: GET, HEAD\r\n"));
+    free(r.buf);
+    fetch(s.port, "PUT", "/x", "Content-Length: 5\r\n", "hello", 5, &r);
+    CHECK("no write_handler: body 400", r.status == 400);
+    free(r.buf);
+    fetch(s.port, "PROPFIND", "/x", NULL, NULL, 0, &r);
+    CHECK("no write_handler: PROPFIND 405", r.status == 405);
+    free(r.buf);
+    CHECK("disabled: clean stop", srv_stop(&s) == 0);
+    {
+        ok_config cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.write_handler = w_handler;
+        cfg.max_upload = (size_t)OK_MAX_UPLOAD + 1;
+        errno = 0;
+        CHECK("max_upload above OK_MAX_UPLOAD: EINVAL", ok_app_open(&cfg) == NULL && errno == EINVAL);
+    }
+}
+
+int main(void)
+{
+    char tmpl[] = "/tmp/oktransfer.XXXXXX";
+    int base_fds;
+    signal(SIGPIPE, SIG_IGN); /* producers must expect EPIPE, see docs/host.md */
+    make_data();
+    if (!mkdtemp(tmpl)) {
+        perror("mkdtemp");
+        return 1;
+    }
+    snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+    snprintf(g_main_path, sizeof g_main_path, "%s/main.bin", g_dir);
+    snprintf(g_big_path, sizeof g_big_path, "%s/big.bin", g_dir);
+    snprintf(g_empty_path, sizeof g_empty_path, "%s/empty.bin", g_dir);
+    if (write_file(g_main_path, g_data, MAIN_SIZE) || write_file(g_big_path, g_data, BIG_SIZE) ||
+        write_file(g_empty_path, g_data, 0)) {
+        perror("write test files");
+        return 1;
+    }
+    {
+        char spool[96];
+        snprintf(spool, sizeof spool, "%s/spool", g_dir);
+        mkdir(spool, 0700);
+        setenv("TMPDIR", spool, 1); /* uploads spool here; it must stay empty */
+    }
+    base_fds = count_fds();
+
+    test_parse_unit();
+    test_setters_unit();
+    test_disabled();
+    test_uploads(0);
+    test_uploads(2);
+    test_concurrent_uploads();
+    test_slow_uploads();
+    test_downloads(0);
+    test_downloads(2);
+    test_download_cancel();
+    test_steady_readers();
+    test_sse(0);
+    test_sse(2);
+    test_sse_idle_cap_stop();
+
+    join_producers();
+    CHECK("no fd leaked overall", count_fds() == base_fds);
+    {
+        char spool[96];
+        snprintf(spool, sizeof spool, "%s/spool", g_dir);
+        CHECK("no spool file left behind", dir_entries(spool) == 0);
+        rmdir(spool);
+    }
+    unlink(g_main_path);
+    unlink(g_big_path);
+    unlink(g_empty_path);
+    rmdir(g_dir);
+    free(g_data);
+    printf("1..%d\n# %d passed, %d failed\n", g_run, g_run - g_fail, g_fail);
+    return g_fail ? 1 : 0;
+}

@@ -1,14 +1,17 @@
 # OkCore host (v0.2.0)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
-`<ok/ok.h>`) that lets a C program serve a local, read-only web UI: a table of
-JSON routes and a table of embedded files, over HTTP/1.1 on `127.0.0.1`.
+`<ok/ok.h>`) that lets a C program serve a local web UI: a table of
+JSON routes and a table of embedded files, over HTTP/1.1 on `127.0.0.1`, plus
+opt-in uploads, file downloads and server-sent events.
 It needs only libc with POSIX threads (`-pthread`; on glibc ≥ 2.34 and musl
 the threads live in libc itself) and runs on Linux; the code is written to work on
 macOS too.
 
 This is a local development host. It is **not** a production web server: there is
-no TLS, no auth, no request bodies, no keep-alive and no writes.
+no TLS, no auth and no keep-alive. Request bodies and write methods are refused
+unless the app opts in with `cfg.write_handler` (see
+[Transport](#transport-uploads-downloads-and-event-streams-opt-in)).
 
 ## Build contract
 
@@ -21,7 +24,8 @@ build/ok-embed /index.html=examples/hello/index.html /app.js=examples/hello/app.
                /app.css=examples/hello/app.css /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js \
                > build/assets.h
 examples/hello/main.c (+ build/assets.h) + libokcore.a -> build/hello
-tests/test_host.c, tests/test_workers.c, tests/test_http_api.c + libokcore.a -> test binaries
+tests/test_host.c, tests/test_workers.c, tests/test_http_api.c, tests/test_transfer.c
+                   + libokcore.a -> test binaries
 sh tests/test_hello.sh build/hello      # needs curl (CURL=path overrides)
 ```
 
@@ -64,13 +68,17 @@ int main(void) {
 | `ok_app_stop(app)` | Async-signal-safe and thread-safe: it only writes one byte to the app's self-pipe (no shared flag). Works from a handler, a signal handler, another thread, or before `run`. `app` must not be freed while a call is in progress. |
 | `ok_app_stop_on_signals(app)` | SIGINT/SIGTERM → stop. One app per process (`EBUSY`); `ok_app_free` restores the old handlers. |
 | `ok_app_free(app)` | Not while `run` is active. |
-| `ok_req_method/path/query(req)` | `"GET"`/`"HEAD"`; raw path; raw query or `""`. |
+| `ok_req_method/path/query(req)` | `"GET"`/`"HEAD"` (or the write method in `write_handler`); raw path; raw query or `""`. |
+| `ok_req_body_fd(req)` / `ok_req_body_size(req)` | Complete request body of a write request as a borrowed, rewindable, unlinked regular fd (-1 if empty); its exact size. See [Transport](#transport-uploads-downloads-and-event-streams-opt-in). |
 | `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`) of keys (any length) and values, strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
 | `ok_req_header(req, name, out, cap)` | Request header value, see [Consumer headers and caching](#consumer-headers-and-caching). |
 | `ok_res_cache(res, etag, immutable)` / `ok_res_not_modified(res, etag)` / `ok_res_header(res, name, value)` | ETag, cache policy, 304 and `X-` reply headers, see the same section. |
 | `ok_res_json(res, status, fields, n)` | Flat object of typed fields: `OK_JSON_STR`, `OK_JSON_NUM` (long long), `OK_JSON_BOOLEAN`, `OK_JSON_NIL`. |
 | `ok_res_error(res, status, msg)` | `{"error":msg}`. |
 | `ok_res_bytes(res, status, mime, data, len)` | Copies the body (≤ `OK_MAX_BYTES` = 2 MiB, else `ENOSPC`) and the mime (printable ASCII, < 128 bytes). Bodies ≤ `OK_MAX_BODY` are stored inline as before; larger ones get a heap copy owned by the host (see below). |
+| `ok_res_empty(res, status)` | Empty body: 204 (no `Content-Type`/`Content-Length`) or any status allowed above (`Content-Length: 0`). |
+| `ok_res_file(res, req, fd, mime)` | Streams a regular file of any size from a duplicate of `fd`; single `Range` → 206/416. |
+| `ok_res_sse(res, read_fd)` | `text/event-stream` relayed from a pipe read end that another thread writes to. |
 | `ok_json_escape(dst, cap, src, len)` | snprintf-style; `(size_t)-1` on invalid UTF-8. |
 | `ok_json_write(dst, cap, fields, n, &len)` | 0, or -1 with `EINVAL`/`ENOSPC`. |
 
@@ -87,9 +95,11 @@ handlers run on the loop thread and must not block.
 Config (`ok_config`): `port` (0 = ephemeral, ≤ 65535), `routes`/`route_count`,
 `assets`/`asset_count` (both arrays are **borrowed**; keep them alive), `user`,
 `max_clients` (0 → 32, ≤ 1024), `timeout_ms` (0 → 5000, ≤ 60000),
-`workers` (0 = inline, default; 1..`OK_MAX_WORKERS` = 16 handler threads) and
-`fallback` (NULL = 404). Both new fields are appended at the end, so a
-zero-initialised 0.1 config keeps the 0.1 behaviour. Route and asset
+`workers` (0 = inline, default; 1..`OK_MAX_WORKERS` = 16 handler threads),
+`fallback` (NULL = 404), `write_handler` (NULL = writes refused as before) and
+`max_upload` (0 → `OK_DEFAULT_MAX_UPLOAD` = 32 MiB, ≤ `OK_MAX_UPLOAD` = 1 GiB,
+else `EINVAL`; only used with `write_handler`). New fields are appended at the end,
+so a zero-initialised 0.1 config keeps the 0.1 behaviour. Route and asset
 paths must start with `/` and contain only visible ASCII, without `?` or `#`. They
 must also be unique. Asset `data` may be NULL only when `size` is 0.
 
@@ -103,8 +113,9 @@ validate it itself, for example against an allow-list or a strict
 returns its own error status (such as `ok_res_error(res, 404, …)`) for anything it
 does not serve. It runs exactly like a route handler (inline or on a worker).
 
-**Workers.** With `workers = N` (1..16), `ok_app_run` starts N POSIX threads. Route
-and fallback handlers run on them; the poll thread keeps doing all socket I/O,
+**Workers.** With `workers = N` (1..16), `ok_app_run` starts N POSIX threads. Route,
+fallback and write handlers run on them; the poll thread keeps doing all socket I/O
+(including request bodies, file streaming and event-stream relaying),
 parsing, asset replies and error replies, so a handler that blocks (running a CLI,
 decoding an image) never delays static assets or other clients. Up to N handlers
 run at once; further requests wait in a FIFO queue of at most 64 jobs, beyond
@@ -151,6 +162,166 @@ normal `timeout_ms` write deadline), or is closed by stop. JSON stays limited to
 `OK_MAX_BODY` (`ENOSPC`), as before. Memory per app is therefore bounded by about
 `max_clients × 51 KiB` (a connection plus at most one handler job each, a job
 carrying its own copy of the request headers) + 16 MiB (heap bodies).
+
+## Transport: uploads, downloads and event streams (opt-in)
+
+Everything in this section is opt-in. With `write_handler == NULL` the host
+behaves exactly as before: only GET/HEAD, `405` + `Allow: GET, HEAD` for other
+methods, `400` for any body. GET/HEAD dispatch (routes, assets, fallback, HEAD)
+is unchanged in both modes; bodies on GET/HEAD are always `400`.
+
+### Write methods and request bodies
+
+With `cfg.write_handler` set, `POST`, `PUT`, `PATCH`, `DELETE` and the WebDAV
+methods `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK` on
+**any path** go to that one handler (never to routes, assets or the fallback; it
+validates the raw path itself, like the fallback). Method names are
+case-sensitive; anything else (`OPTIONS`, `TRACE`, …) is `405` with an `Allow`
+that lists GET, HEAD and the write methods.
+
+Before the handler runs, the host checks, in order:
+
+1. The normal request-line, header, `Host` and `Origin` rules (a cross-site or
+   `null` `Origin` is `403`, so a browser page from another origin, port or
+   rebinding DNS name cannot write).
+2. `Sec-Fetch-Site`, if sent (browsers send it), must be `same-origin` or `none`
+   (direct navigation); `same-site`, `cross-site` or anything else is `403`.
+   Requests without `Origin`/`Sec-Fetch-Site` (curl, scripts) are allowed, so an
+   app that needs more (a token, `X-OKDisk-Admin`, a CSRF header) checks it with
+   `ok_req_header` in the handler and replies `401`/`403` itself.
+3. Body framing, strictly (RFC 9112), with no tolerance for anything two parsers
+   could read differently: at most one `Content-Length` of 1–19 ASCII digits (no
+   sign, list, spaces or hex), **or** exactly one `Transfer-Encoding: chunked`
+   (case-insensitive); both together, duplicates or lists are `400`, other
+   transfer codings `501`. Chunked bodies are parsed byte by byte: hex sizes of at
+   most 16 digits, CRLF everywhere (a bare LF is `400`), and **no chunk extensions
+   and no trailer fields** (both `400`). No framing, or `Content-Length: 0`, means
+   an empty body.
+4. Size: a `Content-Length` above `max_upload` is `413` at once, before a byte of
+   the body is read (also with `Expect: 100-continue`, which then gets no `100`). A
+   chunk whose size would push the total over `max_upload` is `413` as soon as its
+   size line arrives. `Expect: 100-continue` (the only supported expectation;
+   others are `417`) gets an interim `HTTP/1.1 100 Continue` before the body is
+   read.
+
+The poll thread reads the body (never more than one 17 KiB buffer per connection
+in memory) and appends it to a **spool file**: an anonymous `O_TMPFILE` (mode
+0600, never linked) in `$TMPDIR` (read once in `ok_app_open`; must be absolute),
+else `/var/tmp`, else `/tmp`; where `O_TMPFILE` is not supported, a `mkostemp` file
+that is unlinked at once. No directory usable → `500` (`503` when out of fds,
+`507` when the disk is full). Disk use is bounded by connections × `max_upload`.
+
+**The handler runs only after the complete body has arrived and passed framing
+checks**, so it can never see a partial or truncated body:
+
+* EOF before the end (Content-Length short, chunked without its final `0` chunk) →
+  `400`; a reset → the connection is simply closed. Neither reaches the handler.
+* Slow clients: from the end of the head, the body must keep arriving at
+  ≥ 64 KiB of body bytes (chunk framing does not count) per `timeout_ms` window
+  (each window that sees 64 KiB starts a new one; ≈ 13 KB/s at the default 5 s).
+  Otherwise `408` and the spool is dropped. A trickling upload never blocks other
+  clients.
+* Bytes after the body (pipelining) are ignored, as for GET.
+
+In the handler, `ok_req_body_fd(req)` is the spool positioned at offset 0 (or -1
+for an empty body) and `ok_req_body_size(req)` its exact length. The fd is
+**borrowed**: valid until the handler returns, regular, seekable (`read`, `pread`,
+`lseek`, `fstat`, copying with `copy_file_range`/`sendfile` all work), and closed by
+the host afterwards; never close it. With workers the job owns the spool, so a
+client that leaves while the handler runs cannot invalidate it. Inline write
+handlers (`workers = 0`) run on the poll thread like any inline handler: keep them
+short, or use workers for anything that touches the disk heavily.
+
+### Responses: `ok_res_empty`, `ok_res_file`, `ok_res_sse`
+
+All three behave like the other setters (last successful call wins, a failed call
+changes nothing, `ok_res_header` may follow) and work from inline, worker, route,
+fallback and write handlers alike.
+
+**`int ok_res_empty(res, status)`**: `204 No Content` without `Content-Type` or
+`Content-Length`, or any status `ok_res_bytes` accepts with `Content-Length: 0` and
+no `Content-Type` (for example `201` after a `PUT`). Other statuses: `EINVAL`.
+
+**`int ok_res_file(res, req, fd, mime)`** streams a regular file of any size:
+
+* `fd` must be a readable regular file (else `EINVAL`); it is duplicated
+  close-on-exec, so the caller closes its own `fd` (immediately is fine). The size
+  is taken at this call; bytes are read with `pread`, so the caller's file offset is
+  never used or changed. If the file shrinks while it is sent, the connection is
+  closed early (the client sees a short body, never wrong bytes for the length).
+  `EMFILE`/`ENFILE`/`ENOMEM` from the duplicate mark the reply busy (a handler that
+  then fails gets `503`).
+* Replies carry `Accept-Ranges: bytes`. For GET and HEAD a `Range` header with
+  **one** valid `bytes=` range is honoured: `first-last`, `first-` and `-suffix`,
+  clamped to the file → `206 Partial Content` + `Content-Range: bytes a-b/size`;
+  a range that starts at or after the end (or `-0`) → `416` with
+  `Content-Range: bytes */size` and `{"error":"range not satisfiable"}`. On an empty
+  file `first-` is `416` and a suffix range gets the (empty) `200`.
+  Several ranges, invalid syntax, `first > last`, a duplicate `Range`, any
+  `If-Range` (the host has no validator to compare), other methods or `req == NULL`
+  → the full `200`. HEAD answers with the same headers and no body.
+* `ok_res_cache` works on file replies (200 and 206), e.g. for an ETag.
+* The poll thread sends it in 17 KiB chunks from the connection's own buffer (no
+  extra memory, no worker held). Like uploads, the client must take ≥ 64 KiB per
+  `timeout_ms` window, otherwise it is cut and the file closed. Progress is judged
+  by what the client's TCP stack acknowledged (`SIOCOUTQ`), not by `POLLOUT`, so a
+  multi-megabyte kernel send buffer can neither cut a steady reader nor hide a
+  stalled one for more than a window or two. A client that disconnects releases the
+  file at once; on stop it gets the normal 1 s drain.
+
+**`int ok_res_sse(res, read_fd)`** turns the reply into an event stream:
+
+* `read_fd` is the read end of a pipe (or an `AF_UNIX` stream socket); anything
+  else, or a write-only end, is `EINVAL`. The host duplicates it (close-on-exec) and
+  sets `O_NONBLOCK`, which is shared with the caller's copy: **close your copy of the
+  read end right after the call**. Keep the write end in a producer thread (or hand
+  it to one) and write complete SSE frames (`id: …\ndata: …\n\n`) to it; the host
+  relays the bytes verbatim, without parsing or buffering beyond one 17 KiB chunk.
+  If several threads share one pipe, write each event with a single `write` of at
+  most `PIPE_BUF` (4096) bytes so events cannot interleave.
+* Reply: `200`, `Content-Type: text/event-stream`, `Cache-Control: no-store`, no
+  `Content-Length`, `Connection: close` (the stream ends with the connection).
+  HEAD gets the headers only. `ok_res_cache` is `EINVAL`; `X-` headers are allowed.
+* The host reads the pipe only when everything read so far has been sent, so a slow
+  client fills the pipe and the producer's `write` blocks (or returns `EAGAIN` if it
+  made its end non-blocking): backpressure, never unbounded buffering. While data is
+  backlogged the client must take ≥ 64 KiB per `timeout_ms` window, judged like file
+  replies; a client that stops reading is cut. An idle stream has no deadline and
+  costs no CPU (it waits in `poll`) and no worker (the handler returned long ago).
+* The stream ends when the producer closes the write end (remaining data is sent,
+  then the connection is closed normally), when the client disconnects (noticed even
+  while idle; a client that half-closes its side with `shutdown(SHUT_WR)` counts as
+  gone), when a stalled client is cut, or at stop (streams are closed at once, not
+  drained). In every case the host closes its read end, so the producer's next
+  `write` fails with **`EPIPE` — and raises `SIGPIPE`**: the app must ignore
+  `SIGPIPE` (`signal(SIGPIPE, SIG_IGN)`), block it in producer threads, or use a
+  `socketpair` and `send(…, MSG_NOSIGNAL)`. Producers must treat `EPIPE` as "client
+  gone" and exit.
+* At most `max_clients / 2` (at least 1) streams are open at once; a handler that
+  returns a stream beyond that gets `503 {"error":"busy"}` (its pipe is closed), so
+  long-lived streams cannot take every connection slot.
+
+```c
+static int put(const ok_request *req, ok_response *res, void *user) {  /* cfg.write_handler */
+    char tok[64];
+    if (ok_req_header(req, "X-OKDisk-Admin", tok, sizeof tok) != OK_PARAM_OK || strcmp(tok, "1"))
+        return ok_res_error(res, 403, "forbidden");
+    if (strcmp(ok_req_method(req), "PUT") != 0) return ok_res_error(res, 405, "use PUT");
+    int fd = ok_req_body_fd(req);                 /* complete body, or -1 if empty */
+    size_t n = ok_req_body_size(req);
+    /* ... validate ok_req_path(req), copy n bytes from fd to the destination ... */
+    return ok_res_empty(res, 204);
+}
+
+static int events(const ok_request *req, ok_response *res, void *user) {  /* GET route */
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    if (ok_res_sse(res, p[0]) != 0) { close(p[0]); close(p[1]); return -1; }
+    close(p[0]);
+    start_producer(p[1]);   /* app thread: write(p[1], "data: hi\n\n", 10) ...; close(p[1]) on EPIPE/end */
+    return 0;
+}
+```
 
 ## Consumer headers and caching
 
@@ -242,13 +413,22 @@ static int photo(const ok_request *req, ok_response *res, void *user) {
 
 | Condition | Status |
 |---|---|
-| Method other than GET/HEAD (valid token) | 405 + `Allow: GET, HEAD` |
+| Method other than GET/HEAD (valid token) | 405 + `Allow: GET, HEAD` (with `write_handler`: write methods go to it; others 405 + `Allow` listing them too) |
 | Bad method token, double space, bare CR/LF, NUL, obs-fold, space before `:`, control chars in values, non-origin-form target (`http://…`, `*`), `#` | 400 |
 | Version not exactly `HTTP/1.1` (`HTTP/x.y` → 505, other → 400) | 505 / 400 |
 | Missing or duplicate `Host`, duplicate `Origin` | 400 |
 | `Host` not `127.0.0.1:PORT` or `localhost:PORT` (exact listener port; `:PORT` may be omitted only when bound to port 80) | 403 |
 | `Origin` present but not `http://127.0.0.1:PORT` or `http://localhost:PORT` (same port rule) | 403 |
-| `Transfer-Encoding` or `Content-Length` ≠ `0` (bodies refused) | 400 |
+| `Transfer-Encoding` or `Content-Length` ≠ `0` (bodies refused; with `write_handler` only on GET/HEAD) | 400 |
+| Write request: duplicate/invalid `Content-Length`, CL + TE, duplicate TE/`Expect`/`Sec-Fetch-Site`, chunk extension, trailer, bad chunk framing, body cut short | 400 |
+| Write request: `Sec-Fetch-Site` other than `same-origin`/`none` | 403 |
+| Write request: body over `max_upload` (declared or while chunked) | 413 |
+| Write request: `Expect` other than `100-continue` | 417 |
+| Write request: `Transfer-Encoding` other than exactly `chunked` | 501 |
+| Write request: body slower than 64 KiB per `timeout_ms` | 408 |
+| Write request: spool file unavailable / disk full | 500 or 503 / 507 |
+| Event stream beyond `max_clients / 2` open streams | 503 `{"error":"busy"}` |
+| `ok_res_file` range not satisfiable | 416 + `Content-Range: bytes */size` |
 | Target > 2048 bytes, or request line not finished within 8 KiB | 414 |
 | Head > 8 KiB or > 64 header lines | 431 |
 | Partial request at timeout / silent connection at timeout | 408 / closed |
@@ -266,9 +446,13 @@ cross-site use of the API.
 * `timeout_ms` applies to each phase separately: from accept to a complete request
   head (a fixed deadline that is not extended per byte), then again for writing the
   whole response. A large asset to a very slow reader is cut off at that deadline.
+  Request bodies and `ok_res_file` replies instead need ≥ 64 KiB of progress per
+  `timeout_ms` window (so they may take as long as they keep moving); so does an
+  event stream while data is backlogged, and it has no deadline while idle.
 * Fd exhaustion (`EMFILE`) pauses `accept` for 100 ms instead of spinning.
 * On stop, the listener closes at once, so new connects are refused. Connections
-  without a complete request, including idle ones, close at once. Responses still
+  without a complete request, including idle ones, uploads still receiving their
+  body (the write handler never runs) and event streams, close at once. Responses still
   being written get at most 1 s to finish. With workers, jobs still waiting in the
   queue are dropped (their clients are closed without a reply, the handler never
   runs) and jobs already running count as responses in flight: if the handler
@@ -374,6 +558,42 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     and 304-then-body all back to plain `no-store`; assets unchanged; Origin 403 and
     405 still enforced; 20 overwritten/HEAD 2 MiB cached replies without leaking
     the reply budget.
+* `tests/test_transfer.c` (186 checks, about 10 s; in-process servers, inline and
+  with workers; counts `/proc/self/fd` and the spool directory before and after)
+  covers the opt-in transport:
+  * White-box framing: every duplicate/list/signed/hex/overflowing
+    `Content-Length`, CL + TE, `chunked` in any case vs other codings (501),
+    `Expect`, `Sec-Fetch-Site`, foreign/`null`/other-port `Origin`, WebDAV verbs
+    only with writes, `OPTIONS`/`TRACE`/lowercase 405, the 0.2 rules with writes
+    off, bodies on GET/HEAD, and the 405 `Allow` lists.
+  * White-box setters: `ok_res_empty` heads (204, 201), `ok_res_file`/`ok_res_sse`
+    argument checks (pipe, write-only, -1, bad mime, regular file), close-on-exec
+    duplicates and fds closed on replacement, 20 `Range` cases (206/416/ignored),
+    the 206/416 heads, HEAD vs POST ranges, cache rules.
+  * Uploads (inline and workers): small/empty/zero/no-body writes, DELETE,
+    PROPFIND with body, routes ignored; 3 MiB + 17 by Content-Length and chunked
+    (mixed sizes, hex case, leading zeros), 300 one-byte chunks, exactly
+    `max_upload`; `Expect: 100-continue` (interim reply first, 413 without it over
+    the cap, 417); 17 malformed/oversized framings; cumulative chunked limit;
+    truncated CL, truncated chunk, missing last chunk, reset mid-body; Origin and
+    Sec-Fetch-Site 403 and app token 401 — none of which reach the handler (call
+    counter); 204/201 empty replies; GET/HEAD fast path unchanged.
+  * 8 concurrent 2.5 MiB uploads with 2 workers; a trickling upload cut with 408
+    near `timeout_ms` while other requests stay fast; a steady upload that outlasts
+    `timeout_ms`; stop during an upload.
+  * Downloads (inline and workers): 3 MiB + 5 byte-exact, HEAD, ETag, six 206
+    ranges byte-exact, 416, HEAD + Range, multiple ranges and If-Range → 200, empty
+    file (and its suffix-range 200); the handler's own offset untouched; a client
+    leaving mid-download and a stalled 16 MiB reader both release the file; stop
+    with a stalled download; steady 1.6 MB/s readers of a file and of a flooding
+    event stream are not cut with a 200 ms timeout although large socket buffers
+    delay `POLLOUT` far beyond it.
+  * Event streams (inline and workers): exact events then EOF, HEAD, 16 concurrent
+    streams × 40 events while plain requests stay fast, client close → producer
+    `EPIPE`, a flooding producer throttled by the pipe and cut with `EPIPE` when
+    its client stalls, idle CPU (< 60 ms over 1.2 s with two open streams), one
+    worker still free, the `max_clients / 2` cap (503) and recovery, stop with live
+    streams (immediate, producers see `EPIPE`), no fd left after each part.
 * `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
   with `$CURL` (default `curl`, always `--noproxy '*'`):
   * The exact first stdout line and the API contract, including UTF-8, escaping, the
@@ -387,16 +607,25 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 ## Limitations (by design)
 
-* GET/HEAD only, with no request bodies, keep-alive, chunked encoding, ranges,
-  compression or TLS. ETag/304 exist only for handlers that set them; the host
+* GET/HEAD only unless `write_handler` is set; no keep-alive, compression or TLS.
+  Request bodies only for write methods, spooled whole before the handler runs (no
+  streaming into the handler, no chunk extensions or trailers, no `OPTIONS`, no
+  access check before the body is received: an unauthorised client can make the
+  host spool up to `max_upload` bytes per connection, on disk, before the handler
+  refuses it). Ranges only for `ok_res_file`, one range per request, no
+  `If-Range` evaluation and no multipart/byteranges. Event streams are relayed
+  verbatim (the host does not validate SSE framing or UTF-8). Responses can only
+  add `X-` headers, so WebDAV replies cannot set `DAV:`, `Location`, `Lock-Token`
+  and the like. ETag/304 exist only for handlers that set them; the host
   never evaluates `If-None-Match` itself and assets have no ETag. IPv4 loopback only; IPv6 `[::1]` is refused.
 * One request per connection. Without workers, handlers run on the loop thread and
   must be fast and non-blocking. With workers they may block but must bound their own
   time; the host never cancels them, and stop waits for them.
 * JSON bodies are at most 16 KiB and flat objects only, with no nesting or arrays.
-  Integers are `long long`; there are no floats. Binary bodies are at most 2 MiB and
-  are copied (no streaming, no zero-copy, no ranges); 16 MiB of such bodies per app
-  at once.
+  Integers are `long long`; there are no floats. `ok_res_bytes` bodies are at most
+  2 MiB and are copied; 16 MiB of such bodies per app at once. Larger replies use
+  `ok_res_file`, which streams from a file with `pread` on the poll thread (as do
+  spool writes: a very slow disk delays the loop).
 * The worker count, the 64-job queue and the 16 MiB reply budget are fixed, not
   configurable; queued jobs are FIFO with no priorities.
 * There is no percent-decoding or normalisation of paths, and query decoding covers

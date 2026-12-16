@@ -2,9 +2,13 @@
 #include "ok_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 const char *ok_version(void) { return OK_VERSION; }
 
@@ -134,6 +138,9 @@ const char *ok__reason(int s)
     case 200: return "OK";
     case 201: return "Created";
     case 202: return "Accepted";
+    case 204: return "No Content";
+    case 206: return "Partial Content";
+    case 207: return "Multi-Status";
     case 304: return "Not Modified";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
@@ -142,15 +149,22 @@ const char *ok__reason(int s)
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
     case 409: return "Conflict";
+    case 411: return "Length Required";
+    case 412: return "Precondition Failed";
     case 413: return "Content Too Large";
     case 414: return "URI Too Long";
+    case 415: return "Unsupported Media Type";
+    case 416: return "Range Not Satisfiable";
+    case 417: return "Expectation Failed";
     case 422: return "Unprocessable Content";
+    case 423: return "Locked";
     case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
     case 503: return "Service Unavailable";
     case 505: return "HTTP Version Not Supported";
+    case 507: return "Insufficient Storage";
     default: return "";
     }
 }
@@ -191,6 +205,18 @@ static void drop_heap(ok_response *res)
     res->heap = NULL;
 }
 
+/* Drop the heap body and a file/event-stream fd, if any. */
+static void drop_body(ok_response *res)
+{
+    drop_heap(res);
+    if (res->kind != OK_RK_BODY) {
+        close(res->fd);
+        res->fd = -1;
+        res->kind = OK_RK_BODY;
+    }
+    res->crange = 0;
+}
+
 /* Cache policy, ETag and X- lines belong to the body they were set for. */
 static void clear_meta(ok_response *res)
 {
@@ -202,7 +228,7 @@ static void clear_meta(ok_response *res)
 
 void ok__res_reset(ok_response *res)
 {
-    drop_heap(res);
+    drop_body(res);
     clear_meta(res);
     res->status = 0;
     res->overload = 0;
@@ -215,7 +241,7 @@ int ok_res_json(ok_response *res, int status, const ok_json_field *fields, size_
     char tmp[OK_MAX_BODY + 1];
     if (!res || !ok__status_ok(status)) { errno = EINVAL; return -1; }
     if (ok_json_write(tmp, sizeof tmp, fields, count, &n) != 0) return -1;
-    drop_heap(res);
+    drop_body(res);
     clear_meta(res);
     memcpy(res->body, tmp, n);
     res->len = n;
@@ -256,11 +282,11 @@ int ok_res_bytes(ok_response *res, int status, const char *mime, const void *dat
             return -1;
         }
         memcpy(heap, data, len);
-        drop_heap(res);
+        drop_body(res);
         res->heap = heap;
     } else {
         if (len) memmove(res->body, data, len);
-        drop_heap(res);
+        drop_body(res);
     }
     clear_meta(res);
     res->len = len;
@@ -285,8 +311,9 @@ static int etag_ok(const char *s)
 
 int ok_res_cache(ok_response *res, const char *etag, int immutable)
 {
-    if (!res || res->status != 200 || (immutable != 0 && immutable != 1) ||
-        (etag && !etag_ok(etag))) {
+    if (!res || (immutable != 0 && immutable != 1) || (etag && !etag_ok(etag)) ||
+        !((res->kind == OK_RK_BODY && res->status == 200) ||
+          (res->kind == OK_RK_FILE && (res->status == 200 || res->status == 206)))) {
         errno = EINVAL;
         return -1;
     }
@@ -299,7 +326,7 @@ int ok_res_cache(ok_response *res, const char *etag, int immutable)
 int ok_res_not_modified(ok_response *res, const char *etag)
 {
     if (!res || !etag_ok(etag)) { errno = EINVAL; return -1; }
-    drop_heap(res);
+    drop_body(res);
     clear_meta(res);
     res->status = 304;
     res->len = 0;
@@ -344,5 +371,149 @@ int ok_res_header(ok_response *res, const char *name, const char *value)
     memcpy(res->extra + used + nl + 2, value, vl);
     memcpy(res->extra + used + nl + 2 + vl, "\r\n", 3);
     res->nextra++;
+    return 0;
+}
+
+int ok_res_empty(ok_response *res, int status)
+{
+    if (!res || (status != 204 && !ok__status_ok(status))) { errno = EINVAL; return -1; }
+    drop_body(res);
+    clear_meta(res);
+    res->status = status;
+    res->len = 0;
+    res->mime[0] = '\0';
+    return 0;
+}
+
+/* Saturating 1..19+ DIGIT; returns digits consumed. */
+static size_t range_num(const char *s, unsigned long long *out)
+{
+    unsigned long long n = 0;
+    size_t i;
+    for (i = 0; s[i] >= '0' && s[i] <= '9'; i++)
+        n = n > (~0ULL - 9) / 10 ? ~0ULL : n * 10 + (unsigned)(s[i] - '0');
+    *out = n;
+    return i;
+}
+
+/* One "bytes=" range-spec (RFC 9110 14.1.2) against a representation of
+ * `size` bytes. 0 = ignore the header (serve everything), 1 = satisfiable
+ * [*first, *first + *len), 2 = unsatisfiable (416). */
+static int parse_range(const char *v, long long size, long long *first, long long *len)
+{
+    static const char unit[] = "bytes=";
+    unsigned long long a = 0, b = 0, sz = (unsigned long long)size;
+    size_t na, nb;
+    for (size_t i = 0; i < sizeof unit - 1; i++)
+        if ((v[i] | (v[i] >= 'A' && v[i] <= 'Z' ? 32 : 0)) != unit[i]) return 0;
+    v += sizeof unit - 1;
+    na = range_num(v, &a);
+    if (v[na] != '-') return 0; /* also rejects lists: one range only */
+    nb = range_num(v + na + 1, &b);
+    if (v[na + 1 + nb] != '\0' || (!na && !nb)) return 0;
+    if (!na) { /* suffix-range: the last b bytes */
+        if (b == 0) return 2;
+        if (sz == 0) return 0; /* satisfiable (RFC 9110 14.1.3) but no 206 can say so: 200 */
+        if (b > sz) b = sz;
+        *first = (long long)(sz - b);
+        *len = (long long)b;
+        return 1;
+    }
+    if (nb && b < a) return 0; /* invalid int-range: ignored */
+    if (a >= sz) return 2;
+    if (!nb || b >= sz) b = sz - 1;
+    *first = (long long)a;
+    *len = (long long)(b - a + 1);
+    return 1;
+}
+
+static int dup_owned(ok_response *res, int fd)
+{
+    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (d < 0 && (errno == EMFILE || errno == ENFILE || errno == ENOMEM)) res->overload = 1;
+    return d;
+}
+
+static int mime_ok(const char *mime, size_t *mlen)
+{
+    return ok__header_value_ok(mime) && (*mlen = strlen(mime)) < sizeof ((ok_response *)0)->mime;
+}
+
+int ok_res_file(ok_response *res, const ok_request *req, int fd, const char *mime)
+{
+    struct stat st;
+    long long first = 0, len, size;
+    size_t mlen = 0;
+    int fl, r = 0, d;
+    char range[128], ifr[8], probe;
+    /* The 0-byte pread also refuses fds that cannot be read (e.g. O_PATH). */
+    if (!res || fd < 0 || !mime_ok(mime, &mlen) || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (fl = fcntl(fd, F_GETFL)) < 0 || (fl & O_ACCMODE) == O_WRONLY ||
+        pread(fd, &probe, 0, 0) < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    size = (long long)st.st_size;
+    len = size;
+    if (req && req->method && (strcmp(req->method, "GET") == 0 || strcmp(req->method, "HEAD") == 0) &&
+        ok_req_header(req, "Range", range, sizeof range) == OK_PARAM_OK &&
+        ok_req_header(req, "If-Range", ifr, sizeof ifr) == OK_PARAM_MISSING)
+        r = parse_range(range, size, &first, &len);
+    if (r == 2) {
+        if (ok_res_error(res, 416, "range not satisfiable") != 0) return -1;
+        res->crange = 2;
+        res->file_size = size;
+        return 0;
+    }
+    if ((d = dup_owned(res, fd)) < 0) return -1;
+    drop_body(res);
+    clear_meta(res);
+    res->kind = OK_RK_FILE;
+    res->fd = d;
+    res->file_off = first;
+    res->file_len = len;
+    res->file_size = size;
+    res->crange = r == 1;
+    res->status = r == 1 ? 206 : 200;
+    res->len = 0;
+    memcpy(res->mime, mime, mlen + 1);
+    return 0;
+}
+
+int ok_res_sse(ok_response *res, int read_fd)
+{
+    static const char mime[] = "text/event-stream";
+    struct stat st;
+    int fl, d, ok = 0;
+    char probe;
+    /* A 0-byte read never blocks and refuses fds that cannot be read. */
+    if (res && read_fd >= 0 && fstat(read_fd, &st) == 0 && (fl = fcntl(read_fd, F_GETFL)) >= 0 &&
+        (fl & O_ACCMODE) != O_WRONLY && read(read_fd, &probe, 0) >= 0) {
+        if (S_ISFIFO(st.st_mode)) {
+            ok = 1;
+        } else if (S_ISSOCK(st.st_mode)) {
+            struct sockaddr_storage sa;
+            socklen_t sl = sizeof sa;
+            int type = 0;
+            socklen_t tl = sizeof type;
+            ok = getsockopt(read_fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM &&
+                 getsockname(read_fd, (struct sockaddr *)&sa, &sl) == 0 && sa.ss_family == AF_UNIX;
+        }
+    }
+    if (!ok) { errno = EINVAL; return -1; }
+    if ((d = dup_owned(res, read_fd)) < 0) return -1;
+    if ((fl = fcntl(d, F_GETFL)) < 0 || fcntl(d, F_SETFL, fl | O_NONBLOCK) < 0) {
+        int e = errno;
+        close(d);
+        errno = e;
+        return -1;
+    }
+    drop_body(res);
+    clear_meta(res);
+    res->kind = OK_RK_SSE;
+    res->fd = d;
+    res->status = 200;
+    res->len = 0;
+    memcpy(res->mime, mime, sizeof mime);
     return 0;
 }

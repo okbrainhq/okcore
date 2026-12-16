@@ -1,7 +1,8 @@
-/* OkCore: a tiny read-only local HTTP host for C apps.
+/* OkCore: a tiny local HTTP host for C apps.
  *
- * Scope: GET/HEAD on 127.0.0.1 only, one request per connection, no TLS,
- * no request bodies, no writes. See docs/host.md for the full contract.
+ * Scope: GET/HEAD on 127.0.0.1 only, one request per connection, no TLS.
+ * Request bodies and write methods are refused unless the app opts in with
+ * ok_config.write_handler. See docs/host.md for the full contract.
  * Requires C11 + POSIX.1-2008 with POSIX threads: compile and link with
  * -pthread (libc only on glibc >= 2.34 and musl; no other libraries).
  */
@@ -31,6 +32,8 @@ extern "C" {
 #define OK_DEFAULT_TIMEOUT_MS 5000 /* per phase: read request, write reply */
 #define OK_MAX_ETAG 96             /* ok_res_cache / ok_res_not_modified tag */
 #define OK_MAX_RES_HEADERS 4       /* ok_res_header lines per response */
+#define OK_DEFAULT_MAX_UPLOAD 33554432 /* request body cap when max_upload is 0 (32 MiB) */
+#define OK_MAX_UPLOAD 1073741824   /* ok_config.max_upload upper bound (1 GiB) */
 
 #define OK_COUNTOF(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -63,13 +66,14 @@ typedef struct ok_response ok_response; /* valid only during the handler */
 typedef int (*ok_handler)(const ok_request *req, ok_response *res, void *user);
 
 /* Exact, case-sensitive match on the raw (undecoded) path. Routes win over
- * assets. Only GET and HEAD ever reach a handler. */
+ * assets. Only GET and HEAD reach routes, assets and the fallback; write
+ * methods reach only ok_config.write_handler (if set). */
 typedef struct ok_route {
     const char *path;
     ok_handler handler;
 } ok_route;
 
-const char *ok_req_method(const ok_request *req); /* "GET" or "HEAD" */
+const char *ok_req_method(const ok_request *req); /* "GET"/"HEAD", or a write method */
 const char *ok_req_path(const ok_request *req);   /* raw path, no query */
 const char *ok_req_query(const ok_request *req);  /* raw query or "" */
 
@@ -97,6 +101,15 @@ int ok_req_param(const ok_request *req, const char *key, char *out, size_t cap,
  * (value needs more than cap-1 bytes). out is "" unless OK. Works the same
  * in inline and worker handlers (workers get their own copy). */
 int ok_req_header(const ok_request *req, const char *name, char *out, size_t cap);
+
+/* Request body (write_handler only). The body is complete and framing-checked
+ * before the handler runs; it is spooled to an anonymous, unlinked regular
+ * file, never held in memory. ok_req_body_fd returns that fd positioned at
+ * offset 0, or -1 when the body is empty (and for GET/HEAD). The fd is
+ * BORROWED: valid until the handler returns; read, pread and lseek freely,
+ * never close it. ok_req_body_size is its exact length in bytes. */
+int ok_req_body_fd(const ok_request *req);
+size_t ok_req_body_size(const ok_request *req);
 
 /* ---- JSON ---------------------------------------------------------------
  * Flat objects of typed fields. Strings must be valid UTF-8 and are escaped
@@ -133,8 +146,9 @@ int ok_json_write(char *dst, size_t cap, const ok_json_field *fields,
                   size_t count, size_t *out_len);
 
 /* Response setters; each returns 0 or -1 (the last successful call wins; a
- * failed call leaves the previous response untouched). status must be
- * 200..599 excluding 204, 205 and 304. Bodies are copied. JSON is limited to
+ * failed call leaves the previous response untouched, and a replaced file or
+ * event-stream fd is closed). status must be 200..599 excluding 204, 205 and
+ * 304. Bodies are copied. JSON is limited to
  * OK_MAX_BODY bytes (ENOSPC). ok_res_bytes accepts up to OK_MAX_BYTES
  * (ENOSPC above); bodies over OK_MAX_BODY are copied to a heap buffer owned
  * by the host and counted against OK_MAX_REPLY_MEMORY (ENOBUFS when the app
@@ -145,15 +159,45 @@ int ok_res_error(ok_response *res, int status, const char *message); /* {"error"
 int ok_res_bytes(ok_response *res, int status, const char *mime,
                  const void *data, size_t len);
 
+/* Empty body: 204 (no Content-Type, no Content-Length) or any status
+ * accepted above (Content-Length: 0, no Content-Type). EINVAL otherwise. */
+int ok_res_empty(ok_response *res, int status);
+
+/* Stream a regular file. `fd` must be a readable regular file; it is
+ * duplicated (close-on-exec), so the caller still owns and closes `fd`
+ * (at once is fine). The size is taken now; bytes are read with pread, so the
+ * caller's file offset is never used or moved. For GET/HEAD `req`'s Range
+ * header is honoured when it is one valid "bytes=" range and no If-Range is
+ * sent: 206 + Content-Range, or, if unsatisfiable, 416 with a JSON error
+ * body and an unsatisfied-range Content-Range ("bytes", '*', '/', size).
+ * Anything else (multiple ranges, bad syntax, req NULL, other methods) is a
+ * full 200. File replies carry Accept-Ranges: bytes. Errors: EINVAL (bad
+ * fd/mime), EMFILE/ENFILE/ENOMEM from dup (these mark the reply busy, so a
+ * handler that then fails gets 503). */
+int ok_res_file(ok_response *res, const ok_request *req, int fd, const char *mime);
+
+/* 200 text/event-stream relayed from `read_fd`, the read end of a pipe (or
+ * an AF_UNIX stream socket). It is duplicated (close-on-exec) and set
+ * O_NONBLOCK; that flag is shared with the caller's copy, which the caller
+ * should close right away. The producer writes complete SSE frames to the
+ * write end from its own thread; the host relays bytes verbatim, never
+ * buffering more than one small chunk (pipe full = backpressure). The
+ * stream ends when the producer closes the write end (EOF), the client goes
+ * away, a stalled client hits the timeout, or the app stops: the host then
+ * closes its read end, so the producer's write fails with EPIPE (ignore
+ * SIGPIPE in the process or use a socketpair with MSG_NOSIGNAL). */
+int ok_res_sse(ok_response *res, int read_fd); /* EINVAL: not a readable pipe/stream */
+
 /* Reply metadata. Every successful body setter above clears it (so an error
  * that replaces a body is never cached); a failed call changes nothing and
  * sets errno. `etag` is the opaque tag WITHOUT quotes: 1..OK_MAX_ETAG bytes
  * of [A-Za-z0-9._~:+/=-]; it is sent as ETag: "etag" (strong).
  * IMMUTABLE = "Cache-Control: private, max-age=31536000, immutable". */
 
-/* After a successful 200 body setter: add ETag (etag may be NULL for none)
- * and, if immutable == 1, the IMMUTABLE policy; immutable == 0 keeps
- * no-store. EINVAL: no 200 body yet, bad etag, immutable not 0/1. */
+/* After a successful 200 body setter or a 200/206 ok_res_file: add ETag
+ * (etag may be NULL for none) and, if immutable == 1, the IMMUTABLE policy;
+ * immutable == 0 keeps no-store. EINVAL: no such body yet (including
+ * ok_res_sse), bad etag, immutable not 0/1. */
 int ok_res_cache(ok_response *res, const char *etag, int immutable);
 
 /* Replace the response with 304 Not Modified: ETag "etag" + IMMUTABLE, no
@@ -187,6 +231,14 @@ typedef struct ok_config {
     ok_handler fallback;        /* NULL = 404; else called for any GET/HEAD path
                                    that matches no route and no asset (it must
                                    validate the raw path itself) */
+    ok_handler write_handler;   /* NULL = writes refused exactly as in 0.2 (405,
+                                   bodies 400). Else POST, PUT, PATCH, DELETE,
+                                   PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK
+                                   and UNLOCK on any path go to this handler only,
+                                   after the whole body has been received */
+    size_t max_upload;          /* request body cap with write_handler: 0 =
+                                   OK_DEFAULT_MAX_UPLOAD, max OK_MAX_UPLOAD;
+                                   larger bodies get 413 */
 } ok_config;
 
 typedef struct ok_app ok_app;
