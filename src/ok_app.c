@@ -187,11 +187,37 @@ static int parse_ipv4(const char *s, struct in_addr *out)
     return 0;
 }
 
+_Static_assert(OK_DEFAULT_MAX_UPLOAD <= OK_MAX_UPLOAD, "OK_DEFAULT_MAX_UPLOAD exceeds OK_MAX_UPLOAD");
+_Static_assert(OK_MAX_UPLOAD <= SIZE_MAX, "OK_MAX_UPLOAD must fit in size_t");
+_Static_assert(OK_MAX_UPLOAD <= (unsigned long long)LLONG_MAX, "OK_MAX_UPLOAD must fit in long long");
+_Static_assert(OK_MAX_UPLOAD <= (~0ULL - 15ULL) / 16ULL, "chunk size accumulation must not overflow");
+
+/* Largest positive value of off_t (signed integer type per POSIX). */
+static unsigned long long ok_off_max(void)
+{
+    return sizeof(off_t) >= sizeof(unsigned long long)
+               ? (unsigned long long)LLONG_MAX
+               : (1ULL << ((sizeof(off_t) < sizeof(unsigned long long) ? sizeof(off_t) : 1) * CHAR_BIT - 1)) -
+                     1ULL;
+}
+
+/* Effective upper bound on ok_config.max_upload: OK_MAX_UPLOAD (1 TiB on
+ * 64-bit, 1 GiB on 32-bit), bounded by size_t and off_t so body_size and
+ * spool offsets/sizes can never overflow or truncate. */
+static size_t max_upload_limit(void)
+{
+    unsigned long long cap = OK_MAX_UPLOAD;
+    unsigned long long omax = ok_off_max();
+    if (cap > omax) cap = omax;
+    if (cap > (unsigned long long)SIZE_MAX) cap = (unsigned long long)SIZE_MAX;
+    return (size_t)cap;
+}
+
 static int config_ok(const ok_config *c)
 {
     struct in_addr a;
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
-        c->workers > OK_MAX_WORKERS || c->max_upload > OK_MAX_UPLOAD ||
+        c->workers > OK_MAX_WORKERS || c->max_upload > max_upload_limit() ||
         c->html_isolation < OK_HTML_POLICY_OFF || c->html_isolation > OK_HTML_POLICY_FORM ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
         return 0;
@@ -698,6 +724,7 @@ static int spool_write(int fd, const char *p, size_t n)
                        ? 507
                        : 500;
         }
+        if (w == 0) return 500;
         p += w;
         n -= (size_t)w;
     }
@@ -722,6 +749,9 @@ static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
     int st;
     if (c->bmode == OK_BODY_LENGTH) {
         size_t k = n < c->bleft ? n : (size_t)c->bleft;
+        if (c->btotal > (unsigned long long)app->max_upload ||
+            k > (unsigned long long)app->max_upload - c->btotal)
+            return 413;
         if ((st = spool_write(c->spool, p, k)) != 0) return st;
         c->bleft -= k;
         c->btotal += k;
@@ -732,9 +762,12 @@ static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
         switch (c->cstate) {
         case CS_SIZE:
             if ((v = hexval(ch)) >= 0) {
+                unsigned long long rem;
                 if (++c->cdigits > 16) return 400;
-                c->bleft = c->bleft * 16 + (unsigned)v; /* <= max_upload * 16 + 15: no overflow */
-                if (c->bleft > app->max_upload - c->btotal) return 413;
+                if (c->btotal > (unsigned long long)app->max_upload) return 413;
+                rem = (unsigned long long)app->max_upload - c->btotal;
+                if ((unsigned)v > rem || c->bleft > (rem - (unsigned)v) / 16) return 413;
+                c->bleft = c->bleft * 16 + (unsigned)v;
             } else if (ch == '\r' && c->cdigits) {
                 c->cstate = CS_SIZE_LF;
             } else {
@@ -749,6 +782,9 @@ static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
             break;
         case CS_DATA: {
             size_t k = n - i < c->bleft ? n - i : (size_t)c->bleft;
+            if (c->btotal > (unsigned long long)app->max_upload ||
+                k > (unsigned long long)app->max_upload - c->btotal)
+                return 413;
             if ((st = spool_write(c->spool, p + i, k)) != 0) return st;
             c->bleft -= k;
             c->btotal += k;
@@ -786,6 +822,12 @@ static int run_write(ok_app *app, conn *c, size_t slot, long long now)
      * upload deadline (fresh clock, not the batch's) is 408, never run. */
     if (c->state == C_BODY && now_ms() >= c->deadline) {
         reply_error(app, c, 408, 0, now);
+        return 0;
+    }
+    if (c->btotal > (unsigned long long)app->max_upload ||
+        c->btotal > (unsigned long long)SIZE_MAX ||
+        c->btotal > ok_off_max()) {
+        reply_error(app, c, 413, 0, now);
         return 0;
     }
     c->stream = 0;
@@ -826,7 +868,7 @@ static int start_write(ok_app *app, conn *c, size_t slot, size_t head_len, long 
     c->btotal = 0;
     if (req->body_mode == OK_BODY_NONE) return run_write(app, c, slot, now);
     if (req->body_mode == OK_BODY_LENGTH) {
-        if (req->content_length > app->max_upload) {
+        if (req->content_length > (unsigned long long)app->max_upload) {
             reply_error(app, c, 413, 0, now); /* before reading a byte of it */
             return 0;
         }

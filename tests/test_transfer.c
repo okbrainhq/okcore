@@ -75,11 +75,14 @@ static atomic_int g_fi_spool;   /* O_TMPFILE in g_spool fails, unlink in it fail
 static atomic_int g_fi_slow;    /* next full send from the server thread stalls */
 static atomic_int g_fi_slept;   /* that stall is over */
 static atomic_int g_fi_late;    /* preads by the server thread after the stall */
+static atomic_int g_fi_write_err; /* errno for failing server spool write (ENOSPC/EFBIG) */
+static atomic_size_t g_fi_write_allow; /* bytes allowed before failing server spool write */
 static _Thread_local int t_server; /* this thread runs ok_app_run */
 static int (*real_open)(const char *, int, ...);
 static int (*real_unlink)(const char *);
 static ssize_t (*real_send)(int, const void *, size_t, int);
 static ssize_t (*real_pread)(int, void *, size_t, off_t);
+static ssize_t (*real_write)(int, const void *, size_t);
 
 /* dlsym through a void * object (POSIX), so -Wpedantic stays quiet. */
 static void next_sym(void *fp, const char *name)
@@ -96,6 +99,7 @@ static void fi_init(void)
     next_sym(&real_unlink, "unlink");
     next_sym(&real_send, "send");
     next_sym(&real_pread, "pread");
+    next_sym(&real_write, "write");
 }
 
 static int in_spool(const char *path)
@@ -148,6 +152,29 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off)
     if (t_server && atomic_load(&g_fi_slept)) atomic_fetch_add(&g_fi_late, 1);
     if (!real_pread) fi_init();
     return real_pread(fd, buf, n, off);
+}
+
+ssize_t write(int fd, const void *buf, size_t n)
+{
+    int err;
+    if (!real_write) fi_init();
+    if (t_server && (err = atomic_load(&g_fi_write_err)) != 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            size_t allow = atomic_load(&g_fi_write_allow);
+            if (allow == 0) {
+                errno = err;
+                return -1;
+            }
+            if (n > allow) {
+                atomic_store(&g_fi_write_allow, 0);
+                n = allow;
+            } else {
+                atomic_store(&g_fi_write_allow, allow - n);
+            }
+        }
+    }
+    return real_write(fd, buf, n);
 }
 
 static int count_fds(void)
@@ -708,6 +735,16 @@ static void test_parse_unit(void)
                                          strcmp(q.method, "PUT") == 0);
     CHECK("19-digit length ok", parse_w("POST / HTTP/1.1\r\n" H "Content-Length: 9999999999999999999\r\n\r\n", 1,
                                         &q) == 0 && q.content_length == 9999999999999999999ULL);
+    CHECK(">1 GiB, >4 GiB, 1 TiB and 1 TiB+1 lengths parsed exact",
+          parse_w("PUT / HTTP/1.1\r\n" H "Content-Length: 1073741825\r\n\r\n", 1, &q) == 0 &&
+              q.content_length == 1073741825ULL &&
+              parse_w("PUT / HTTP/1.1\r\n" H "Content-Length: 4294967297\r\n\r\n", 1, &q) == 0 &&
+              q.content_length == 4294967297ULL &&
+              parse_w("PUT / HTTP/1.1\r\n" H "Content-Length: 1099511627776\r\n\r\n", 1, &q) == 0 &&
+              q.content_length == 1099511627776ULL &&
+              parse_w("PUT / HTTP/1.1\r\n" H "Content-Length: 1099511627777\r\n\r\n", 1, &q) == 0 &&
+              q.content_length == 1099511627777ULL &&
+              parse_w("PUT / HTTP/1.1\r\n" H "Content-Length: 18446744073709551616\r\n\r\n", 1, &q) == 400);
     CHECK("Content-Length 0 = no body", parse_w("POST / HTTP/1.1\r\n" H "Content-Length: 0\r\n\r\n", 1, &q) == 0 &&
                                             q.body_mode == OK_BODY_NONE);
     CHECK("no framing = no body", parse_w("DELETE /x HTTP/1.1\r\n" H "\r\n", 1, &q) == 0 && q.is_write &&
@@ -1845,7 +1882,309 @@ static void test_disabled(void)
         cfg.max_upload = (size_t)OK_MAX_UPLOAD + 1;
         errno = 0;
         CHECK("max_upload above OK_MAX_UPLOAD: EINVAL", ok_app_open(&cfg) == NULL && errno == EINVAL);
+        cfg.max_upload = SIZE_MAX;
+        errno = 0;
+        CHECK("max_upload SIZE_MAX: EINVAL", ok_app_open(&cfg) == NULL && errno == EINVAL);
+        cfg.write_handler = NULL;
+        cfg.max_upload = (size_t)OK_MAX_UPLOAD + 1;
+        errno = 0;
+        CHECK("max_upload above OK_MAX_UPLOAD without write_handler: EINVAL",
+              ok_app_open(&cfg) == NULL && errno == EINVAL);
+        cfg.write_handler = w_handler;
+        cfg.max_upload = (size_t)OK_MAX_UPLOAD;
+        {
+            ok_app *a = ok_app_open(&cfg);
+            CHECK("max_upload == OK_MAX_UPLOAD opens cleanly", a != NULL);
+            ok_app_free(a);
+        }
     }
+}
+
+/* Large (>1 GiB up to 1 TiB on 64-bit) upload caps, overflow/chunked guards,
+ * Expect: 100-continue, spool ENOSPC/EFBIG cleanup, disconnect cleanup and
+ * progress timeout — all without allocating or writing gigabytes. */
+static void test_large_upload_limits(unsigned workers)
+{
+    server s;
+    hres r;
+    char name[200], hdr[512], buf[64];
+    const char *mode = workers ? "workers" : "inline";
+    int c0, base, fd;
+    ssize_t n;
+    const unsigned long long cap = (unsigned long long)OK_MAX_UPLOAD;
+    const unsigned long long decl_ok = cap > (2ULL << 30) ? (2ULL << 30) : (64ULL << 20);
+#define T(what) (snprintf(name, sizeof name, "%s large: %s", mode, what), name)
+
+    /* 1. Default 32 MiB cap still enforced when max_upload == 0. */
+    if (!workers) {
+        CHECK("upload limit macros match platform",
+              OK_DEFAULT_MAX_UPLOAD == 33554432 &&
+                  (SIZE_MAX >= 1099511627776ULL ? OK_MAX_UPLOAD == 1099511627776ULL
+                                                : OK_MAX_UPLOAD == 1073741824UL));
+        if (srv_start(&s, 0, 1, 0, 2000, 0) != 0) {
+            CHECK(T("default cap server start"), 0);
+            return;
+        }
+        base = count_fds();
+        c0 = calls();
+        snprintf(hdr, sizeof hdr, "Expect: 100-continue\r\nContent-Length: %llu\r\n",
+                 (unsigned long long)OK_DEFAULT_MAX_UPLOAD + 1ULL);
+        fetch(s.port, "PUT", "/over-def", hdr, NULL, 0, &r);
+        CHECK(T("default 32 MiB+1 + Expect -> 413 without 100"),
+              r.status == 413 && strncmp(r.buf, "HTTP/1.1 413 ", 13) == 0);
+        free(r.buf);
+        fetch(s.port, "PUT", "/over-def-2g", "Expect: 100-continue\r\nContent-Length: 2147483648\r\n", NULL, 0, &r);
+        CHECK(T("default 2 GiB -> 413 without 100"), r.status == 413 && strncmp(r.buf, "HTTP/1.1 413 ", 13) == 0);
+        free(r.buf);
+        fetch(s.port, "PUT", "/over-def-chunk", "Transfer-Encoding: chunked\r\n", "2000001\r\n", 9, &r);
+        CHECK(T("default chunked 32 MiB+1 -> 413"), r.status == 413);
+        free(r.buf);
+        CHECK(T("default cap rejections never ran handler or leaked fds"),
+              calls() == c0 && fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+        CHECK(T("default cap server stop"), srv_stop(&s) == 0);
+    }
+
+    /* 2. Configured max_upload == OK_MAX_UPLOAD (1 TiB on 64-bit). */
+    if (srv_start(&s, workers, 1, (size_t)OK_MAX_UPLOAD, 500, 0) != 0) {
+        CHECK(T("OK_MAX_UPLOAD server start"), 0);
+        return;
+    }
+    base = count_fds();
+    c0 = calls();
+
+    /* Normal small upload still succeeds byte-exact on a 1 TiB-capped server. */
+    fetch(s.port, "PUT", "/small", "Content-Length: 1024\r\n", g_data, 1024, &r);
+    CHECK(T("small PUT succeeds on OK_MAX_UPLOAD server"), echo_ok(&r, "PUT", "/small", g_data, 1024));
+    free(r.buf);
+    c0 = calls();
+
+    /* Declared cap+1 + Expect: refused at once with 413, no 100 Continue. */
+    snprintf(hdr, sizeof hdr, "Expect: 100-continue\r\nContent-Length: %llu\r\n", cap + 1ULL);
+    fetch(s.port, "PUT", "/over-cap", hdr, NULL, 0, &r);
+    CHECK(T("declared cap+1 + Expect -> 413 without 100"),
+          r.status == 413 && strncmp(r.buf, "HTTP/1.1 413 ", 13) == 0);
+    free(r.buf);
+    fetch(s.port, "PUT", "/over-19d", "Content-Length: 9999999999999999999\r\n", NULL, 0, &r);
+    CHECK(T("19-digit Content-Length -> 413"), r.status == 413);
+    free(r.buf);
+
+    /* Declared >1 GiB (2 GiB) + Expect: gets 100 Continue, spools prefix, half-close -> 400 + cleanup. */
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr,
+             "PUT /decl-2g HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nExpect: 100-continue\r\nContent-Length: %llu\r\n\r\n",
+             s.port, decl_ok);
+    send_str(fd, hdr);
+    n = recv(fd, buf, 25, MSG_WAITALL);
+    CHECK(T("declared >1 GiB + Expect gets 100 Continue"),
+          n == 25 && memcmp(buf, "HTTP/1.1 100 Continue\r\n\r\n", 25) == 0);
+    send_all(fd, g_data, 65536);
+    shutdown(fd, SHUT_WR);
+    read_resp(fd, &r);
+    CHECK(T("declared >1 GiB half-close -> 400 (no handler)"), r.status == 400 && calls() == c0);
+    free(r.buf);
+    close(fd);
+    CHECK(T("declared >1 GiB half-close cleans spool + fd"),
+          fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+
+    /* Declared exact OK_MAX_UPLOAD (1 TiB on 64-bit) + Expect + RST abort -> clean recovery. */
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr,
+             "PUT /decl-cap HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nExpect: 100-continue\r\nContent-Length: %llu\r\n\r\n",
+             s.port, cap);
+    send_str(fd, hdr);
+    n = recv(fd, buf, 25, MSG_WAITALL);
+    CHECK(T("declared OK_MAX_UPLOAD + Expect gets 100 Continue"),
+          n == 25 && memcmp(buf, "HTTP/1.1 100 Continue\r\n\r\n", 25) == 0);
+    send_all(fd, g_data, 65536);
+    {
+        struct linger lg = { 1, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    }
+    close(fd);
+    fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+    CHECK(T("aborted OK_MAX_UPLOAD upload: server healthy, no handler, spool cleaned"),
+          r.status == 200 && calls() == c0 && fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+    free(r.buf);
+
+    /* Chunked >1 GiB, cap+1, 16-digit overflow, 17-digit 400, and cumulative overflow. */
+    {
+        char csz[48];
+        snprintf(csz, sizeof csz, "%llx\r\n", cap + 1ULL);
+        fetch(s.port, "PUT", "/chk-over", "Transfer-Encoding: chunked\r\n", csz, strlen(csz), &r);
+        CHECK(T("chunked single chunk cap+1 -> 413"), r.status == 413);
+        free(r.buf);
+        fetch(s.port, "PUT", "/chk-16f", "Transfer-Encoding: chunked\r\n", "FFFFFFFFFFFFFFFF\r\n", 18, &r);
+        CHECK(T("chunked FFFFFFFFFFFFFFFF -> 413 (no overflow)"), r.status == 413);
+        free(r.buf);
+        fetch(s.port, "PUT", "/chk-17d", "Transfer-Encoding: chunked\r\n", "00000000000000001\r\n", 19, &r);
+        CHECK(T("chunked 17 hex digits -> 400"), r.status == 400);
+        free(r.buf);
+        /* Cumulative: 4096 bytes + chunk of size `cap` exceeds `cap` -> 413 on size line. */
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr,
+                 "PUT /chk-cum HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n",
+                 s.port);
+        send_str(fd, hdr);
+        send_all(fd, g_data, 4096);
+        snprintf(csz, sizeof csz, "\r\n%llx\r\n", cap);
+        send_str(fd, csz);
+        read_resp(fd, &r);
+        CHECK(T("chunked cumulative past OK_MAX_UPLOAD -> 413"), r.status == 413);
+        free(r.buf);
+        close(fd);
+        /* Single chunk >1 GiB (or 64 MiB on 32-bit): accepted past size line, half-close -> 400. */
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr,
+                 "PUT /chk-2g HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n%llx\r\n",
+                 s.port, decl_ok);
+        send_str(fd, hdr);
+        send_all(fd, g_data, 65536);
+        shutdown(fd, SHUT_WR);
+        read_resp(fd, &r);
+        CHECK(T("chunked >1 GiB single chunk accepted, truncated -> 400"), r.status == 400);
+        free(r.buf);
+        close(fd);
+        CHECK(T("chunked >1 GiB cases: no handler, no fd/spool leak"),
+              calls() == c0 && fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+    }
+
+    /* Progress timeout on >1 GiB server (timeout_ms = 500):
+     * (a) steady chunked upload outlasting timeout_ms succeeds;
+     * (b) declared >1 GiB steady upload stays alive past timeout_ms (400 on EOF, not 408);
+     * (c) declared >1 GiB trickling upload cut with 408 and cleaned up. */
+    if (!workers) {
+        long long t0;
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr,
+                 "PUT /steady-chk HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n", s.port);
+        send_str(fd, hdr);
+        t0 = now_ms();
+        for (int i = 0; i < 4; i++) {
+            send_str(fd, "11800\r\n"); /* 70 KiB */
+            send_all(fd, g_data + (size_t)i * 71680, 71680);
+            send_str(fd, "\r\n");
+            if (i < 3) msleep(300);
+        }
+        send_str(fd, "0\r\n\r\n");
+        read_resp(fd, &r);
+        CHECK(T("steady chunked upload outlasting timeout_ms succeeds"),
+              now_ms() - t0 >= 850 && echo_ok(&r, "PUT", "/steady-chk", g_data, 4 * 71680));
+        free(r.buf);
+        close(fd);
+        c0 = calls();
+
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /long-cl HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %llu\r\n\r\n",
+                 s.port, decl_ok);
+        send_str(fd, hdr);
+        t0 = now_ms();
+        for (int i = 0; i < 3; i++) {
+            send_all(fd, g_data + (size_t)i * 71680, 71680);
+            msleep(300);
+        }
+        shutdown(fd, SHUT_WR);
+        read_resp(fd, &r);
+        CHECK(T("declared >1 GiB steady progress stays alive past timeout_ms (400 on EOF, not 408)"),
+              now_ms() - t0 >= 850 && r.status == 400 && calls() == c0);
+        free(r.buf);
+        close(fd);
+
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "PUT /stall-cl HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %llu\r\n\r\n",
+                 s.port, decl_ok);
+        send_str(fd, hdr);
+        send_all(fd, g_data, 1024);
+        read_resp(fd, &r);
+        CHECK(T("declared >1 GiB stalled upload cut with 408"), r.status == 408 && calls() == c0);
+        free(r.buf);
+        close(fd);
+        CHECK(T("progress timeout cases clean spool + fd"),
+              fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+    }
+
+    /* Spool ENOSPC and EFBIG mid-upload (CL and chunked): 507 + immediate cleanup. */
+    atomic_store(&g_fi_write_allow, 65536);
+    atomic_store(&g_fi_write_err, ENOSPC);
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr, "PUT /enospc-cl HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %llu\r\n\r\n",
+             s.port, decl_ok);
+    send_str(fd, hdr);
+    send_all(fd, g_data, 131072);
+    read_resp(fd, &r);
+    atomic_store(&g_fi_write_err, 0);
+    CHECK(T("spool ENOSPC mid-CL upload -> 507"),
+          r.status == 507 && body_is(&r, "{\"error\":\"insufficient storage\"}") && calls() == c0);
+    free(r.buf);
+    close(fd);
+    CHECK(T("spool ENOSPC mid-CL cleans spool + fd"),
+          fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+
+    atomic_store(&g_fi_write_allow, 32768);
+    atomic_store(&g_fi_write_err, ENOSPC);
+    fd = lo_connect(s.port, 0);
+    snprintf(hdr, sizeof hdr,
+             "PUT /enospc-chk HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n%llx\r\n",
+             s.port, decl_ok);
+    send_str(fd, hdr);
+    send_all(fd, g_data, 131072);
+    read_resp(fd, &r);
+    atomic_store(&g_fi_write_err, 0);
+    CHECK(T("spool ENOSPC mid-chunked upload -> 507"),
+          r.status == 507 && body_is(&r, "{\"error\":\"insufficient storage\"}") && calls() == c0);
+    free(r.buf);
+    close(fd);
+
+    atomic_store(&g_fi_write_allow, 0);
+    atomic_store(&g_fi_write_err, EFBIG);
+    fetch(s.port, "PUT", "/efbig", "Content-Length: 4096\r\n", g_data, 4096, &r);
+    atomic_store(&g_fi_write_err, 0);
+    CHECK(T("spool EFBIG -> 507"),
+          r.status == 507 && body_is(&r, "{\"error\":\"insufficient storage\"}") && calls() == c0);
+    free(r.buf);
+    CHECK(T("spool ENOSPC/EFBIG cleans spool + fd"),
+          fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+
+    /* Recovery after ENOSPC/EFBIG: subsequent upload works normally. */
+    fetch(s.port, "PUT", "/after-507", "Content-Length: 2048\r\n", g_data, 2048, &r);
+    CHECK(T("upload succeeds after ENOSPC/EFBIG"), echo_ok(&r, "PUT", "/after-507", g_data, 2048));
+    free(r.buf);
+
+    CHECK(T("clean stop"), srv_stop(&s) == 0);
+
+    /* 3. Mid-range >1 GiB configured cap (5 GiB on 64-bit) enforced accurately. */
+#if defined(SIZE_MAX) && SIZE_MAX >= 1099511627776ULL
+    if (!workers) {
+        const size_t five_gib = (size_t)5ULL << 30;
+        if (srv_start(&s, 0, 1, five_gib, 2000, 0) != 0) {
+            CHECK(T("5 GiB server start"), 0);
+            return;
+        }
+        base = count_fds();
+        c0 = calls();
+        snprintf(hdr, sizeof hdr, "Expect: 100-continue\r\nContent-Length: %llu\r\n",
+                 (unsigned long long)five_gib + 1ULL);
+        fetch(s.port, "PUT", "/over-5g", hdr, NULL, 0, &r);
+        CHECK(T("configured 5 GiB: 5 GiB+1 + Expect -> 413 without 100"),
+              r.status == 413 && strncmp(r.buf, "HTTP/1.1 413 ", 13) == 0);
+        free(r.buf);
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr,
+                 "PUT /at-5g HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nExpect: 100-continue\r\nContent-Length: %llu\r\n\r\n",
+                 s.port, (unsigned long long)five_gib);
+        send_str(fd, hdr);
+        n = recv(fd, buf, 25, MSG_WAITALL);
+        CHECK(T("configured 5 GiB: exact 5 GiB + Expect -> 100 Continue"),
+              n == 25 && memcmp(buf, "HTTP/1.1 100 Continue\r\n\r\n", 25) == 0);
+        shutdown(fd, SHUT_WR);
+        read_resp(fd, &r);
+        close(fd);
+        CHECK(T("configured 5 GiB: empty EOF -> 400 + cleanup"),
+              r.status == 400 && calls() == c0 && fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+        free(r.buf);
+        CHECK(T("5 GiB server stop"), srv_stop(&s) == 0);
+    }
+#endif
+#undef T
 }
 
 int main(void)
@@ -1878,6 +2217,8 @@ int main(void)
     test_disabled();
     test_uploads(0);
     test_uploads(2);
+    test_large_upload_limits(0);
+    test_large_upload_limits(2);
     test_concurrent_uploads();
     test_slow_uploads();
     test_spool_unlink_fails();

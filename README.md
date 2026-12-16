@@ -1,6 +1,6 @@
 # OkCore
 
-A small C11 core library (`libokcore.a`, version 0.4.1 = `OK_VERSION`) with an
+A small C11 core library (`libokcore.a`, version 0.4.2 = `OK_VERSION`) with an
 embedded web UI toolkit, an asset embedder (`ok-embed`) and a `hello` example
 server. 0.2 adds optional handler worker threads (`workers` 0..16, 64-job queue)
 and bounded large responses (inline ≤ 16 KiB, heap copy ≤ 2 MiB); see
@@ -14,6 +14,9 @@ the default host is unchanged. Rebuild against 0.4: `ok_config` grew.
 0.4.1 (same ABI) adds the opt-in strict `html_isolation` modes
 `OK_HTML_POLICY_BLOB` (2) and `OK_HTML_POLICY_FORM` (3): CSP, COOP and `Date`
 on every reply ([docs/host.md](docs/host.md#html-isolation-opt-in)).
+0.4.2 (same ABI) lifts `OK_MAX_UPLOAD` from 1 GiB to 1 TiB on 64-bit platforms
+(keeping the 1 GiB upper bound on 32-bit, the opt-in `write_handler` gate and
+the 32 MiB default when `max_upload` is 0).
 
 ## Quick start
 
