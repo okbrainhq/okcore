@@ -32,6 +32,7 @@ struct ok_request {
     unsigned long long content_length; /* OK_BODY_LENGTH */
     int body_fd;           /* spooled body; meaningful only if body_size > 0 */
     size_t body_size;
+    char peer[16];         /* numeric IPv4 peer from accept(2), or "" */
 };
 
 #define OK_RES_EXTRA_MAX OK_MAX_RES_HEADER_BYTES /* bytes of ok_res_header lines per response */
@@ -109,8 +110,9 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req);
  * Sec-Fetch-Site of same-origin or none if any (else 403). GET/HEAD and
  * flags == 0 behave exactly like ok__parse_request.
  * OK_PARSE_SERVICE (with OK_PARSE_WRITES): Host and Origin values are only
- * checked for syntax (400), not against `port`/loopback; POST and PATCH are
- * 405; duplicated DAV/precondition/range headers and PUT with Content-Range
+ * checked for syntax (400), not against `port`/loopback; every write method
+ * (POST and PATCH too) reaches write_handler with the same framing and
+ * Sec-Fetch-Site checks; duplicated DAV/precondition/range headers and PUT with Content-Range
  * are 400; without OK_PARSE_BROWSER any Origin or Sec-Fetch-* header is 403. */
 int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_request *req);
 int ok__is_write_method(const char *method);
@@ -118,7 +120,6 @@ int ok__is_write_method(const char *method);
 /* ok__head_ex flags. */
 #define OK_HEAD_WRITES 1         /* a 405 Allow lists the write methods */
 #define OK_HEAD_HTML_ISOLATION 2 /* text/html replies get CSP + COOP unless set */
-#define OK_HEAD_SERVICE 4        /* a 405 Allow lists the service listener methods */
 
 /* Serialize the status line and headers. `meta` (NULL for host replies)
  * adds a handler's Cache-Control policy, ETag and ok_res_header lines and its body

@@ -1,12 +1,16 @@
 # OkCore
 
-A small C11 core library (`libokcore.a`, version 0.3.0 = `OK_VERSION`) with an
+A small C11 core library (`libokcore.a`, version 0.4.0 = `OK_VERSION`) with an
 embedded web UI toolkit, an asset embedder (`ok-embed`) and a `hello` example
 server. 0.2 adds optional handler worker threads (`workers` 0..16, 64-job queue)
 and bounded large responses (inline ≤ 16 KiB, heap copy ≤ 2 MiB); see
 [docs/host.md](docs/host.md). 0.3 adds bounded cancellable jobs (`ok/jobs.h`,
 [docs/jobs.md](docs/jobs.md)) and opt-in live web helpers (`web/live.js`,
 `web/live.css`, [docs/live.md](docs/live.md)); all three ship in the SDK.
+0.4 adds an opt-in service listener for a dedicated file backend
+(`bind_ipv4`, `service_listener`; GET/HEAD, POST/PATCH and the WebDAV methods
+to `write_handler` only), `ok_req_peer_ipv4` and larger reply-header limits;
+the default host is unchanged. Rebuild against 0.4: `ok_config` grew.
 
 ## Quick start
 

@@ -101,6 +101,7 @@ typedef struct conn {
     unsigned cdigits;             /* hex digits of the current chunk size */
     unsigned long long bleft;     /* bytes left in the body or the current chunk */
     unsigned long long btotal;    /* body bytes spooled so far */
+    char peer[16];                /* numeric IPv4 peer from accept(2), or "" */
     ok_request req;               /* parsed head; points into in[] */
     char in[OK_MAX_REQUEST];
     char out[OK_HEAD_MAX + OK_MAX_BODY]; /* reply head/body; body and stream chunks */
@@ -428,7 +429,6 @@ static int reply(ok_app *app, conn *c, int status, const char *mime, const void 
                  size_t len, int copy, int head_only, const ok_response *meta, long long now)
 {
     int rc = 0, hflags = (app->cfg.write_handler ? OK_HEAD_WRITES : 0) |
-                         (app->cfg.service_listener ? OK_HEAD_SERVICE : 0) |
                          (app->cfg.html_isolation ? OK_HEAD_HTML_ISOLATION : 0);
     conn_release(app, c);
     c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, mime, len, meta, hflags);
@@ -555,6 +555,7 @@ static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_
     j->req.headers_len = hl;
     j->req.is_head = req->is_head;
     j->req.is_write = req->is_write;
+    memcpy(j->req.peer, req->peer, sizeof j->req.peer); /* the job's own copy */
     /* The body spool moves to the job: it must outlive this connection if
      * the client goes away while the handler runs. */
     j->body_fd = -1;
@@ -906,6 +907,7 @@ static int dispatch(ok_app *app, conn *c, size_t slot, size_t head_len, long lon
 
     memset(req, 0, sizeof *req);
     req->body_fd = -1;
+    memcpy(req->peer, c->peer, sizeof req->peer); /* from accept(2), never headers */
     st = ok__parse_request_ex(c->in, head_len, app->port,
                               (app->cfg.write_handler ? OK_PARSE_WRITES : 0) |
                                   (app->cfg.service_listener ? OK_PARSE_SERVICE : 0) |
@@ -1138,10 +1140,12 @@ static void accept_some(ok_app *app, long long now)
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
         conn *c;
+        struct sockaddr_in sa;
+        socklen_t sl = sizeof sa;
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
-        int fd = accept4(app->lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        int fd = accept4(app->lfd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC | SOCK_NONBLOCK);
 #else
-        int fd = accept(app->lfd, NULL, NULL); /* FD_CLOEXEC set just below */
+        int fd = accept(app->lfd, (struct sockaddr *)&sa, &sl); /* FD_CLOEXEC set just below */
 #endif
         if (fd < 0) {
             if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
@@ -1161,6 +1165,11 @@ static void accept_some(ok_app *app, long long now)
         c->state = C_READ;
         c->deadline = now + app->cfg.timeout_ms;
         c->spool = c->ffd = c->sfd = -1;
+        /* The listener is AF_INET; anything else (or a truncated address)
+         * leaves the peer "" rather than guessing. */
+        if (sl < sizeof sa || sa.sin_family != AF_INET ||
+            !inet_ntop(AF_INET, &sa.sin_addr, c->peer, sizeof c->peer))
+            c->peer[0] = '\0';
         app->conns[i] = c;
         app->nconns++;
     }

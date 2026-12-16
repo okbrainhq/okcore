@@ -1,6 +1,7 @@
 /* Opt-in service listener (ok_config.bind_ipv4 / service_listener): config
  * guards, strict request parsing (Host/Origin syntax, ambiguous headers,
- * file-client methods, browser markers), the enlarged reply-header budget,
+ * file-client and POST/PATCH methods, browser markers), the numeric peer
+ * address (ok_req_peer_ipv4), the enlarged reply-header budget,
  * and transfers (Content-Length, chunked, Expect: 100-continue, empty,
  * capped, interrupted) against in-process servers, inline and with workers.
  * Only synthetic data and the numeric loopback address 127.0.0.1 are used:
@@ -107,7 +108,23 @@ typedef struct svc {
     pthread_mutex_t mu;
     int calls;
     char host[300], origin[300];
+    char peer[32];          /* last ok_req_peer_ipv4 seen ("(null)" if NULL) */
+    const char *allow_peer; /* per-peer policy: NULL = any peer */
 } svc;
+
+static void svc_peer(svc *s, char *out, size_t cap)
+{
+    pthread_mutex_lock(&s->mu);
+    snprintf(out, cap, "%s", s->peer);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void svc_allow(svc *s, const char *peer)
+{
+    pthread_mutex_lock(&s->mu);
+    s->allow_peer = peer;
+    pthread_mutex_unlock(&s->mu);
+}
 
 static int svc_calls(svc *s)
 {
@@ -124,12 +141,17 @@ static int s_handler(const ok_request *req, ok_response *res, void *user)
     char host[300], origin[300], want[64];
     const char *m = ok_req_method(req), *path = ok_req_path(req);
     int hr = ok_req_header(req, "Host", host, sizeof host), orr = ok_req_header(req, "Origin", origin, sizeof origin);
+    const char *peer = ok_req_peer_ipv4(req), *allow;
     pthread_mutex_lock(&s->mu);
+    allow = s->allow_peer;
     s->calls++;
+    snprintf(s->peer, sizeof s->peer, "%s", peer ? peer : "(null)");
     snprintf(s->host, sizeof s->host, "%s", hr == OK_PARAM_OK ? host : "?");
     snprintf(s->origin, sizeof s->origin, "%s", orr == OK_PARAM_OK ? origin : "-");
     pthread_mutex_unlock(&s->mu);
     snprintf(want, sizeof want, LOOP ":%u", s->port);
+    /* Per-peer policy on the accepted address, before anything else. */
+    if (!peer || (allow && strcmp(peer, allow) != 0)) return ok_res_error(res, 403, "peer");
     if (hr != OK_PARAM_OK || strcmp(host, want) != 0) return ok_res_error(res, 421, "host");
     if (orr == OK_PARAM_OK && (strncmp(origin, "http://", 7) != 0 || strcmp(origin + 7, want) != 0))
         return ok_res_error(res, 403, "origin");
@@ -485,26 +507,53 @@ static void test_parse(void)
               parse("DELETE / HTTP/1.1\r\n" LAN "Sec-Fetch-Site: same-site\r\n\r\n", SVCB, &q) == 403 &&
               parse("PUT / HTTP/1.1\r\n" LAN "Sec-Fetch-Site: same-origin\r\n\r\n", SVCB, &q) == 0);
 
-    /* Methods: file-client verbs only. */
+    /* Methods: file-client verbs plus POST/PATCH (file APIs write with them). */
     {
-        static const char *ok_m[] = { "PUT", "DELETE", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE",
-                                      "LOCK", "UNLOCK", "OPTIONS" };
-        static const char *no_m[] = { "POST", "PATCH", "TRACE", "CONNECT", "put", "SEARCH", "REPORT" };
+        static const char *ok_m[] = { "POST", "PATCH", "PUT", "DELETE", "PROPFIND", "PROPPATCH", "MKCOL",
+                                      "COPY", "MOVE", "LOCK", "UNLOCK", "OPTIONS" };
+        static const char *no_m[] = { "TRACE", "CONNECT", "post", "Patch", "SEARCH", "REPORT", "GETX" };
         int all = 1;
         for (size_t i = 0; i < OK_COUNTOF(ok_m); i++) {
             char t[256];
             snprintf(t, sizeof t, "%s /d HTTP/1.1\r\n" LAN "\r\n", ok_m[i]);
             if (parse(t, SVC, &q) != 0 || !q.is_write) all = 0;
         }
-        CHECK("service: DAV/file verbs reach the handler", all);
+        CHECK("service: POST/PATCH/DAV/file verbs reach the handler", all);
         all = 1;
         for (size_t i = 0; i < OK_COUNTOF(no_m); i++) {
             char t[256];
             snprintf(t, sizeof t, "%s /d HTTP/1.1\r\n" LAN "\r\n", no_m[i]);
             if (parse(t, SVC, &q) != 405) all = 0;
         }
-        CHECK("service: POST/PATCH/TRACE/unknown 405", all);
+        CHECK("service: TRACE/CONNECT/lower-case/unknown 405", all);
     }
+    /* POST/PATCH get every guard the other write methods get. */
+    CHECK("service: POST/PATCH with Origin or Sec-Fetch-* 403 (files mode)",
+          parse("POST /v1/f HTTP/1.1\r\n" LAN "Origin: http://192.168.1.20:8443\r\n\r\n", SVC, &q) == 403 &&
+              parse("PATCH /v1/f HTTP/1.1\r\n" LAN "Sec-Fetch-Mode: cors\r\n\r\n", SVC, &q) == 403 &&
+              parse("POST /v1/f HTTP/1.1\r\n" LAN "Origin: null\r\n\r\n", SVC, &q) == 403);
+    CHECK("service: cross-site/same-site POST/PATCH 403 even in browser mode",
+          parse("POST /v1/f HTTP/1.1\r\n" LAN "Sec-Fetch-Site: cross-site\r\n\r\n", SVCB, &q) == 403 &&
+              parse("PATCH /v1/f HTTP/1.1\r\n" LAN "Sec-Fetch-Site: same-site\r\n\r\n", SVCB, &q) == 403 &&
+              parse("POST /v1/f HTTP/1.1\r\n" LAN "Sec-Fetch-Site: same-origin\r\n\r\n", SVCB, &q) == 0);
+    CHECK("service: ambiguous POST/PATCH framing 400",
+          parse("POST /_okdisk/v1/w HTTP/1.1\r\n" LAN "Content-Length: 1\r\nContent-Length: 1\r\n\r\n", SVC, &q) ==
+                  400 &&
+              parse("PATCH /v1/f HTTP/1.1\r\n" LAN "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n", SVC,
+                    &q) == 400 &&
+              parse("POST /v1/f HTTP/1.1\r\n" LAN "Content-Type: a/b\r\nContent-Type: c/d\r\n\r\n", SVC, &q) ==
+                  400 &&
+              parse("POST /v1/f HTTP/1.1\r\n" LAN "Content-Length: +1\r\n\r\n", SVC, &q) == 400);
+    CHECK("service: chunked POST + Expect parsed",
+          parse("POST /_okdisk/v1/w HTTP/1.1\r\n" LAN "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+                SVC, &q) == 0 &&
+              q.is_write && q.body_mode == OK_BODY_CHUNKED && q.expect_continue);
+    CHECK("service: X-Forwarded-For/Forwarded are plain headers (no peer)",
+          parse("POST /v1/f HTTP/1.1\r\n" LAN "X-Forwarded-For: 10.0.0.9\r\nForwarded: for=10.0.0.9\r\n\r\n", SVC,
+                &q) == 0 &&
+              q.peer[0] == '\0' && ok_req_peer_ipv4(&q)[0] == '\0');
+    CHECK("ok_req_peer_ipv4(NULL) is \"\", never NULL",
+          ok_req_peer_ipv4(NULL) != NULL && ok_req_peer_ipv4(NULL)[0] == '\0');
 
     /* Ambiguous requests. */
     {
@@ -549,11 +598,10 @@ static void test_parse(void)
               parse("OPTIONS * HTTP/1.1\r\n" LAN "\r\n", SVC, &q) == 400);
     {
         static char head[OK_HEAD_MAX];
-        size_t n = ok__head_ex(head, sizeof head, 405, "text/plain", 0, NULL, OK_HEAD_WRITES | OK_HEAD_SERVICE);
-        CHECK("service 405 Allow lists file verbs only",
-              n && strstr(head, "\r\nAllow: GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, "
-                                "UNLOCK, OPTIONS\r\n") &&
-                  !strstr(head, "POST"));
+        size_t n = ok__head_ex(head, sizeof head, 405, "text/plain", 0, NULL, OK_HEAD_WRITES);
+        CHECK("service 405 Allow lists every accepted method",
+              n && strstr(head, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, "
+                                "MOVE, LOCK, UNLOCK, OPTIONS\r\n"));
     }
 }
 
@@ -614,10 +662,19 @@ static void test_live(int mode, const char *bind, unsigned workers)
     fetch(s.port, "PUT", "/o", "Sec-Fetch-Site: cross-site\r\nContent-Length: 1\r\n", "x", 1, &r);
     CHECK(T("cross-site browser PUT 403, never reaches the backend"), r.status == 403 && svc_calls(&s.sv) == c0);
     free(r.buf);
-    fetch(s.port, "POST", "/p", NULL, NULL, 0, &r);
-    CHECK(T("POST 405 + service Allow"),
-          r.status == 405 && has(&r, "\r\nAllow: GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, "
-                                     "LOCK, UNLOCK, OPTIONS\r\n"));
+    fetch(s.port, "TRACE", "/p", NULL, NULL, 0, &r);
+    CHECK(T("TRACE 405, Allow lists POST/PATCH too"),
+          r.status == 405 && has(&r, "\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, "
+                                     "COPY, MOVE, LOCK, UNLOCK, OPTIONS\r\n"));
+    free(r.buf);
+    fetch(s.port, "POST", "/_okdisk/v1/w", "Origin: http://evil.example\r\nContent-Length: 1\r\n", "x", 1, &r);
+    CHECK(T("foreign-Origin POST refused (host or backend)"), r.status == 403);
+    free(r.buf);
+    fetch(s.port, "PATCH", "/v1/f", "Sec-Fetch-Site: cross-site\r\nContent-Length: 1\r\n", "x", 1, &r);
+    CHECK(T("cross-site PATCH 403"), r.status == 403);
+    free(r.buf);
+    fetch(s.port, "POST", "/v1/f", "Content-Length: 1\r\nContent-Length: 2\r\n", "xy", 2, &r);
+    CHECK(T("POST with two Content-Lengths 400"), r.status == 400);
     free(r.buf);
     fetch(s.port, "MOVE", "/a", "Destination: /b\r\nDestination: /c\r\n", NULL, 0, &r);
     CHECK(T("MOVE with two Destinations 400"), r.status == 400);
@@ -625,7 +682,51 @@ static void test_live(int mode, const char *bind, unsigned workers)
     fetch(s.port, "PUT", "/a", "Content-Range: bytes 0-0/2\r\nContent-Length: 1\r\n", "x", 1, &r);
     CHECK(T("partial PUT (Content-Range) 400"), r.status == 400);
     free(r.buf);
-    CHECK(T("refused requests never reached the backend"), svc_calls(&s.sv) == c0);
+    CHECK(T("refused requests never reached the backend"),
+          svc_calls(&s.sv) == c0 + (mode == OK_SERVICE_BROWSER)); /* browser: backend's own Origin 403 */
+
+    /* POST/PATCH reach the backend like PUT (file APIs write with them). */
+    snprintf(hdr, sizeof hdr, "Content-Length: %d\r\n", DATA_SIZE);
+    fetch(s.port, "POST", "/_okdisk/v1/w?p=a", hdr, g_data, DATA_SIZE, &r);
+    CHECK(T("POST Content-Length byte-exact"), echo_ok(&r, 200, "POST", "/_okdisk/v1/w", g_data, DATA_SIZE));
+    free(r.buf);
+    fetch(s.port, "PATCH", "/v1/f", "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\n",
+          "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 20, &r);
+    CHECK(T("chunked PATCH + Expect: 100, then byte-exact"),
+          r.buf && strncmp(r.buf, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n", 42) == 0 &&
+              strstr(r.buf, "\"m\":\"PATCH\",\"p\":\"/v1/f\",\"n\":5,"));
+    free(r.buf);
+    fetch(s.port, "POST", "/_okdisk/v1/w", "Content-Length: 0\r\n", NULL, 0, &r);
+    CHECK(T("empty POST: size 0, fd -1"), echo_ok(&r, 200, "POST", "/_okdisk/v1/w", NULL, 0));
+    free(r.buf);
+    c0 = svc_calls(&s.sv);
+    snprintf(hdr, sizeof hdr, "Expect: 100-continue\r\nContent-Length: %d\r\n", CAP + 1);
+    fetch(s.port, "POST", "/_okdisk/v1/w", hdr, NULL, 0, &r);
+    CHECK(T("POST over cap + Expect: 413, no 100, backend not called"),
+          r.status == 413 && strncmp(r.buf, "HTTP/1.1 413", 12) == 0 && svc_calls(&s.sv) == c0);
+    free(r.buf);
+
+    /* Peer address: from accept(2) only, the same inline and on workers. */
+    {
+        char peer[32];
+        fetch(s.port, "POST", "/v1/f", "X-Forwarded-For: 10.9.8.7\r\nForwarded: for=10.9.8.7\r\nX-Real-IP: 10.9.8.7\r\n"
+                                       "Content-Length: 0\r\n", NULL, 0, &r);
+        svc_peer(&s.sv, peer, sizeof peer);
+        CHECK(T("ok_req_peer_ipv4 is the accepted address, never a header"),
+              r.status == 200 && strcmp(peer, LOOP) == 0);
+        free(r.buf);
+        svc_allow(&s.sv, "127.0.0.2"); /* policy only: nothing binds or dials it */
+        c0 = svc_calls(&s.sv);
+        fetch(s.port, "GET", "/f.bin", "X-Forwarded-For: 127.0.0.2\r\n", NULL, 0, &r);
+        CHECK(T("per-peer policy: other peer refused by the backend"),
+              r.status == 403 && svc_calls(&s.sv) == c0 + 1 && strstr(r.body ? r.body : "", "peer"));
+        free(r.buf);
+        svc_allow(&s.sv, LOOP);
+        fetch(s.port, "GET", "/f.bin", NULL, NULL, 0, &r);
+        CHECK(T("per-peer policy: allowed peer served"), r.status == 200 && r.body_len == DATA_SIZE);
+        free(r.buf);
+        svc_allow(&s.sv, NULL);
+    }
 
     /* DAV metadata: 16 reply lines, about 5.6 KB, rendered verbatim. */
     fetch(s.port, "PROPFIND", "/dav/", "Depth: 1\r\nContent-Length: 0\r\n", NULL, 0, &r);
@@ -757,6 +858,11 @@ static void test_default_unchanged(void)
     fetch(s.port, "POST", "/x", "Content-Length: 1\r\n", "x", 1, &r);
     CHECK("default host: POST still reaches write_handler", echo_ok(&r, 200, "POST", "/x", (const unsigned char *)"x", 1));
     free(r.buf);
+    {
+        char peer[32];
+        svc_peer(&s.sv, peer, sizeof peer);
+        CHECK("default host: ok_req_peer_ipv4 is " LOOP, strcmp(peer, LOOP) == 0);
+    }
     fetch(s.port, "PUT", "/x", "Origin: http://192.168.1.20:8443\r\nContent-Length: 1\r\n", "x", 1, &r);
     CHECK("default host: LAN Origin still 403", r.status == 403);
     free(r.buf);

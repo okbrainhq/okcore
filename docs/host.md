@@ -1,4 +1,4 @@
-# OkCore host (v0.3.0)
+# OkCore host (v0.4.0)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
@@ -64,7 +64,7 @@ int main(void) {
 
 | Function | Notes |
 |---|---|
-| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.3.0"` |
+| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.0"` |
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port` (a [service listener](#service-listener-opt-in) may bind `cfg->bind_ipv4` instead). NULL + `errno` (`EINVAL`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_run(app)` | One poll loop thread (plus `cfg.workers` handler threads, started here and joined before it returns). 0 after a graceful stop, -1 + `errno` on a fatal error (including `pthread_create` failure). Run it once. |
@@ -75,6 +75,7 @@ int main(void) {
 | `ok_req_body_fd(req)` / `ok_req_body_size(req)` | Complete request body of a write request as a borrowed, rewindable, unlinked regular fd (-1 if empty); its exact size. See [Transport](#transport-uploads-downloads-and-event-streams-opt-in). |
 | `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`) of keys (any length) and values, strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
 | `ok_req_header(req, name, out, cap)` | Request header value, see [Consumer headers and caching](#consumer-headers-and-caching). |
+| `ok_req_peer_ipv4(req)` | Numeric IPv4 peer from `accept(2)` (never from headers), `""` if unknown; valid until the handler returns (0.4.0, see [Service listener](#service-listener-opt-in)). |
 | `ok_res_cache(res, etag, immutable)` / `ok_res_not_modified(res, etag)` / `ok_res_header(res, name, value)` | ETag, cache policy, 304 and `X-` / allowlisted standard reply headers, see the same section. |
 | `ok_res_json(res, status, fields, n)` | Flat object of typed fields: `OK_JSON_STR`, `OK_JSON_NUM` (long long), `OK_JSON_BOOLEAN`, `OK_JSON_NIL`. |
 | `ok_res_error(res, status, msg)` | `{"error":msg}`. |
@@ -369,11 +370,28 @@ Request policy on a service listener (everything else, including framing,
 timeouts, limits and shutdown, is exactly as for `write_handler` above):
 
 * **Every** accepted request goes to `write_handler`: `GET` and `HEAD` (HEAD
-  drops the body as usual; `ok_res_file` honours `Range`) and the file-client
-  methods `PUT`, `DELETE`, `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`,
-  `LOCK`, `UNLOCK`, `OPTIONS`. `POST`, `PATCH` and everything else are `405`
-  with `Allow: GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE,
-  LOCK, UNLOCK, OPTIONS`.
+  drops the body as usual; `ok_res_file` honours `Range`) and every write method:
+  `POST`, `PUT`, `PATCH`, `DELETE`, `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`,
+  `MOVE`, `LOCK`, `UNLOCK`, `OPTIONS` (since 0.4.0 `POST`/`PATCH` too, because
+  file APIs such as `/_okdisk/v1` and `/v1` write with them). Everything else
+  (`TRACE`, `CONNECT`, `post`, unknown tokens) is `405` with the same `Allow` as
+  the default host with writes: `GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND,
+  PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, OPTIONS`. `POST`/`PATCH` get
+  exactly the guards of the other write methods (framing, `Expect`,
+  `max_upload`, browser markers, `Sec-Fetch-Site`, duplicated headers); only the
+  partial-`PUT` rule is `PUT`-specific. Because a plain HTML form can `POST`
+  cross-origin, `OK_SERVICE_FILES` (which refuses any `Origin`) is the right mode
+  for non-browser clients; with `OK_SERVICE_BROWSER` the handler must check
+  `Origin` on every `POST`/`PATCH`.
+* **Peer address.** `ok_req_peer_ipv4(req)` returns the numeric IPv4 address
+  (`"a.b.c.d"`) of the TCP peer as returned by `accept(2)` on the listening
+  socket. It is never derived from headers: `Forwarded`, `X-Forwarded-For`,
+  `X-Real-IP` and the like are ordinary headers the host ignores. It is `""` if
+  unknown (or `req` is NULL), never NULL, and it stays valid until the handler
+  returns, inline or on a worker (a worker job carries its own copy, so it
+  survives the client disconnecting mid-handler); copy it to keep it longer. A
+  backend can use it for a per-peer allow-list next to its Host policy. It works
+  on the default host too (always a loopback address there).
 * **Host and Origin are the backend's policy.** The host does not compare them
   with the bound address or port; it requires exactly one `Host` and at most one
   `Origin`, checks only that they are unambiguous (`host` = `[` IPv6 literal `]`
@@ -625,11 +643,11 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * The first stdout line is exactly `http://127.0.0.1:PORT/`, flushed. Nothing else
   goes to stdout. On bind failure it prints a message to stderr and exits 1.
-* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.3.0"}`.
+* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.4.0"}`.
   `name` is form-decoded and must be valid UTF-8 of at most 80 bytes. If it is missing
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
-* `GET /api/status` returns `{"ok":true,"version":"0.3.0"}`.
+* `GET /api/status` returns `{"ok":true,"version":"0.4.0"}`.
 * Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
   and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.
@@ -737,7 +755,7 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   through `write_handler`; CSP + COOP on HTML assets, HTML routes and HEAD only
   with `html_isolation = 1`, never on JS/JSON/404; defaults (`OPTIONS` 405, no
   CSP/COOP) and `EINVAL` for other `html_isolation` values.
-* `tests/test_service.c` (119 checks, about 1 s; in-process servers on
+* `tests/test_service.c` (156 checks, about 1 s; in-process servers on
   `127.0.0.1` only, nothing binds or dials another address; counts
   `/proc/self/fd` and the spool directory) covers the service listener:
   * Config: `bind_ipv4` without `service_listener`, missing `write_handler`,
@@ -749,19 +767,28 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     the loopback Host/Origin `403`; service Host/Origin kept verbatim for
     `ok_req_header`; 18 malformed Hosts and malformed/duplicate Origins `400`;
     browser markers `403` unless `OK_SERVICE_BROWSER`; cross-site writes `403`
-    in both modes; file verbs accepted, `POST`/`PATCH`/others `405`; 14
+    in both modes; `POST`/`PATCH` and file verbs accepted, `TRACE`/`CONNECT`/
+    lower-case/unknown `405`; `POST`/`PATCH` with browser markers `403`, with
+    ambiguous framing or `Content-Type` `400`, chunked + Expect parsed;
+    forwarding headers never set the peer; `ok_req_peer_ipv4(NULL)` is `""`; 14
     duplicated DAV/precondition/framing headers and partial `PUT` `400`; the
-    service `Allow` line.
+    405 `Allow` line (with `POST`/`PATCH`).
   * Live, in files mode (default address, inline), files mode (explicit
     `127.0.0.1`, 2 workers) and browser mode: GET/Range/HEAD of a file through
     the backend, `GET /` reaching it (no assets), foreign Host refused by the
     backend's own policy with the full value seen, malformed Host / Origin /
-    cross-site / POST / duplicate `Destination` / partial PUT never reaching it;
+    cross-site / foreign-Origin `POST` / cross-site `PATCH` / duplicate
+    `Content-Length` / duplicate `Destination` / partial PUT never reaching it;
+    `TRACE` 405 with the full `Allow`; `POST` by Content-Length, chunked `PATCH`
+    with `Expect: 100-continue`, empty `POST`, `POST` over the cap (413, no 100);
+    `ok_req_peer_ipv4` equal to `127.0.0.1` despite `X-Forwarded-For`/
+    `Forwarded`/`X-Real-IP`, and a per-peer allow-list refusing then serving;
     a `PROPFIND` 207 with 16 header lines (> 5 KB head); `PUT` by
     Content-Length and by chunks with `Expect: 100-continue`, empty chunked,
     `Content-Length: 0` + Expect (no interim reply), 413 by Content-Length,
     by one chunk size and cumulatively, a half-closed chunk (400) and a reset
-    mid-chunk; the default host's guards and 405 `Allow` unchanged.
+    mid-chunk; the default host's guards and 405 `Allow` unchanged and its peer
+    `127.0.0.1`.
 * `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
   with `$CURL` (default `curl`, always `--noproxy '*'`):
   * The exact first stdout line and the API contract, including UTF-8, escaping, the

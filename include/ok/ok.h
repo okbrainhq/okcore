@@ -17,9 +17,9 @@
 extern "C" {
 #endif
 
-#define OK_VERSION "0.3.0"
+#define OK_VERSION "0.4.0"
 #define OK_VERSION_MAJOR 0
-#define OK_VERSION_MINOR 3
+#define OK_VERSION_MINOR 4
 #define OK_VERSION_PATCH 0
 
 /* Fixed limits (bytes unless noted). */
@@ -80,6 +80,14 @@ typedef struct ok_route {
 const char *ok_req_method(const ok_request *req); /* "GET"/"HEAD", or a write_handler method */
 const char *ok_req_path(const ok_request *req);   /* raw path, no query */
 const char *ok_req_query(const ok_request *req);  /* raw query or "" */
+
+/* Numeric IPv4 address ("a.b.c.d") of the TCP peer, taken from accept(2) on
+ * the listening socket, never from request headers (Forwarded,
+ * X-Forwarded-For, ... are ignored). "" if unknown or req is NULL; never
+ * NULL. Valid until the handler returns, in inline and worker handlers alike
+ * (a worker gets its own copy); copy it to keep it longer. Use it for a
+ * per-peer policy on a service listener (docs/host.md). Since 0.4.0. */
+const char *ok_req_peer_ipv4(const ok_request *req);
 
 /* Query parameter lookup results. */
 enum {
@@ -275,7 +283,7 @@ typedef struct ok_config {
                                    OK_SERVICE_BROWSER: a dedicated read/write
                                    file-backend listener. Requires
                                    write_handler, which then gets GET, HEAD and
-                                   the file-client methods (no POST/PATCH);
+                                   every write method (POST, PATCH included);
                                    routes, assets and fallback must be empty
                                    (no static assets). The host does not check
                                    the Host/Origin values (only their syntax):

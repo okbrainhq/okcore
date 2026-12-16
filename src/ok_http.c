@@ -47,13 +47,6 @@ int ok__is_write_method(const char *m)
     return 0;
 }
 
-/* Service listener: the file-client methods that reach write_handler. POST
- * and PATCH (form/API verbs, not file-client ones) are 405 there. */
-static int service_method(const char *m)
-{
-    return ok__is_write_method(m) && strcmp(m, "POST") != 0 && strcmp(m, "PATCH") != 0;
-}
-
 static int is_digit(int c) { return c >= '0' && c <= '9'; }
 static int is_hex(int c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 static int is_alnum(int c) { return is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -137,7 +130,7 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
     if (sp == p || sp >= end || *sp != ' ') return 400;
     *sp = '\0';
     req->method = p;
-    body_ok = writes && (service ? service_method(p) : ok__is_write_method(p));
+    body_ok = writes && ok__is_write_method(p);
     target = sp + 1;
     for (sp = target; sp < end && (unsigned char)*sp > 0x20 && (unsigned char)*sp < 0x7F; sp++) {}
     tlen = (size_t)(sp - target);
@@ -278,8 +271,6 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
     "Cross-Origin-Resource-Policy: same-origin\r\n" \
     "Connection: close\r\n"
 #define HEAD_ALLOW "Allow: GET, HEAD\r\n"
-#define HEAD_ALLOW_S \
-    "Allow: GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, OPTIONS\r\n"
 #define HEAD_ALLOW_W \
     "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, " \
     "OPTIONS\r\n"
@@ -297,7 +288,6 @@ _Static_assert(63 /* status line: num[64] */ +
                    LIT(HEAD_ALLOW_W) + LIT(HEAD_CSP) + LIT(HEAD_COOP) + OK_RES_EXTRA_MAX + 2 +
                    1 /* NUL */ <= OK_HEAD_MAX,
                "OK_HEAD_MAX too small for the worst-case reply head");
-_Static_assert(LIT(HEAD_ALLOW_S) < LIT(HEAD_ALLOW_W), "the service Allow is covered by the bound above");
 _Static_assert(LIT("Content-Range: bytes -/\r\n") + 3 * 20 < 96, "Content-Range fits num[96]");
 
 size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body_len,
@@ -352,9 +342,7 @@ size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t b
     }
     ok__puts(&b, HEAD_BASE);
     if (status == 405 && !ok__extra_has(extra, "Allow"))
-        ok__puts(&b, flags & OK_HEAD_SERVICE  ? HEAD_ALLOW_S
-                     : flags & OK_HEAD_WRITES ? HEAD_ALLOW_W
-                                              : HEAD_ALLOW);
+        ok__puts(&b, flags & OK_HEAD_WRITES ? HEAD_ALLOW_W : HEAD_ALLOW);
     if ((flags & OK_HEAD_HTML_ISOLATION) && status != 304 && status != 204 && is_html(mime)) {
         if (!ok__extra_has(extra, "Content-Security-Policy")) ok__puts(&b, HEAD_CSP);
         if (!ok__extra_has(extra, "Cross-Origin-Opener-Policy")) ok__puts(&b, HEAD_COOP);
