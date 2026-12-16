@@ -166,8 +166,8 @@ static void test_res_unit(void)
         mime[OK_MIME_MAX] = '\0';
         w.immutable = 1;
         memset(w.etag, 'e', OK_MAX_ETAG);
-        memset(w.extra, 'x', OK_RES_EXTRA_MAX - 3);
-        memcpy(w.extra + OK_RES_EXTRA_MAX - 3, "\r\n", 3);
+        memset(w.extra, 'x', OK_RES_EXTRA_MAX - 2);
+        memcpy(w.extra + OK_RES_EXTRA_MAX - 2, "\r\n", 3); /* all OK_RES_EXTRA_MAX bytes */
         n = ok__head(head, sizeof head, 431, mime, (size_t)-1, &w);
         CHECK("worst-case head fits OK_HEAD_MAX", n > 0 && n < sizeof head && strstr(head, "\r\n\r\n"));
     }
@@ -184,6 +184,24 @@ static void test_res_unit(void)
         b2 = ok_res_header(&res, names[1], v) == -1 && errno == ENOSPC;
         CHECK("byte budget: ENOSPC before 4 lines", a && b2 && res.nextra == 1 &&
                                                         strlen(res.extra) < OK_RES_EXTRA_MAX);
+    }
+    ok__res_reset(&res);
+    {
+        /* 196 + 188 = exactly OK_RES_EXTRA_MAX bytes of lines; one more byte is ENOSPC. */
+        static const char *names[] = { "X-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+                                       "X-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2" };
+        char v[129];
+        int a, over, exact;
+        memset(v, 'v', 128);
+        v[128] = '\0';
+        a = ok_res_bytes(&res, 200, "a/b", "x", 1) == 0 && ok_res_header(&res, names[0], v) == 0;
+        errno = 0;
+        over = ok_res_header(&res, names[1], v + 128 - 121) == -1 && errno == ENOSPC && res.nextra == 1;
+        exact = ok_res_header(&res, names[1], v + 128 - 120) == 0 && res.nextra == 2;
+        CHECK("byte budget: exactly OK_RES_EXTRA_MAX bytes fit, one over is ENOSPC",
+              a && over && exact && strlen(res.extra) == OK_RES_EXTRA_MAX && res.extra[OK_RES_EXTRA_MAX] == '\0');
+        errno = 0;
+        CHECK("full byte budget: next header ENOSPC", ok_res_header(&res, "X-B", "1") == -1 && errno == ENOSPC);
     }
 
     /* Every successful body setter clears the metadata; a failed one keeps it. */

@@ -335,7 +335,7 @@ int ok_res_header(ok_response *res, const char *name, const char *value)
         if (k == nl && l[k] == ':') { errno = EEXIST; return -1; }
     }
     used = (size_t)(l - res->extra);
-    if (res->nextra >= OK_MAX_RES_HEADERS || used + nl + vl + 4 >= sizeof res->extra) {
+    if (res->nextra >= OK_MAX_RES_HEADERS || used + nl + vl + 4 > OK_RES_EXTRA_MAX) {
         errno = ENOSPC;
         return -1;
     }
