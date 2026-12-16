@@ -7,6 +7,9 @@
 const ACTIVE_STATES = new Set(["queued", "running"]);
 const STATE_TONES = { queued: "idle", running: "busy", done: "ok", failed: "error", cancelled: "warn" };
 
+const ROW = Symbol("okJobRow"); // per-row node refs + latest job, kept on the <li>
+const LIST = Symbol("okJobList"); // the <ul> showJobs owns inside its container
+
 const fail = (message, props = {}) => Object.assign(new Error(message), props);
 const isAbort = (err, signal) => Boolean(signal?.aborted || err?.name === "AbortError" || err?.aborted);
 const abortErr = (cause) => fail("Request aborted", { name: "AbortError", aborted: true, cause });
@@ -39,7 +42,10 @@ async function request(url, { method = "GET", headers, body, signal, fetch: fetc
   if (typeof fetchFn !== "function") throw fail("Fetch API is unavailable");
   if (signal?.aborted) throw abortErr();
 
-  const init = { method: String(method).toUpperCase(), headers: headers ? { ...headers } : {}, signal };
+  // Pass caller headers through untouched: spreading a Headers instance (or a
+  // [name, value][] list) would silently drop every header.
+  const init = { method: String(method).toUpperCase(), signal };
+  if (headers != null) init.headers = headers;
   if (body !== undefined) init.body = body;
 
   let res;
@@ -179,7 +185,12 @@ export async function cancelJob(url, idOrOptions, options = {}) {
   return text.trim() ? JSON.parse(text) : null;
 }
 
-/** Render an accessible, plain-text job list with progress and cancel controls. */
+/**
+ * Render an accessible, plain-text job list with progress and cancel controls.
+ * Re-rendering is keyed by job id (`data-ok-job-id`): existing rows are updated
+ * in place, so a live update never replaces a Cancel button that is focused,
+ * mid-click or busy. A job with `cancelling: true` shows a busy, disabled Cancel.
+ */
 export function showJobs(element, jobs, onCancel, options = {}) {
   if (!element) throw fail("Target element is required");
   const doc = options.document ?? element.ownerDocument ?? globalThis.document;
@@ -189,23 +200,69 @@ export function showJobs(element, jobs, onCancel, options = {}) {
     if (text !== undefined) node.textContent = String(text);
     return node;
   };
+  const setAttr = (node, k, v) => { if (node.getAttribute(k) !== v) node.setAttribute(k, v); };
+  const setText = (node, v) => { if (node.textContent !== v) node.textContent = v; };
+  const clear = (node) => {
+    if (typeof node.replaceChildren === "function") node.replaceChildren();
+    else while (node.firstChild) node.removeChild(node.firstChild);
+  };
 
   if (!element.getAttribute?.("aria-live")) element.setAttribute("aria-live", "polite");
-  if (typeof element.replaceChildren === "function") element.replaceChildren();
-  else while (element.firstChild) element.removeChild(element.firstChild);
 
   const list = Array.isArray(jobs) ? jobs : [];
   if (list.length === 0) {
+    element[LIST] = null;
+    clear(element);
     const empty = el("p", "ok-jobs-empty", options.emptyText ?? "No jobs.");
     empty.setAttribute("role", "status");
     element.append(empty);
     return element;
   }
 
-  const ul = el("ul", "ok-jobs-list");
-  ul.setAttribute("role", "list");
-  ul.setAttribute("aria-label", options.listLabel ?? "Jobs");
+  let ul = element[LIST];
+  if (!ul || ul.parentNode !== element) {
+    clear(element);
+    ul = el("ul", "ok-jobs-list");
+    ul.setAttribute("role", "list");
+    element.append(ul);
+    element[LIST] = ul;
+  }
+  setAttr(ul, "aria-label", options.listLabel ?? "Jobs");
 
+  const byId = new Map();
+  for (const li of Array.from(ul.children ?? [])) if (li[ROW]) byId.set(li[ROW].id, li);
+
+  const setBusy = (row) => {
+    const busy = row.pending || row.cancelling;
+    row.btn.disabled = busy;
+    if (busy) setAttr(row.btn, "aria-busy", "true");
+    else row.btn.removeAttribute("aria-busy");
+  };
+
+  const makeRow = (id) => {
+    const li = el("li", "ok-job");
+    li.setAttribute("data-ok-job-id", id);
+    const head = el("div", "ok-job-head");
+    const title = el("div", "ok-job-title");
+    const kind = el("span", "ok-job-kind", "");
+    const badge = el("span", "ok-badge ok-job-state");
+    const dot = el("span", "ok-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const stateText = el("span", "", "");
+    badge.append(dot, stateText);
+    title.append(kind, badge);
+    head.append(title);
+    const progRow = el("div", "ok-job-progress");
+    const bar = el("progress", "ok-progress");
+    const count = el("span", "ok-job-count", "");
+    progRow.append(bar);
+    const msg = el("p", "ok-job-message", "");
+    li.append(head, progRow);
+    li[ROW] = { id, head, kind, badge, stateText, progRow, bar, count, msg, btn: null, pending: false, cancelling: false };
+    return li;
+  };
+
+  const wanted = [];
   for (const raw of list) {
     const id = String(raw?.id ?? "");
     const state = String(raw?.state ?? "queued");
@@ -214,62 +271,88 @@ export function showJobs(element, jobs, onCancel, options = {}) {
     const message = raw?.message == null ? "" : String(raw.message);
     const tone = STATE_TONES[state] ?? "idle";
     const label = String(raw?.kind ?? "") || id || "job";
+    const active = ACTIVE_STATES.has(state);
+    const cancelling = active && raw?.cancelling === true;
 
-    const li = el("li", "ok-job");
-    li.setAttribute("data-ok-job-id", id);
-    li.setAttribute("data-ok-job-state", state);
-    li.setAttribute("data-ok-tone", tone);
+    let li = byId.get(id);
+    if (li) byId.delete(id); // duplicate ids each get their own row
+    else li = makeRow(id);
+    const row = li[ROW];
+    row.job = raw;
+    row.onCancel = onCancel;
+    row.cancelling = cancelling;
+    wanted.push(li);
 
-    const head = el("div", "ok-job-head");
-    const title = el("div", "ok-job-title");
-    title.append(el("span", "ok-job-kind", label));
+    setAttr(li, "data-ok-job-state", state);
+    setAttr(li, "data-ok-tone", tone);
+    if (cancelling) setAttr(li, "data-ok-job-cancelling", "true");
+    else li.removeAttribute("data-ok-job-cancelling");
+    setText(row.kind, label);
+    setAttr(row.badge, "data-ok-tone", tone);
+    setText(row.stateText, cancelling ? "cancelling" : state);
 
-    const badge = el("span", "ok-badge ok-job-state");
-    badge.setAttribute("data-ok-tone", tone);
-    const dot = el("span", "ok-dot");
-    dot.setAttribute("aria-hidden", "true");
-    badge.append(dot, el("span", "", state));
-    title.append(badge);
-    head.append(title);
-
-    if (typeof onCancel === "function" && ACTIVE_STATES.has(state)) {
-      const btn = el("button", "ok-btn ok-job-cancel", options.cancelLabel ?? "Cancel");
-      btn.setAttribute("type", "button");
-      btn.setAttribute("aria-label", `Cancel ${label}`);
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        btn.setAttribute("aria-busy", "true");
-        try { await onCancel(raw); } catch {
-          btn.disabled = false;
-          btn.removeAttribute("aria-busy");
-        }
-      });
-      head.append(btn);
+    if (typeof onCancel === "function" && active) {
+      if (!row.btn) {
+        const btn = el("button", "ok-btn ok-job-cancel", "");
+        btn.setAttribute("type", "button");
+        btn.addEventListener("click", async () => {
+          if (row.pending || row.cancelling || typeof row.onCancel !== "function") return;
+          row.pending = true;
+          setBusy(row);
+          try { await row.onCancel(row.job); } catch {
+            row.pending = false;
+            if (row.btn) setBusy(row);
+          }
+        });
+        row.btn = btn;
+        row.head.append(btn);
+      }
+      setText(row.btn, options.cancelLabel ?? "Cancel");
+      setAttr(row.btn, "aria-label", `Cancel ${label}`);
+      setBusy(row);
+    } else if (row.btn) {
+      const btn = row.btn;
+      // Keep keyboard focus inside the row when its focused Cancel goes away.
+      if (doc.activeElement === btn) {
+        li.setAttribute("tabindex", "-1");
+        btn.remove();
+        li.focus?.();
+      } else btn.remove();
+      row.btn = null;
+      row.pending = false;
     }
 
-    const progRow = el("div", "ok-job-progress");
-    const bar = el("progress", "ok-progress");
-    bar.setAttribute("aria-label", `${label} progress`);
+    const bar = row.bar;
+    setAttr(bar, "aria-label", `${label} progress`);
     if (total > 0) {
-      bar.setAttribute("max", String(total));
-      bar.setAttribute("value", String(Math.min(done, total)));
-      bar.setAttribute("aria-valuetext", `${done} of ${total}`);
+      setAttr(bar, "max", String(total));
+      setAttr(bar, "value", String(Math.min(done, total)));
+      setAttr(bar, "aria-valuetext", `${done} of ${total}`);
     } else if (state === "running") {
-      bar.setAttribute("aria-valuetext", "Running");
+      bar.removeAttribute("max");
+      bar.removeAttribute("value"); // indeterminate
+      setAttr(bar, "aria-valuetext", "Running");
     } else {
-      bar.setAttribute("max", "1");
-      bar.setAttribute("value", state === "done" ? "1" : "0");
-      bar.setAttribute("aria-valuetext", state);
+      setAttr(bar, "max", "1");
+      setAttr(bar, "value", state === "done" ? "1" : "0");
+      setAttr(bar, "aria-valuetext", state);
     }
-    progRow.append(bar);
-    if (total > 0) progRow.append(el("span", "ok-job-count", `${done}/${total}`));
+    if (total > 0) {
+      setText(row.count, `${done}/${total}`);
+      if (row.count.parentNode !== row.progRow) row.progRow.append(row.count);
+    } else if (row.count.parentNode === row.progRow) row.count.remove();
 
-    li.append(head, progRow);
-    if (message) li.append(el("p", "ok-job-message", message));
-    ul.append(li);
+    setText(row.msg, message);
+    if (message && row.msg.parentNode !== li) li.append(row.msg);
+    else if (!message && row.msg.parentNode === li) row.msg.remove();
   }
 
-  element.append(ul);
+  for (const li of byId.values()) li.remove(); // jobs no longer listed
+  // Order rows without moving ones already in place (moving would blur focus).
+  wanted.forEach((li, i) => {
+    const at = ul.children[i] ?? null;
+    if (at !== li) ul.insertBefore(li, at);
+  });
   return element;
 }
 
@@ -335,7 +418,12 @@ export async function downloadFile(url, options = {}) {
     doc.body?.append?.(link);
     try { link.click?.(); saved = true; } finally {
       link.remove?.();
-      urlApi.revokeObjectURL?.(objectUrl);
+      // The browser reads the blob URL after click() returns; revoking now can
+      // cancel the download, so defer it (immediately only if nothing started).
+      const revoke = () => urlApi.revokeObjectURL?.(objectUrl);
+      const setTimer = options.setTimeout ?? globalThis.setTimeout;
+      if (saved && typeof setTimer === "function") setTimer(revoke, options.revokeDelayMs ?? 1000);
+      else revoke();
     }
   }
 

@@ -1,6 +1,7 @@
 /* ok/jobs tests: lifecycle, failure, cancellation, history bounds, stop,
  * SSE fan-out (ready, ordering, monotonic ids, heartbeat, slow/closed
- * readers, SIGPIPE), concurrency stress and allocation/thread/pipe rollback.
+ * readers, SIGPIPE, slot reclaim), throttled-progress flush, "cancelling",
+ * concurrency stress and allocation/thread/pipe rollback.
  * White-box: includes src/jobs.c with test hooks, so it builds standalone:
  *   cc -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude tests/test_jobs.c
  * Prints "ok N - name"; exit status 0 iff all pass. */
@@ -14,8 +15,10 @@
 static void *t_alloc(size_t n);
 static int t_thread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static int t_pipe(int fds[2]);
-#define OK_JOBS_HEARTBEAT_MS 50
-#define OK_JOBS_PROGRESS_MS 0
+/* Runtime knobs: set only while no manager exists (thread creation orders it). */
+static long g_hb_ms = 50, g_progress_ms = 0;
+#define OK_JOBS_HEARTBEAT_MS g_hb_ms
+#define OK_JOBS_PROGRESS_MS g_progress_ms
 #define OKJ_ALLOC(n) t_alloc(n)
 #define OKJ_THREAD_CREATE t_thread_create
 #define OKJ_PIPE t_pipe
@@ -231,7 +234,7 @@ static void test_lifecycle(void)
     CHECK("failed state", wait_state(m, b, "failed"));
     ok_jobs_json(m, a, buf, sizeof buf);
     CHECK("single json", strcmp(buf, "{\"id\":1,\"kind\":\"ok\",\"state\":\"done\",\"done\":2,\"total\":2,"
-                                     "\"message\":\"all \\\"done\\\" \\u003cok\\u003e\\u000a\"}") == 0);
+                                     "\"message\":\"all \\\"done\\\" \\u003cok\\u003e\\u000a\",\"cancelling\":false}") == 0);
     CHECK("list json", ok_jobs_json(m, 0, buf, sizeof buf) == 0 && strncmp(buf, "{\"jobs\":[{\"id\":1,", 17) == 0 &&
                            strstr(buf, "},{\"id\":2,\"kind\":\"fail\",\"state\":\"failed\"") && !strcmp(buf + strlen(buf) - 2, "]}"));
     CHECK("destroy once each", atomic_load(&g_destroyed) == 2);
@@ -259,7 +262,7 @@ static void test_message(void)
     CHECK("message job", wait_state(m, id, "done"));
     ok_jobs_json(m, id, buf, sizeof buf);
     char *msg = strstr(buf, "\"message\":\"");
-    size_t len = msg ? strlen(msg + 11) - 2 : 0;
+    size_t len = msg ? strcspn(msg + 11, "\"") : 0;
     CHECK("message sanitized+truncated", msg && msg[11] == '?' && len == 253 && !strstr(buf, "\xE2"));
     ok_jobs_free(m);
 }
@@ -451,6 +454,120 @@ static void test_subscriber_limits(void)
     ok_jobs_free(m);
 }
 
+/* A disconnected reader's slot is reclaimed by subscribe itself, without
+ * waiting for a write or heartbeat to notice (heartbeat parked here). */
+static void test_subscriber_reclaim(void)
+{
+    int fds[OK_JOBS_MAX_SUBSCRIBERS], ok = 1;
+    g_hb_ms = 600000;
+    ok_jobs *m = ok_jobs_new(1, 2);
+    for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS; i++) ok &= (fds[i] = ok_jobs_subscribe(m)) >= 0;
+    CHECK("reclaim: full", ok && ok_jobs_subscribe(m) == -1 && errno == EAGAIN);
+    for (int i = 0; i < 3; i++) close(fds[i]);
+    for (int i = 0; i < 3; i++) ok &= (fds[i] = ok_jobs_subscribe(m)) >= 0;
+    CHECK("reclaim: closed readers' slots reused without a write", ok);
+    errno = 0;
+    CHECK("reclaim: live readers keep their slots", ok_jobs_subscribe(m) == -1 && errno == EAGAIN);
+    CHECK("reclaim: all live readers reached", ok_jobs_publish(m, "x", "1") == OK_JOBS_MAX_SUBSCRIBERS);
+    for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS; i++) close(fds[i]);
+    ok_jobs_free(m);
+    g_hb_ms = 50;
+}
+
+/* ---- throttled progress / cancelling ------------------------------------- */
+
+static int count_str(const char *s, const char *needle)
+{
+    int n = 0;
+    for (const char *p = s; (p = strstr(p, needle)); p++) n++;
+    return n;
+}
+
+static int job_burst(ok_job *j, void *arg)
+{
+    char msg[32];
+    (void)arg;
+    ok_job_progress(j, 1, 100, "a"); /* within the gap of the "running" event */
+    ok_job_progress(j, 2, 100, "b");
+    ok_job_progress(j, 3, 100, "c"); /* trailing: must still arrive */
+    msleep(4 * g_progress_ms);
+    for (unsigned i = 0; i < 40; i++) { /* ~400 ms of updates every 10 ms */
+        snprintf(msg, sizeof msg, "s%u", i);
+        ok_job_progress(j, 10 + i, 100, msg);
+        msleep(10);
+    }
+    ok_job_progress(j, 99, 100, "last"); /* then quiet until the gate opens */
+    return job_gate(j, arg);
+}
+
+static void test_progress_flush(void)
+{
+    static char buf[65536];
+    int eof;
+    g_progress_ms = 100;
+    g_hb_ms = 600000; /* the flush must not depend on heartbeat wakeups */
+    gate_set(0);
+    ok_jobs *m = ok_jobs_new(1, 2);
+    int fd = ok_jobs_subscribe(m);
+    long long t0 = now_ms();
+    long long id = ok_jobs_submit(m, "burst", job_burst, NULL, NULL);
+    size_t n = read_until(fd, buf, sizeof buf, 0, "\"message\":\"c\"", &eof);
+    long long dt = now_ms() - t0;
+    CHECK("trailing progress delivered while job is quiet",
+          strstr(buf, "\"done\":3,\"total\":100,\"message\":\"c\"") != NULL);
+    CHECK("trailing progress waited for the gap", dt >= g_progress_ms - 1);
+    CHECK("intermediate throttled updates coalesced",
+          !strstr(buf, "\"message\":\"a\"") && !strstr(buf, "\"message\":\"b\""));
+    n = read_until(fd, buf, sizeof buf, n, "\"message\":\"last\"", &eof);
+    CHECK("final trailing update delivered (job still running)",
+          strstr(buf, "\"done\":99,\"total\":100,\"message\":\"last\"") && state_is(m, id, "running"));
+    msleep(3 * g_progress_ms);
+    n = read_until(fd, buf, sizeof buf, n, NULL, &eof);
+    int prog = count_str(buf, "\"state\":\"running\"");
+    /* running + "c" + (~400 ms of updates / 100 ms gap, +2 slack) + "last" */
+    CHECK("progress still bounded by the gap", prog >= 4 && prog <= 1 + 1 + 6 + 1);
+    CHECK("no duplicate after flush", count_str(buf, "\"message\":\"last\"") == 1);
+    long long last = 0;
+    CHECK("flushed frames whole and ordered", frames_ok(buf, &last) == prog + 2); /* + ready + queued */
+    gate_set(1);
+    CHECK("burst done", wait_state(m, id, "done"));
+    close(fd);
+    ok_jobs_free(m);
+    g_progress_ms = 0;
+    g_hb_ms = 50;
+}
+
+static void test_cancelling(void)
+{
+    static char buf[65536];
+    char js[1024];
+    int eof;
+    g_progress_ms = 600000; /* a throttled path would never deliver */
+    gate_set(0);
+    ok_jobs *m = ok_jobs_new(1, 2);
+    int fd = ok_jobs_subscribe(m);
+    long long id = ok_jobs_submit(m, "slow", job_gate, NULL, NULL);
+    size_t n = read_until(fd, buf, sizeof buf, 0, "\"state\":\"running\"", &eof);
+    ok_jobs_json(m, id, js, sizeof js);
+    CHECK("running not cancelling", strstr(buf, "\"state\":\"running\"") && strstr(js, "\"cancelling\":false}"));
+    CHECK("cancel running", ok_jobs_cancel(m, id) == 0);
+    n = read_until(fd, buf, sizeof buf, n, "\"cancelling\":true", &eof);
+    CHECK("cancelling event emitted immediately",
+          strstr(buf, "\"state\":\"running\",\"done\":0,\"total\":0,\"message\":\"\",\"cancelling\":true}") != NULL);
+    ok_jobs_json(m, id, js, sizeof js);
+    CHECK("json shows cancelling", strstr(js, "\"state\":\"running\"") && strstr(js, "\"cancelling\":true}"));
+    CHECK("second cancel is a no-op", ok_jobs_cancel(m, id) == 0);
+    gate_set(1);
+    CHECK("cancel-ignoring job done", wait_state(m, id, "done"));
+    n = read_until(fd, buf, sizeof buf, n, "\"state\":\"done\"", &eof);
+    CHECK("final state clears cancelling, cancelling sent once",
+          strstr(buf, "\"state\":\"done\",\"done\":0,\"total\":0,\"message\":\"\",\"cancelling\":false}") &&
+              count_str(buf, "\"cancelling\":true") == 1);
+    close(fd);
+    ok_jobs_free(m);
+    g_progress_ms = 0;
+}
+
 /* ---- concurrency stress ---------------------------------------------------- */
 
 static ok_jobs *g_sm;
@@ -586,6 +703,9 @@ int main(void)
     test_submit_during_stop();
     test_events();
     test_subscriber_limits();
+    test_subscriber_reclaim();
+    test_progress_flush();
+    test_cancelling();
     test_stress();
     test_rollback();
     printf("1..%d\n", g_run);

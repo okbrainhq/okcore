@@ -6,7 +6,8 @@
  * (fn, destroy) never run under either lock. Frames are <= PIPE_BUF and the
  * pipes are non-blocking, so each write is all-or-nothing (no torn frames)
  * and never blocks; EAGAIN (slow reader) or EPIPE (gone reader) drops the
- * subscriber. */
+ * subscriber. Throttled progress marks the job dirty; the heartbeat thread
+ * doubles as the flush timer and emits it once its gap has elapsed. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* pipe2 */
 #endif
@@ -15,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -50,7 +52,7 @@ static const char *const st_name[] = { "queued", "running", "done", "failed", "c
 struct ok_job {
     ok_jobs *mgr;
     long long id;
-    int state, cancel;
+    int state, cancel, dirty; /* dirty: throttled progress not yet emitted */
     unsigned done, total;
     long long last_emit_ms;
     int (*fn)(ok_job *, void *);
@@ -59,6 +61,7 @@ struct ok_job {
     ok_job *prev, *next; /* all jobs, id order */
     ok_job *qnext;       /* run queue / detached list */
     ok_job *tnext;       /* finished jobs, finish order (history FIFO) */
+    ok_job *dnext;       /* dirty list (running jobs only, so <= workers) */
     char kind[OK_JOBS_MAX_KIND + 1];
     char message[OK_JOBS_MAX_MESSAGE + 1];
 };
@@ -73,6 +76,8 @@ struct ok_jobs {
     ok_job *head, *tail;   /* all */
     ok_job *qhead, *qtail; /* queued */
     ok_job *thead, *ttail; /* finished */
+    ok_job *dirty;         /* jobs with a pending throttled progress event */
+    int kick;              /* smu: dirty list grew, re-plan the timer */
     long long next_event;
     int subs[OK_JOBS_MAX_SUBSCRIBERS]; /* write ends, -1 = free */
 };
@@ -178,7 +183,8 @@ static void put_job(wbuf *b, const ok_job *j) /* caller holds mu */
     putf_ll(b, ",\"total\":", (long long)j->total);
     put(b, ",\"message\":", 11);
     put_jstr(b, j->message);
-    put(b, "}", 1);
+    if (j->cancel && j->state < ST_DONE) put(b, ",\"cancelling\":true}", 19);
+    else put(b, ",\"cancelling\":false}", 20);
 }
 
 /* ---- subscribers ---------------------------------------------------------- */
@@ -233,6 +239,30 @@ static int fanout(ok_jobs *m, const char *frame, size_t n)
     return sent;
 }
 
+/* Free slots whose reader has closed its end: the write end of such a pipe
+ * polls POLLERR. Lets subscribe reclaim slots of disconnected clients without
+ * waiting for the next write. Caller holds smu. */
+static int reap_locked(ok_jobs *m)
+{
+    struct pollfd p[OK_JOBS_MAX_SUBSCRIBERS];
+    int idx[OK_JOBS_MAX_SUBSCRIBERS], n = 0, freed = 0, r;
+    for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS; i++)
+        if (m->subs[i] >= 0) {
+            p[n].fd = m->subs[i];
+            p[n].events = 0; /* POLLERR/POLLHUP/POLLNVAL are always reported */
+            p[n].revents = 0;
+            idx[n++] = i;
+        }
+    do r = poll(p, (nfds_t)n, 0); while (r < 0 && errno == EINTR);
+    for (int k = 0; r > 0 && k < n; k++)
+        if (p[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (!(p[k].revents & POLLNVAL)) close(m->subs[idx[k]]);
+            m->subs[idx[k]] = -1;
+            freed++;
+        }
+    return freed;
+}
+
 /* Frame "id: N\nevent: E\ndata: D\n\n" and fan it out. Caller holds smu. */
 static int emit_locked(ok_jobs *m, const char *event, const char *data, size_t dlen)
 {
@@ -251,28 +281,59 @@ static void emit_job(ok_jobs *m, ok_job *j) /* caller holds mu */
     wbuf b = { data, sizeof data, 0 };
     put_job(&b, j);
     j->last_emit_ms = now_ms();
+    if (j->dirty) { /* this event carries the pending values */
+        for (ok_job **pp = &m->dirty; *pp; pp = &(*pp)->dnext)
+            if (*pp == j) { *pp = j->dnext; break; }
+        j->dirty = 0;
+        j->dnext = NULL;
+    }
     if (b.len >= sizeof data) return; /* cannot happen: fields are bounded */
     pthread_mutex_lock(&m->smu);
     (void)emit_locked(m, "job", data, b.len);
     pthread_mutex_unlock(&m->smu);
 }
 
+/* Emit dirty jobs whose throttle gap has elapsed (each emit unlinks its job,
+ * so a job still gets at most one progress event per gap). Returns the
+ * earliest remaining due time in now_ms() units, or -1. Caller holds mu. */
+static long long flush_dirty_locked(ok_jobs *m, long long now)
+{
+    long long next = -1;
+    for (ok_job **pp = &m->dirty; *pp;) {
+        ok_job *j = *pp;
+        long long due = j->last_emit_ms + OK_JOBS_PROGRESS_MS;
+        if (due <= now) { emit_job(m, j); continue; } /* *pp is now j->dnext */
+        if (next < 0 || due < next) next = due;
+        pp = &j->dnext;
+    }
+    return next;
+}
+
+/* Heartbeat + progress flush timer. */
 static void *hb_main(void *p)
 {
     ok_jobs *m = p;
     static const char beat[] = ": heartbeat\n\n";
-    pthread_mutex_lock(&m->smu);
-    while (!m->hb_stop) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_sec += OK_JOBS_HEARTBEAT_MS / 1000;
-        ts.tv_nsec += (long)(OK_JOBS_HEARTBEAT_MS % 1000) * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        int rc = 0;
-        while (!m->hb_stop && rc != ETIMEDOUT) rc = pthread_cond_timedwait(&m->hb_cv, &m->smu, &ts);
-        if (!m->hb_stop) (void)fanout(m, beat, sizeof beat - 1);
+    long long next_beat = now_ms() + OK_JOBS_HEARTBEAT_MS;
+    for (;;) {
+        pthread_mutex_lock(&m->mu);
+        long long due = flush_dirty_locked(m, now_ms());
+        pthread_mutex_unlock(&m->mu);
+        pthread_mutex_lock(&m->smu);
+        if (m->hb_stop) { pthread_mutex_unlock(&m->smu); break; }
+        if (!m->kick) {
+            long long wake = due >= 0 && due < next_beat ? due : next_beat;
+            struct timespec ts = { (time_t)(wake / 1000), (long)(wake % 1000) * 1000000L };
+            (void)pthread_cond_timedwait(&m->hb_cv, &m->smu, &ts); /* any wakeup re-plans */
+        }
+        m->kick = 0;
+        long long now = now_ms();
+        if (!m->hb_stop && now >= next_beat) {
+            (void)fanout(m, beat, sizeof beat - 1);
+            next_beat = now + OK_JOBS_HEARTBEAT_MS;
+        }
+        pthread_mutex_unlock(&m->smu);
     }
-    pthread_mutex_unlock(&m->smu);
     return NULL;
 }
 
@@ -284,8 +345,11 @@ int ok_jobs_subscribe(ok_jobs *m)
     if (m->stopping) { pthread_mutex_unlock(&m->mu); errno = ECANCELED; return -1; }
     for (ok_job *j = m->head; j; j = j->next) njobs++;
     pthread_mutex_lock(&m->smu);
-    for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS && slot < 0; i++)
-        if (m->subs[i] < 0) slot = i;
+    for (int pass = 0; pass < 2 && slot < 0; pass++) {
+        if (pass && !reap_locked(m)) break; /* full: reclaim disconnected readers */
+        for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS && slot < 0; i++)
+            if (m->subs[i] < 0) slot = i;
+    }
     if (slot < 0) { errno = EAGAIN; goto fail; }
     if (OKJ_PIPE(fds) != 0) goto fail;
     char data[64];
@@ -470,7 +534,10 @@ void ok_jobs_free(ok_jobs *m)
     }
     m->qtail = NULL;
     for (ok_job *j = m->head; j; j = j->next)
-        if (j->state == ST_RUNNING) j->cancel = 1;
+        if (j->state == ST_RUNNING && !j->cancel) {
+            j->cancel = 1;
+            emit_job(m, j); /* "cancelling":true */
+        }
     pthread_cond_broadcast(&m->cv);
     pthread_mutex_unlock(&m->mu);
     while (detached) {
@@ -551,7 +618,11 @@ int ok_jobs_cancel(ok_jobs *m, long long id)
     if (j->state >= ST_DONE) { pthread_mutex_unlock(&m->mu); errno = EALREADY; return -1; }
     if (j->cancel) { pthread_mutex_unlock(&m->mu); return 0; }
     j->cancel = 1;
-    if (j->state == ST_RUNNING) { pthread_mutex_unlock(&m->mu); return 0; }
+    if (j->state == ST_RUNNING) { /* publish "cancelling":true now, unthrottled */
+        emit_job(m, j);
+        pthread_mutex_unlock(&m->mu);
+        return 0;
+    }
     /* Queued: unlink from the run queue; this thread finishes it. */
     for (ok_job **pp = &m->qhead, *prev = NULL; *pp; prev = *pp, pp = &(*pp)->qnext)
         if (*pp == j) {
@@ -591,9 +662,19 @@ void ok_job_progress(ok_job *j, unsigned done, unsigned total, const char *messa
         changed |= strcmp(tmp, j->message) != 0;
         memcpy(j->message, tmp, sizeof tmp);
     }
-    if (changed && ((total && done == total) || now_ms() - j->last_emit_ms >= OK_JOBS_PROGRESS_MS))
-        emit_job(j->mgr, j);
-    pthread_mutex_unlock(&j->mgr->mu);
+    ok_jobs *m = j->mgr;
+    if (changed && ((total && done == total) || now_ms() - j->last_emit_ms >= OK_JOBS_PROGRESS_MS)) {
+        emit_job(m, j);
+    } else if (changed && !j->dirty) { /* throttled: the timer delivers it later */
+        j->dirty = 1;
+        j->dnext = m->dirty;
+        m->dirty = j;
+        pthread_mutex_lock(&m->smu);
+        m->kick = 1;
+        pthread_cond_signal(&m->hb_cv);
+        pthread_mutex_unlock(&m->smu);
+    }
+    pthread_mutex_unlock(&m->mu);
 }
 
 long long ok_job_id(ok_job *j) { return j ? j->id : -1; }
