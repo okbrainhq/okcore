@@ -47,6 +47,44 @@ int ok__is_write_method(const char *m)
     return 0;
 }
 
+static int is_digit(int c) { return c >= '0' && c <= '9'; }
+static int is_hex(int c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int is_alnum(int c) { return is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+/* Service listener authority syntax (the handler checks the value):
+ * ( "[" 2*(HEXDIG / ":" / ".") "]" / 1*(ALPHA / DIGIT / "-" / "." / "_" / "~") )
+ * [ ":" 1*5DIGIT <= 65535 ], at most 261 bytes. No userinfo, no
+ * percent-escapes, no empty port, nothing a parser could read two ways. */
+static int authority_syntax_ok(const char *v)
+{
+    const char *p = v;
+    size_t n = 0;
+    if (strlen(v) > 261) return 0;
+    if (*p == '[') {
+        for (p++; is_hex((unsigned char)*p) || *p == ':' || *p == '.'; p++) n++;
+        if (*p != ']' || n < 2) return 0;
+        p++;
+    } else {
+        for (; is_alnum((unsigned char)*p) || (*p && strchr("-._~", *p)); p++) n++;
+        if (!n) return 0;
+    }
+    if (*p == ':') {
+        unsigned long port = 0;
+        for (n = 0, p++; is_digit((unsigned char)*p); p++)
+            if (++n > 5 || (port = port * 10 + (unsigned long)(*p - '0')) > 65535) return 0;
+        if (!n) return 0;
+    }
+    return *p == '\0';
+}
+
+/* Request headers a file backend reads as one value: a second line makes the
+ * request ambiguous (400) on the service listener. */
+static const char *const service_single[] = {
+    "destination", "depth", "overwrite", "if", "lock-token", "timeout", "range", "if-range",
+    "if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "content-type",
+    "content-range", "authorization"
+};
+
 /* Content-Length = 1*DIGIT; at most 19 digits so it cannot overflow. */
 static int parse_length(const char *v, unsigned long long *out)
 {
@@ -66,12 +104,15 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     return ok__parse_request_ex(buf, len, port, 0, req);
 }
 
-int ok__parse_request_ex(char *buf, size_t len, unsigned port, int writes, ok_request *req)
+int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_request *req)
 {
     char *p = buf, *end = buf + len, *sp, *target, *line;
     char portstr[8];
     const char *host = NULL, *origin = NULL, *te = NULL, *cl = NULL, *expect = NULL, *fetch_site = NULL;
     int nhost = 0, norigin = 0, nheaders = 0, nte = 0, ncl = 0, nexpect = 0, nsite = 0, body_ok;
+    int writes = flags & OK_PARSE_WRITES, service = writes && (flags & OK_PARSE_SERVICE);
+    int browser = 0, dup = 0, crange = 0;
+    unsigned nsingle[sizeof service_single / sizeof service_single[0]] = { 0 };
     size_t tlen;
 
     /* Known before any validation, so even early error replies omit the body. */
@@ -132,15 +173,32 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int writes, ok_re
             ncl++, cl = val;
         } else if (body_ok && ok__ieq(name, "expect")) nexpect++, expect = val;
         else if (body_ok && ok__ieq(name, "sec-fetch-site")) nsite++, fetch_site = val;
+        if (service) {
+            /* Fetch metadata marks a browser; Origin is counted below. */
+            if (iprefix(name, "sec-fetch-")) browser = 1;
+            if (ok__ieq(name, "content-range")) crange = 1;
+            for (size_t k = 0; k < sizeof service_single / sizeof service_single[0]; k++)
+                if (ok__ieq(name, service_single[k]) && ++nsingle[k] > 1) dup = 1;
+        }
         p = eol + 2;
     }
 
     snprintf(portstr, sizeof portstr, "%u", port);
     if (nhost != 1 || norigin > 1) return 400;
-    if (!authority_ok(host, portstr)) return 403;
-    if (origin) {
-        const char *r = iprefix(origin, "http://");
-        if (!r || !authority_ok(r, portstr)) return 403;
+    if (service) {
+        /* Values are the handler's policy; only unambiguous syntax here. */
+        const char *r = origin ? iprefix(origin, "http://") : NULL;
+        if (origin && !r) r = iprefix(origin, "https://");
+        if (!authority_syntax_ok(host) || (origin && strcmp(origin, "null") != 0 && (!r || !authority_syntax_ok(r))))
+            return 400;
+        if (dup || (crange && strcmp(req->method, "PUT") == 0)) return 400;
+        if ((origin || browser) && !(flags & OK_PARSE_BROWSER)) return 403;
+    } else {
+        if (!authority_ok(host, portstr)) return 403;
+        if (origin) {
+            const char *r = iprefix(origin, "http://");
+            if (!r || !authority_ok(r, portstr)) return 403;
+        }
     }
     if (!req->is_head && strcmp(req->method, "GET") != 0 && !body_ok) return 405;
     if (body_ok) {

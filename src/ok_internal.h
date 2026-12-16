@@ -32,14 +32,15 @@ struct ok_request {
     unsigned long long content_length; /* OK_BODY_LENGTH */
     int body_fd;           /* spooled body; meaningful only if body_size > 0 */
     size_t body_size;
+    char peer[16];         /* numeric IPv4 peer from accept(2), or "" */
 };
 
-#define OK_RES_EXTRA_MAX 384 /* bytes of ok_res_header lines per response */
+#define OK_RES_EXTRA_MAX OK_MAX_RES_HEADER_BYTES /* bytes of ok_res_header lines per response */
 #define OK_MIME_MAX 200      /* longest Content-Type: asset limit; ok_response.mime is shorter */
 /* Reply head buffer. ok_http.c asserts at compile time that the worst case
  * (longest status line, OK_MIME_MAX type, 20-digit length, immutable policy,
  * OK_MAX_ETAG tag, base headers, Allow, CSP + COOP, full extras, NUL) fits. */
-#define OK_HEAD_MAX 1536
+#define OK_HEAD_MAX 9344
 
 /* ok_response.kind: what the body is. FILE and SSE own `fd`. */
 enum { OK_RK_BODY = 0, OK_RK_FILE, OK_RK_SSE };
@@ -96,14 +97,24 @@ int ok__extra_has(const char *extra, const char *name);
  * it contains NULs, so copy it with memcpy. */
 int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req);
 
-/* Same, with write methods enabled when `writes` is non-zero: POST, PUT,
+/* ok__parse_request_ex flags. */
+#define OK_PARSE_WRITES 1  /* write methods enabled (cfg.write_handler) */
+#define OK_PARSE_SERVICE 2 /* service listener (cfg.service_listener) */
+#define OK_PARSE_BROWSER 4 /* service listener passes browser requests on */
+
+/* Same, with write methods enabled when OK_PARSE_WRITES is set: POST, PUT,
  * PATCH, DELETE and the WebDAV methods are accepted (req->is_write) with
  * strict body framing: one Content-Length of 1..19 digits, or exactly one
  * "Transfer-Encoding: chunked" (other codings 501), never both (400). They
  * also need an "Expect" of 100-continue if any (else 417) and a
  * Sec-Fetch-Site of same-origin or none if any (else 403). GET/HEAD and
- * writes == 0 behave exactly like ok__parse_request. */
-int ok__parse_request_ex(char *buf, size_t len, unsigned port, int writes, ok_request *req);
+ * flags == 0 behave exactly like ok__parse_request.
+ * OK_PARSE_SERVICE (with OK_PARSE_WRITES): Host and Origin values are only
+ * checked for syntax (400), not against `port`/loopback; every write method
+ * (POST and PATCH too) reaches write_handler with the same framing and
+ * Sec-Fetch-Site checks; duplicated DAV/precondition/range headers and PUT with Content-Range
+ * are 400; without OK_PARSE_BROWSER any Origin or Sec-Fetch-* header is 403. */
+int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_request *req);
 int ok__is_write_method(const char *method);
 
 /* ok__head_ex flags. */

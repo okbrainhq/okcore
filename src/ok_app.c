@@ -101,6 +101,7 @@ typedef struct conn {
     unsigned cdigits;             /* hex digits of the current chunk size */
     unsigned long long bleft;     /* bytes left in the body or the current chunk */
     unsigned long long btotal;    /* body bytes spooled so far */
+    char peer[16];                /* numeric IPv4 peer from accept(2), or "" */
     ok_request req;               /* parsed head; points into in[] */
     char in[OK_MAX_REQUEST];
     char out[OK_HEAD_MAX + OK_MAX_BODY]; /* reply head/body; body and stream chunks */
@@ -163,12 +164,42 @@ static int path_ok(const char *p)
     return 1;
 }
 
+/* cfg.bind_ipv4: exactly four decimal octets (no leading zeros, signs,
+ * spaces or short forms), a unicast address: not 0.0.0.0/8 (the wildcard),
+ * multicast 224/4, reserved 240/4 or broadcast. Whether it is an address of
+ * this host is left to bind(2) (EADDRNOTAVAIL). */
+static int parse_ipv4(const char *s, struct in_addr *out)
+{
+    unsigned long v = 0;
+    for (int k = 0; k < 4; k++) {
+        unsigned o = 0, d = 0;
+        if (k && *s++ != '.') return -1;
+        for (; *s >= '0' && *s <= '9'; s++) {
+            if (d == 1 && o == 0) return -1; /* leading zero */
+            o = o * 10 + (unsigned)(*s - '0');
+            if (++d > 3 || o > 255) return -1;
+        }
+        if (!d) return -1;
+        v = v << 8 | o;
+    }
+    if (*s || (v >> 24) == 0 || (v >> 24) >= 224) return -1;
+    out->s_addr = htonl((uint32_t)v);
+    return 0;
+}
+
 static int config_ok(const ok_config *c)
 {
+    struct in_addr a;
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
         c->workers > OK_MAX_WORKERS || c->max_upload > OK_MAX_UPLOAD ||
         (c->html_isolation != 0 && c->html_isolation != 1) ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
+        return 0;
+    /* Service listener: one dedicated file backend, nothing else. The default
+     * host never binds anything but 127.0.0.1. */
+    if (c->service_listener < OK_SERVICE_OFF || c->service_listener > OK_SERVICE_BROWSER ||
+        (c->bind_ipv4 && (!c->service_listener || parse_ipv4(c->bind_ipv4, &a) != 0)) ||
+        (c->service_listener && (!c->write_handler || c->route_count || c->asset_count || c->fallback)))
         return 0;
     for (size_t i = 0; i < c->route_count; i++) {
         if (!path_ok(c->routes[i].path) || !c->routes[i].handler) return 0;
@@ -238,6 +269,8 @@ ok_app *ok_app_open(const ok_config *cfg)
     sa.sin_family = AF_INET;
     sa.sin_port = htons((unsigned short)cfg->port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (cfg->bind_ipv4 && parse_ipv4(cfg->bind_ipv4, &sa.sin_addr) != 0) { errno = EINVAL; goto fail; }
+    app->cfg.bind_ipv4 = NULL; /* borrowed; not needed after bind */
     if ((app->lfd = socket(AF_INET, SOCK_STREAM, 0)) < 0 || set_flags(app->lfd) < 0 ||
         setsockopt(app->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
         bind(app->lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(app->lfd, 64) < 0 ||
@@ -522,6 +555,7 @@ static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_
     j->req.headers_len = hl;
     j->req.is_head = req->is_head;
     j->req.is_write = req->is_write;
+    memcpy(j->req.peer, req->peer, sizeof j->req.peer); /* the job's own copy */
     /* The body spool moves to the job: it must outlive this connection if
      * the client goes away while the handler runs. */
     j->body_fd = -1;
@@ -873,9 +907,17 @@ static int dispatch(ok_app *app, conn *c, size_t slot, size_t head_len, long lon
 
     memset(req, 0, sizeof *req);
     req->body_fd = -1;
-    st = ok__parse_request_ex(c->in, head_len, app->port, app->cfg.write_handler != NULL, req);
+    memcpy(req->peer, c->peer, sizeof req->peer); /* from accept(2), never headers */
+    st = ok__parse_request_ex(c->in, head_len, app->port,
+                              (app->cfg.write_handler ? OK_PARSE_WRITES : 0) |
+                                  (app->cfg.service_listener ? OK_PARSE_SERVICE : 0) |
+                                  (app->cfg.service_listener == OK_SERVICE_BROWSER ? OK_PARSE_BROWSER : 0),
+                              req);
     if (st) { reply_error(app, c, st, req->is_head, now); return 0; }
     if (req->is_write) return start_write(app, c, slot, head_len, now);
+    /* Service listener: GET/HEAD go to the file backend too (no routes or
+     * assets exist there). */
+    if (app->cfg.service_listener) h = app->cfg.write_handler;
     for (size_t i = 0; i < app->cfg.route_count && !h; i++)
         if (strcmp(app->cfg.routes[i].path, req->path) == 0) h = app->cfg.routes[i].handler;
     if (!h) {
@@ -1098,10 +1140,12 @@ static void accept_some(ok_app *app, long long now)
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
         conn *c;
+        struct sockaddr_in sa;
+        socklen_t sl = sizeof sa;
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
-        int fd = accept4(app->lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        int fd = accept4(app->lfd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC | SOCK_NONBLOCK);
 #else
-        int fd = accept(app->lfd, NULL, NULL); /* FD_CLOEXEC set just below */
+        int fd = accept(app->lfd, (struct sockaddr *)&sa, &sl); /* FD_CLOEXEC set just below */
 #endif
         if (fd < 0) {
             if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
@@ -1121,6 +1165,11 @@ static void accept_some(ok_app *app, long long now)
         c->state = C_READ;
         c->deadline = now + app->cfg.timeout_ms;
         c->spool = c->ffd = c->sfd = -1;
+        /* The listener is AF_INET; anything else (or a truncated address)
+         * leaves the peer "" rather than guessing. */
+        if (sl < sizeof sa || sa.sin_family != AF_INET ||
+            !inet_ntop(AF_INET, &sa.sin_addr, c->peer, sizeof c->peer))
+            c->peer[0] = '\0';
         app->conns[i] = c;
         app->nconns++;
     }

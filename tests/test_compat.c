@@ -53,9 +53,16 @@ static void test_header_unit(void)
     CHECK("canonical spelling", strcmp(res.extra, "DAV: 1, 2\r\nAllow: GET, PUT\r\nLocation: /files/a%20b\r\n") == 0);
     CHECK("std duplicate (any case): EEXIST", ok_res_header(&res, "Dav", "1") == -1 && errno == EEXIST &&
                                                   ok_res_header(&res, "LOCATION", "/x") == -1 && errno == EEXIST);
-    CHECK("limits unchanged: 4 lines", ok_res_header(&res, "Retry-After", "120") == 0 &&
-                                           ok_res_header(&res, "X-A", "1") == -1 && errno == ENOSPC &&
-                                           res.nextra == 4);
+    {
+        int all = ok_res_header(&res, "Retry-After", "120") == 0;
+        char n[16];
+        for (int i = 4; i < OK_MAX_RES_HEADERS; i++) {
+            snprintf(n, sizeof n, "X-L%d", i);
+            if (ok_res_header(&res, n, "1") != 0) all = 0;
+        }
+        CHECK("DAV limits: 16 lines, 17th ENOSPC", all && ok_res_header(&res, "X-A", "1") == -1 &&
+                                                       errno == ENOSPC && res.nextra == OK_MAX_RES_HEADERS);
+    }
     {
         static const char *bad_names[] = { "Content-Length", "Transfer-Encoding", "Content-Type", "Cache-Control",
                                            "Connection", "Set-Cookie", "Content-Range", "Accept-Ranges",
@@ -64,10 +71,10 @@ static void test_header_unit(void)
                                            "Location:", "Last_Modified", "Content-Encoding", "Host" };
         static const char *bad_vals[] = { "", " x", "x ", "a\r\nSet-Cookie: s=1", "a\nb", "a\rb", "a\tb",
                                           "caf\xc3\xa9" };
-        char long_val[130];
+        static char long_val[OK_MAX_RES_HEADER_VALUE + 2];
         int all = 1;
-        memset(long_val, 'v', 129);
-        long_val[129] = '\0';
+        memset(long_val, 'v', OK_MAX_RES_HEADER_VALUE + 1);
+        long_val[OK_MAX_RES_HEADER_VALUE + 1] = '\0';
         CHECK("fresh body clears lines", ok_res_bytes(&res, 200, "text/plain", "x", 1) == 0 && res.nextra == 0);
         for (size_t i = 0; i < OK_COUNTOF(bad_names); i++)
             if (ok_res_header(&res, bad_names[i], "1") != -1 || errno != EINVAL) all = 0;
@@ -76,14 +83,14 @@ static void test_header_unit(void)
         for (size_t i = 0; i < OK_COUNTOF(bad_vals); i++)
             if (ok_res_header(&res, "Content-Disposition", bad_vals[i]) != -1 || errno != EINVAL) all = 0;
         if (ok_res_header(&res, "Location", long_val) != -1 || errno != EINVAL) all = 0;
-        CHECK("CRLF/control/non-ASCII/129-byte values refused: EINVAL", all && res.nextra == 0);
-        CHECK("128-byte value ok", ok_res_header(&res, "Content-Location", long_val + 1) == 0);
+        CHECK("CRLF/control/non-ASCII/1025-byte values refused: EINVAL", all && res.nextra == 0);
+        CHECK("1024-byte value ok", ok_res_header(&res, "Content-Location", long_val + 1) == 0);
     }
     CHECK("Content-Disposition/Lock-Token/Last-Modified ok",
           ok_res_header(&res, "Content-Disposition", "attachment; filename=\"a b.txt\"") == 0 &&
               ok_res_header(&res, "Lock-Token", "<urn:uuid:e71d4fae-5dec-22d6-fea5-00a0c91e6be4>") == 0 &&
               ok_res_header(&res, "Last-Modified", "Tue, 15 Dec 2026 10:00:00 GMT") == 0);
-    CHECK("byte budget still 384", ok_res_bytes(&res, 200, "a/b", "x", 1) == 0 &&
+    CHECK("fresh body: budget back", ok_res_bytes(&res, 200, "a/b", "x", 1) == 0 &&
                                        ok_res_header(&res, "Content-Location", "/a") == 0);
 
     /* ETag: syntax and no conflict with ok_res_cache / ok_res_not_modified. */

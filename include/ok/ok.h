@@ -2,7 +2,9 @@
  *
  * Scope: GET/HEAD on 127.0.0.1 only, one request per connection, no TLS.
  * Request bodies, write methods and OPTIONS are refused unless the app opts
- * in with ok_config.write_handler. See docs/host.md for the full contract.
+ * in with ok_config.write_handler. A separate, explicitly opted-in service
+ * listener (ok_config.service_listener) may bind another local IPv4 address
+ * for a dedicated file backend only. See docs/host.md for the full contract.
  * Requires C11 + POSIX.1-2008 with POSIX threads: compile and link with
  * -pthread (libc only on glibc >= 2.34 and musl; no other libraries).
  */
@@ -15,9 +17,9 @@
 extern "C" {
 #endif
 
-#define OK_VERSION "0.3.0"
+#define OK_VERSION "0.4.0"
 #define OK_VERSION_MAJOR 0
-#define OK_VERSION_MINOR 3
+#define OK_VERSION_MINOR 4
 #define OK_VERSION_PATCH 0
 
 /* Fixed limits (bytes unless noted). */
@@ -31,7 +33,9 @@ extern "C" {
 #define OK_DEFAULT_MAX_CLIENTS 32  /* concurrent connections; more get 503 */
 #define OK_DEFAULT_TIMEOUT_MS 5000 /* per phase: read request, write reply */
 #define OK_MAX_ETAG 96             /* ok_res_cache / ok_res_not_modified tag */
-#define OK_MAX_RES_HEADERS 4       /* ok_res_header lines per response */
+#define OK_MAX_RES_HEADERS 16      /* ok_res_header lines per response */
+#define OK_MAX_RES_HEADER_BYTES 8192 /* bytes of ok_res_header lines per response */
+#define OK_MAX_RES_HEADER_VALUE 1024 /* ok_res_header value length */
 #define OK_DEFAULT_MAX_UPLOAD 33554432 /* request body cap when max_upload is 0 (32 MiB) */
 #define OK_MAX_UPLOAD 1073741824   /* ok_config.max_upload upper bound (1 GiB) */
 
@@ -77,6 +81,14 @@ const char *ok_req_method(const ok_request *req); /* "GET"/"HEAD", or a write_ha
 const char *ok_req_path(const ok_request *req);   /* raw path, no query */
 const char *ok_req_query(const ok_request *req);  /* raw query or "" */
 
+/* Numeric IPv4 address ("a.b.c.d") of the TCP peer, taken from accept(2) on
+ * the listening socket, never from request headers (Forwarded,
+ * X-Forwarded-For, ... are ignored). "" if unknown or req is NULL; never
+ * NULL. Valid until the handler returns, in inline and worker handlers alike
+ * (a worker gets its own copy); copy it to keep it longer. Use it for a
+ * per-peer policy on a service listener (docs/host.md). Since 0.4.0. */
+const char *ok_req_peer_ipv4(const ok_request *req);
+
 /* Query parameter lookup results. */
 enum {
     OK_PARAM_OK = 0,
@@ -99,7 +111,9 @@ int ok_req_param(const ok_request *req, const char *key, char *out, size_t cap,
  * OK_PARAM_MISSING, OK_PARAM_INVALID (bad arguments, header sent more than
  * once, or a byte outside visible ASCII / SP / HTAB) or OK_PARAM_TOO_LONG
  * (value needs more than cap-1 bytes). out is "" unless OK. Works the same
- * in inline and worker handlers (workers get their own copy). */
+ * in inline and worker handlers (workers get their own copy). Host and
+ * Origin are kept exactly as received (minus OWS), so a service-listener
+ * handler can apply its own Host/Origin policy here. */
 int ok_req_header(const ok_request *req, const char *name, char *out, size_t cap);
 
 /* Request body (write_handler only). The body is complete and framing-checked
@@ -210,16 +224,22 @@ int ok_res_not_modified(ok_response *res, const char *etag);
  * "X-" + [A-Za-z0-9-]+ (<= 64 bytes, not X-Content-Type-Options), or one of
  * DAV, Allow, Last-Modified, Content-Location, Location, Lock-Token,
  * Retry-After, ETag, Content-Disposition (any case; sent in that spelling).
- * value is 1..128 printable ASCII bytes without leading/trailing space (an
- * ETag value must be a quoted entity-tag, optionally W/). EINVAL for those,
- * EEXIST if the name (case-insensitive) is already set, or for ETag when
- * ok_res_cache / ok_res_not_modified set a tag (ok_res_cache with a tag after
- * an ETag line is EEXIST too), ENOSPC past OK_MAX_RES_HEADERS lines or 384
- * bytes of lines. A handler's Allow replaces the host's 405 Allow. Host error
+ * value is 1..OK_MAX_RES_HEADER_VALUE printable ASCII bytes without
+ * leading/trailing space (an ETag value must be a quoted entity-tag,
+ * optionally W/). EINVAL for those, EEXIST if the name (case-insensitive) is
+ * already set, or for ETag when ok_res_cache / ok_res_not_modified set a tag
+ * (ok_res_cache with a tag after an ETag line is EEXIST too), ENOSPC past
+ * OK_MAX_RES_HEADERS lines or OK_MAX_RES_HEADER_BYTES bytes of lines
+ * ("Name: value" CRLF each). A handler's Allow replaces the host's 405 Allow. Host error
  * replies never carry them. */
 int ok_res_header(ok_response *res, const char *name, const char *value);
 
 /* ---- App / host ------------------------------------------------------- */
+
+/* ok_config.service_listener values (docs/host.md, "Service listener"). */
+#define OK_SERVICE_OFF 0      /* default: the 127.0.0.1 app host */
+#define OK_SERVICE_FILES 1    /* file backend; browser-marked requests 403 */
+#define OK_SERVICE_BROWSER 2  /* file backend; browser requests reach the handler */
 
 typedef struct ok_config {
     unsigned port;              /* 0 = ephemeral (default); always 127.0.0.1 */
@@ -254,12 +274,28 @@ typedef struct ok_config {
                                    and Cross-Origin-Opener-Policy: same-origin,
                                    each unless already present. Other values:
                                    EINVAL */
+    /* Service listener (opt-in; a zeroed config keeps the default host). */
+    const char *bind_ipv4;      /* NULL = 127.0.0.1. Else a numeric dotted-quad
+                                   unicast IPv4 address of this host (e.g. one
+                                   LAN address); only with service_listener,
+                                   never 0.0.0.0, broadcast or multicast */
+    int service_listener;       /* OK_SERVICE_OFF (default). OK_SERVICE_FILES /
+                                   OK_SERVICE_BROWSER: a dedicated read/write
+                                   file-backend listener. Requires
+                                   write_handler, which then gets GET, HEAD and
+                                   every write method (POST, PATCH included);
+                                   routes, assets and fallback must be empty
+                                   (no static assets). The host does not check
+                                   the Host/Origin values (only their syntax):
+                                   the handler must enforce its own policy via
+                                   ok_req_header. Other values: EINVAL */
 } ok_config;
 
 typedef struct ok_app ok_app;
 
-/* Validate config, bind and listen on 127.0.0.1. NULL + errno on failure
- * (EINVAL for bad config, EADDRINUSE, ENOMEM, ...). */
+/* Validate config, bind and listen on 127.0.0.1 (or cfg.bind_ipv4 for a
+ * service listener). NULL + errno on failure (EINVAL for bad config,
+ * EADDRINUSE, EADDRNOTAVAIL for an address not on this host, ENOMEM, ...). */
 ok_app *ok_app_open(const ok_config *cfg);
 
 /* Bound port (useful with port 0). */

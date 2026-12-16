@@ -1,4 +1,4 @@
-# OkCore host (v0.3.0)
+# OkCore host (v0.4.0)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
@@ -11,7 +11,9 @@ macOS too.
 This is a local development host. It is **not** a production web server: there is
 no TLS, no auth and no keep-alive. Request bodies, write methods and `OPTIONS` are
 refused unless the app opts in with `cfg.write_handler` (see
-[Transport](#transport-uploads-downloads-and-event-streams-opt-in)).
+[Transport](#transport-uploads-downloads-and-event-streams-opt-in)). A separate,
+explicitly opted-in [service listener](#service-listener-opt-in) can serve a
+dedicated file backend on another local IPv4 address; the default host never does.
 
 ## Build contract
 
@@ -62,8 +64,8 @@ int main(void) {
 
 | Function | Notes |
 |---|---|
-| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.3.0"` |
-| `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port`. NULL + `errno` (`EINVAL`, `EADDRINUSE`, `ENOMEM`, …). |
+| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.0"` |
+| `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port` (a [service listener](#service-listener-opt-in) may bind `cfg->bind_ipv4` instead). NULL + `errno` (`EINVAL`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_run(app)` | One poll loop thread (plus `cfg.workers` handler threads, started here and joined before it returns). 0 after a graceful stop, -1 + `errno` on a fatal error (including `pthread_create` failure). Run it once. |
 | `ok_app_stop(app)` | Async-signal-safe and thread-safe: it only writes one byte to the app's self-pipe (no shared flag). Works from a handler, a signal handler, another thread, or before `run`. `app` must not be freed while a call is in progress. |
@@ -73,6 +75,7 @@ int main(void) {
 | `ok_req_body_fd(req)` / `ok_req_body_size(req)` | Complete request body of a write request as a borrowed, rewindable, unlinked regular fd (-1 if empty); its exact size. See [Transport](#transport-uploads-downloads-and-event-streams-opt-in). |
 | `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`) of keys (any length) and values, strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
 | `ok_req_header(req, name, out, cap)` | Request header value, see [Consumer headers and caching](#consumer-headers-and-caching). |
+| `ok_req_peer_ipv4(req)` | Numeric IPv4 peer from `accept(2)` (never from headers), `""` if unknown; valid until the handler returns (0.4.0, see [Service listener](#service-listener-opt-in)). |
 | `ok_res_cache(res, etag, immutable)` / `ok_res_not_modified(res, etag)` / `ok_res_header(res, name, value)` | ETag, cache policy, 304 and `X-` / allowlisted standard reply headers, see the same section. |
 | `ok_res_json(res, status, fields, n)` | Flat object of typed fields: `OK_JSON_STR`, `OK_JSON_NUM` (long long), `OK_JSON_BOOLEAN`, `OK_JSON_NIL`. |
 | `ok_res_error(res, status, msg)` | `{"error":msg}`. |
@@ -101,7 +104,8 @@ Config (`ok_config`): `port` (0 = ephemeral, ≤ 65535), `routes`/`route_count`,
 `max_upload` (0 → `OK_DEFAULT_MAX_UPLOAD` = 32 MiB, ≤ `OK_MAX_UPLOAD` = 1 GiB,
 else `EINVAL`; only used with `write_handler`) and `html_isolation` (0 = off,
 default; 1 = CSP + COOP on HTML replies, see [HTML isolation](#html-isolation-opt-in);
-other values `EINVAL`). New fields are appended at the end,
+other values `EINVAL`), then `bind_ipv4` and `service_listener` (NULL / 0 =
+the default host; see [Service listener](#service-listener-opt-in)). New fields are appended at the end,
 so a zero-initialised 0.1 config keeps the 0.1 behaviour. Route and asset
 paths must start with `/` and contain only visible ASCII, without `?` or `#`. They
 must also be unique. Asset `data` may be NULL only when `size` is 0.
@@ -163,7 +167,7 @@ another setter, dropped for HEAD (headers still carry the full `Content-Length`)
 discarded after a failed handler, or when its client disconnects, times out (the
 normal `timeout_ms` write deadline), or is closed by stop. JSON stays limited to
 `OK_MAX_BODY` (`ENOSPC`), as before. Memory per app is therefore bounded by about
-`max_clients × 51 KiB` (a connection plus at most one handler job each, a job
+`max_clients × 67 KiB` (a connection plus at most one handler job each, a job
 carrying its own copy of the request headers) + 16 MiB (heap bodies).
 
 ## Transport: uploads, downloads and event streams (opt-in)
@@ -331,6 +335,93 @@ static int events(const ok_request *req, ok_response *res, void *user) {  /* GET
 }
 ```
 
+## Service listener (opt-in)
+
+A **separate** `ok_app` can serve one dedicated read/write file backend (for
+example a WebDAV-style handler) to non-browser file clients on a selected local
+IPv4 address. It is off by default and changes nothing about the default host,
+which keeps binding `127.0.0.1` with all of its Host/Origin/method guards. It is
+still a local tool, not a production server: no TLS, no authentication and no
+keep-alive are added, and exposing it beyond a trusted local network is out of scope.
+
+```c
+ok_config svc = {0};
+svc.write_handler = files_backend;       /* required: the only handler */
+svc.service_listener = OK_SERVICE_FILES; /* 1; OK_SERVICE_BROWSER = 2 */
+svc.bind_ipv4 = "127.0.0.1";             /* NULL = 127.0.0.1; or one LAN address */
+svc.max_upload = 64 << 20;
+ok_app *files = ok_app_open(&svc);       /* run next to the normal UI app */
+```
+
+Config rules (`EINVAL` otherwise):
+
+* `service_listener` is `OK_SERVICE_OFF` (0, default), `OK_SERVICE_FILES` (1) or
+  `OK_SERVICE_BROWSER` (2). Non-zero needs `write_handler` and **no** `routes`,
+  `assets` or `fallback`: static assets are never served through this mode.
+* `bind_ipv4` is allowed only with `service_listener`. It must be a numeric
+  dotted quad (four decimal octets, no leading zeros, spaces, ports, masks or
+  short forms) of a unicast address: `0.0.0.0/8` (including the wildcard),
+  multicast `224/4`, reserved `240/4` and broadcast are refused, so it can only
+  ever bind one specific address. An address that does not belong to this host
+  fails in `bind(2)` (`EADDRNOTAVAIL`). NULL means `127.0.0.1`. The string is
+  borrowed only during `ok_app_open`.
+
+Request policy on a service listener (everything else, including framing,
+timeouts, limits and shutdown, is exactly as for `write_handler` above):
+
+* **Every** accepted request goes to `write_handler`: `GET` and `HEAD` (HEAD
+  drops the body as usual; `ok_res_file` honours `Range`) and every write method:
+  `POST`, `PUT`, `PATCH`, `DELETE`, `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`,
+  `MOVE`, `LOCK`, `UNLOCK`, `OPTIONS` (since 0.4.0 `POST`/`PATCH` too, because
+  file APIs such as `/_okdisk/v1` and `/v1` write with them). Everything else
+  (`TRACE`, `CONNECT`, `post`, unknown tokens) is `405` with the same `Allow` as
+  the default host with writes: `GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND,
+  PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, OPTIONS`. `POST`/`PATCH` get
+  exactly the guards of the other write methods (framing, `Expect`,
+  `max_upload`, browser markers, `Sec-Fetch-Site`, duplicated headers); only the
+  partial-`PUT` rule is `PUT`-specific. Because a plain HTML form can `POST`
+  cross-origin, `OK_SERVICE_FILES` (which refuses any `Origin`) is the right mode
+  for non-browser clients; with `OK_SERVICE_BROWSER` the handler must check
+  `Origin` on every `POST`/`PATCH`.
+* **Peer address.** `ok_req_peer_ipv4(req)` returns the numeric IPv4 address
+  (`"a.b.c.d"`) of the TCP peer as returned by `accept(2)` on the listening
+  socket. It is never derived from headers: `Forwarded`, `X-Forwarded-For`,
+  `X-Real-IP` and the like are ordinary headers the host ignores. It is `""` if
+  unknown (or `req` is NULL), never NULL, and it stays valid until the handler
+  returns, inline or on a worker (a worker job carries its own copy, so it
+  survives the client disconnecting mid-handler); copy it to keep it longer. A
+  backend can use it for a per-peer allow-list next to its Host policy. It works
+  on the default host too (always a loopback address there).
+* **Host and Origin are the backend's policy.** The host does not compare them
+  with the bound address or port; it requires exactly one `Host` and at most one
+  `Origin`, checks only that they are unambiguous (`host` = `[` IPv6 literal `]`
+  or `[A-Za-z0-9._~-]+`, optional `:port` of 1–5 digits ≤ 65535, ≤ 261 bytes, no
+  userinfo, percent-escapes or empty port; `Origin` = `null` or
+  `http(s)://` + the same), and returns `400` otherwise. Both stay available
+  verbatim through `ok_req_header(req, "Host" / "Origin", …)`. The handler
+  **must** compare `Host` with the exact authorities it serves (and refuse
+  others, e.g. with `421`), which is what stops DNS-rebinding pages.
+* **No browser pass-through by default.** With `OK_SERVICE_FILES`, any `Origin`
+  or `Sec-Fetch-*` header is `403` before the handler. `OK_SERVICE_BROWSER`
+  passes them to the handler, which then owns the Origin check; even there a
+  write method with `Sec-Fetch-Site` other than `same-origin`/`none` stays `403`.
+  Browsers that send neither header cannot be told apart from file clients, so
+  the handler's Host check remains the real guard.
+* **Ambiguous requests are `400`:** a second line of `Destination`, `Depth`,
+  `Overwrite`, `If`, `Lock-Token`, `Timeout`, `Range`, `If-Range`, `If-Match`,
+  `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `Content-Type`,
+  `Content-Range` or `Authorization` (on top of the framing rules above), and a
+  `PUT` with `Content-Range` (partial PUT, RFC 9110 §14.5). Absolute-form and
+  `*` targets stay `400`.
+* Request bodies: `Content-Length` or `Transfer-Encoding: chunked` (the usual
+  DAV `PUT` framing of file clients), `Expect: 100-continue` (interim `100`
+  only once a body is actually going to be read; an oversized `Content-Length`
+  is `413` without it), `max_upload` per request, empty chunked bodies (fd -1,
+  size 0), interrupted bodies (`400` on EOF, close on reset) and slow bodies
+  (`408`), with the spool always closed and never linked — exactly the
+  transport rules above.
+* Replies carry up to 16 `ok_res_header` lines / 8192 bytes of DAV metadata.
+
 ## Consumer headers and caching
 
 Four small functions let an app enforce its own request headers (for example
@@ -366,9 +457,9 @@ completion and disconnects cannot leak it. Error replies the host makes itself
 * ETag values are passed **without quotes**: 1..`OK_MAX_ETAG` (96) bytes of
   `[A-Za-z0-9._~:+/=-]`, sent as a strong `ETag: "value"`. Anything else is `EINVAL`.
   This fits OkPhotos tags `t-<64 chars>-<int64>` (at most 87 bytes). The reply head
-  buffer (1536 bytes) is checked at compile time against the worst case: longest
+  buffer (9344 bytes) is checked at compile time against the worst case: longest
   status line, a 200-byte Content-Type, 20-digit length, immutable policy, a
-  96-byte ETag, base headers, `Allow`, CSP + COOP and a full 384-byte extras block.
+  96-byte ETag, base headers, `Allow`, CSP + COOP and a full 8192-byte extras block.
 * **`int ok_res_cache(res, etag, immutable)`**: only after a successful body setter
   with status 200 (else `EINVAL`). `etag` may be NULL (no ETag). `immutable` = 1
   sends `Cache-Control: private, max-age=31536000, immutable`; 0 keeps
@@ -385,11 +476,16 @@ completion and disconnects cannot leak it. Error replies the host makes itself
   header), or exactly one of the standard headers `DAV`, `Allow`, `Last-Modified`,
   `Content-Location`, `Location`, `Lock-Token`, `Retry-After`, `ETag`,
   `Content-Disposition` (matched case-insensitively, sent in that spelling).
-  `value` is 1..128 printable ASCII bytes (no CR, LF, tab or other controls)
-  without leading or trailing space; an `ETag` value must be a quoted entity-tag
-  (`"r42"` or `W/"r42"`). `EINVAL` otherwise, `EEXIST` if that name
-  (case-insensitive) is already set, `ENOSPC` beyond `OK_MAX_RES_HEADERS` (4) lines
-  or 384 bytes of lines (standard and `X-` lines share both limits). Lines are
+  `value` is 1..`OK_MAX_RES_HEADER_VALUE` (1024) printable ASCII bytes (no CR,
+  LF, tab, other controls or non-ASCII) without leading or trailing space; an
+  `ETag` value must be a quoted entity-tag (`"r42"` or `W/"r42"`). `EINVAL`
+  otherwise, `EEXIST` if that name (case-insensitive) is already set, `ENOSPC`
+  beyond `OK_MAX_RES_HEADERS` (16) lines or `OK_MAX_RES_HEADER_BYTES` (8192)
+  bytes of `Name: value` CRLF lines (standard and `X-` lines share both limits;
+  0.3.0 had 4 lines, 128-byte values and 384 bytes, enlarged for DAV metadata
+  such as long `Content-Location`, `Lock-Token` and `Allow` lines). Values are
+  validated when set and copied into the head verbatim, so they can never add
+  or split a header line. Lines are
   sent after the host headers, in call order. Framing and host headers
   (`Content-Length`, `Transfer-Encoding`, `Content-Type`, `Content-Range`,
   `Cache-Control`, `Connection`, `Set-Cookie`, …) can never be set or overridden.
@@ -547,11 +643,11 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * The first stdout line is exactly `http://127.0.0.1:PORT/`, flushed. Nothing else
   goes to stdout. On bind failure it prints a message to stderr and exits 1.
-* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.3.0"}`.
+* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.4.0"}`.
   `name` is form-decoded and must be valid UTF-8 of at most 80 bytes. If it is missing
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
-* `GET /api/status` returns `{"ok":true,"version":"0.3.0"}`.
+* `GET /api/status` returns `{"ok":true,"version":"0.4.0"}`.
 * Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
   and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.
@@ -595,13 +691,14 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     1.8 s handler outlives the 1 s drain (client closed at ~1 s, run waits for the
     handler); stop from a worker handler; 12 rounds of stop (also from several callers)
     while 6 clients hammer; stop with a stalled 2 MiB reply in flight.
-* `tests/test_http_api.c` (90 checks, under 1 s; in-process servers like
+* `tests/test_http_api.c` (103 checks, under 1 s; in-process servers like
   `test_workers.c`) covers the consumer header/caching API:
   * White-box `ok_req_header` on parsed requests: case-insensitive names, OWS
     trimming, empty values, missing, duplicates in any case, `cap` boundary,
     obs-text and bad arguments.
   * White-box setters: order rules, every rejected ETag/name/value, duplicates,
-    the 4-line and 384-byte limits, metadata kept on failed setters and cleared by
+    the 16-line, 1024-byte-value and 8192-byte limits (exact boundary, full
+    budget rendered once in a 405 head), metadata kept on failed setters and cleared by
     body setters, 304 freeing a heap body, the exact 304 head, and a worst-case
     head (200-byte type, 96-byte ETag, full extras) fitting the head buffer.
   * Raw HTTP, inline and with 2 workers, GET and HEAD: `X-OKDisk-Admin`,
@@ -652,13 +749,46 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 * `tests/test_compat.c` (54 checks, < 1 s; in-process servers, inline and with 2
   workers) covers the consumer compatibility additions: every allowlisted
   standard name (case, canonical spelling), framing/cache/host/policy names
-  refused, CR/LF/control/129-byte values refused, the unchanged 4-line and
-  384-byte limits, entity-tag syntax and the ETag conflicts with `ok_res_cache` /
+  refused, CR/LF/control/1025-byte values refused, the 16-line limit, entity-tag syntax and the ETag conflicts with `ok_res_cache` /
   `ok_res_not_modified`, a handler `Allow` replacing the host one on 405;
   `OPTIONS`, `PROPFIND` 207, `LOCK`, `MOVE` 201 and 503 `Retry-After` replies
   through `write_handler`; CSP + COOP on HTML assets, HTML routes and HEAD only
   with `html_isolation = 1`, never on JS/JSON/404; defaults (`OPTIONS` 405, no
   CSP/COOP) and `EINVAL` for other `html_isolation` values.
+* `tests/test_service.c` (156 checks, about 1 s; in-process servers on
+  `127.0.0.1` only, nothing binds or dials another address; counts
+  `/proc/self/fd` and the spool directory) covers the service listener:
+  * Config: `bind_ipv4` without `service_listener`, missing `write_handler`,
+    routes/assets/fallback, out-of-range modes, and 24 refused addresses
+    (wildcard, broadcast, multicast, reserved, short, padded, leading zeros,
+    names, IPv6, ports, masks) are `EINVAL`; defaults and explicit `127.0.0.1`
+    open.
+  * White-box parsing (a LAN-style `Host` is parsed, never bound): defaults keep
+    the loopback Host/Origin `403`; service Host/Origin kept verbatim for
+    `ok_req_header`; 18 malformed Hosts and malformed/duplicate Origins `400`;
+    browser markers `403` unless `OK_SERVICE_BROWSER`; cross-site writes `403`
+    in both modes; `POST`/`PATCH` and file verbs accepted, `TRACE`/`CONNECT`/
+    lower-case/unknown `405`; `POST`/`PATCH` with browser markers `403`, with
+    ambiguous framing or `Content-Type` `400`, chunked + Expect parsed;
+    forwarding headers never set the peer; `ok_req_peer_ipv4(NULL)` is `""`; 14
+    duplicated DAV/precondition/framing headers and partial `PUT` `400`; the
+    405 `Allow` line (with `POST`/`PATCH`).
+  * Live, in files mode (default address, inline), files mode (explicit
+    `127.0.0.1`, 2 workers) and browser mode: GET/Range/HEAD of a file through
+    the backend, `GET /` reaching it (no assets), foreign Host refused by the
+    backend's own policy with the full value seen, malformed Host / Origin /
+    cross-site / foreign-Origin `POST` / cross-site `PATCH` / duplicate
+    `Content-Length` / duplicate `Destination` / partial PUT never reaching it;
+    `TRACE` 405 with the full `Allow`; `POST` by Content-Length, chunked `PATCH`
+    with `Expect: 100-continue`, empty `POST`, `POST` over the cap (413, no 100);
+    `ok_req_peer_ipv4` equal to `127.0.0.1` despite `X-Forwarded-For`/
+    `Forwarded`/`X-Real-IP`, and a per-peer allow-list refusing then serving;
+    a `PROPFIND` 207 with 16 header lines (> 5 KB head); `PUT` by
+    Content-Length and by chunks with `Expect: 100-continue`, empty chunked,
+    `Content-Length: 0` + Expect (no interim reply), 413 by Content-Length,
+    by one chunk size and cumulatively, a half-closed chunk (400) and a reset
+    mid-chunk; the default host's guards and 405 `Allow` unchanged and its peer
+    `127.0.0.1`.
 * `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
   with `$CURL` (default `curl`, always `--noproxy '*'`):
   * The exact first stdout line and the API contract, including UTF-8, escaping, the
@@ -680,9 +810,13 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   refuses it). Ranges only for `ok_res_file`, one range per request, no
   `If-Range` evaluation and no multipart/byteranges. Event streams are relayed
   verbatim (the host does not validate SSE framing or UTF-8). Responses can only
-  add `X-` headers and the nine allowlisted standard headers (4 lines, 384 bytes,
-  128-byte values). ETag/304 exist only for handlers that set them; the host
+  add `X-` headers and the nine allowlisted standard headers (16 lines, 8192
+  bytes, 1024-byte values). ETag/304 exist only for handlers that set them; the host
   never evaluates `If-None-Match` itself and assets have no ETag. IPv4 loopback only; IPv6 `[::1]` is refused.
+  The only exception is an explicit service listener, which binds one specific
+  unicast IPv4 address (never a wildcard or IPv6) for a single file-backend
+  handler that must enforce its own Host/Origin and access policy; the host adds
+  no authentication or TLS for it.
 * One request per connection. Without workers, handlers run on the loop thread and
   must be fast and non-blocking. With workers they may block but must bound their own
   time; the host never cancels them, and stop waits for them.

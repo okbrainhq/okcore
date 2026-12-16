@@ -6,6 +6,7 @@
 const char *ok_req_method(const ok_request *r) { return r ? r->method : ""; }
 const char *ok_req_path(const ok_request *r) { return r ? r->path : ""; }
 const char *ok_req_query(const ok_request *r) { return r ? r->query : ""; }
+const char *ok_req_peer_ipv4(const ok_request *r) { return r ? r->peer : ""; }
 
 static int hexval(int c)
 {
