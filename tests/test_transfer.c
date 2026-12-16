@@ -6,13 +6,18 @@
  * first, then raw HTTP over 127.0.0.1 against in-process servers (inline and
  * with workers), so ASan/LSan and TSan see everything. File descriptors and
  * spool files are counted before and after. Linux (uses /proc/self/fd).
- * Prints "ok N - name"; exit status 0 iff all pass. */
+ * Prints "ok N - name"; exit status 0 iff all pass. Fault injection (spool
+ * unlink failure, a stalled send) interposes a few libc calls on Linux. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* RTLD_NEXT, O_TMPFILE for the fault-injection wrappers */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: ok__parse_request_ex, struct ok_response */
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -20,6 +25,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +63,91 @@ static void msleep(long ms)
 {
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+/* ------------------------------------------------------------ fault injection */
+
+/* The test binary's definitions win over libc's for the statically linked
+ * library; each forwards to the next definition (libc or a sanitizer). All
+ * hooks are off unless a test arms them. */
+static char g_spool[96];        /* the upload spool dir ($TMPDIR) */
+static atomic_int g_fi_spool;   /* O_TMPFILE in g_spool fails, unlink in it fails */
+static atomic_int g_fi_slow;    /* next full send from the server thread stalls */
+static atomic_int g_fi_slept;   /* that stall is over */
+static atomic_int g_fi_late;    /* preads by the server thread after the stall */
+static _Thread_local int t_server; /* this thread runs ok_app_run */
+static int (*real_open)(const char *, int, ...);
+static int (*real_unlink)(const char *);
+static ssize_t (*real_send)(int, const void *, size_t, int);
+static ssize_t (*real_pread)(int, void *, size_t, off_t);
+
+/* dlsym through a void * object (POSIX), so -Wpedantic stays quiet. */
+static void next_sym(void *fp, const char *name)
+{
+    void *f = dlsym(RTLD_NEXT, name);
+    if (!f) abort();
+    memcpy(fp, &f, sizeof f);
+}
+
+/* Called first in main, before any thread exists. */
+static void fi_init(void)
+{
+    next_sym(&real_open, "open");
+    next_sym(&real_unlink, "unlink");
+    next_sym(&real_send, "send");
+    next_sym(&real_pread, "pread");
+}
+
+static int in_spool(const char *path)
+{
+    size_t n = strlen(g_spool);
+    return n && strncmp(path, g_spool, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (atomic_load(&g_fi_spool) && (flags & O_TMPFILE) == O_TMPFILE && in_spool(path)) {
+        errno = EOPNOTSUPP; /* as on a file system without O_TMPFILE: mkstemp path */
+        return -1;
+    }
+    if (!real_open) fi_init();
+    return real_open(path, flags, mode);
+}
+
+int unlink(const char *path)
+{
+    if (atomic_load(&g_fi_spool) && in_spool(path)) {
+        errno = EPERM;
+        return -1;
+    }
+    if (!real_unlink) fi_init();
+    return real_unlink(path);
+}
+
+ssize_t send(int fd, const void *p, size_t n, int flags)
+{
+    ssize_t r;
+    if (!real_send) fi_init();
+    r = real_send(fd, p, n, flags);
+    if (t_server && r > 0 && (size_t)r == n && atomic_exchange(&g_fi_slow, 0)) {
+        msleep(1300); /* past the 1 s stop drain */
+        atomic_store(&g_fi_slept, 1);
+    }
+    return r;
+}
+
+ssize_t pread(int fd, void *buf, size_t n, off_t off)
+{
+    if (t_server && atomic_load(&g_fi_slept)) atomic_fetch_add(&g_fi_late, 1);
+    if (!real_pread) fi_init();
+    return real_pread(fd, buf, n, off);
 }
 
 static int count_fds(void)
@@ -211,6 +303,15 @@ static int h_file(const ok_request *req, ok_response *res, void *user)
     close(fd);
     if (rc == 0 && ok_req_param(req, "etag", e, sizeof e, NULL) == OK_PARAM_OK) rc = ok_res_cache(res, "f1", 0);
     return rc;
+}
+
+/* /nap?ms=N: holds the (inline) poll thread for N ms. */
+static int h_nap(const ok_request *req, ok_response *res, void *user)
+{
+    char v[16];
+    (void)user;
+    if (ok_req_param(req, "ms", v, sizeof v, NULL) == OK_PARAM_OK) msleep(atol(v));
+    return h_ping(req, res, user);
 }
 
 /* ---- event-stream producers ---- */
@@ -381,7 +482,7 @@ static void join_producers(void)
     pthread_mutex_unlock(&g_mu);
 }
 
-static const ok_route routes[] = { { "/ping", h_ping }, { "/file", h_file }, { "/sse", h_sse } };
+static const ok_route routes[] = { { "/ping", h_ping }, { "/file", h_file }, { "/sse", h_sse }, { "/nap", h_nap } };
 
 /* ------------------------------------------------------------ server */
 
@@ -396,6 +497,7 @@ typedef struct server {
 static void *run_main(void *arg)
 {
     server *s = arg;
+    t_server = 1;
     s->rc = ok_app_run(s->app);
     return NULL;
 }
@@ -1179,6 +1281,97 @@ static void test_slow_uploads(void)
     close(fd);
 }
 
+/* A spool name that cannot be unlinked would keep the body reachable: the
+ * upload is refused before a byte is written (fail closed). */
+static void test_spool_unlink_fails(void)
+{
+    server s;
+    hres r;
+    int c0, names = 0, empty = 0;
+    DIR *d;
+    struct dirent *e;
+    atomic_store(&g_fi_spool, 1);
+    if (srv_start(&s, 0, 1, 0, 2000, 0) != 0) {
+        atomic_store(&g_fi_spool, 0);
+        CHECK("spool unlink: server start", 0);
+        return;
+    }
+    c0 = calls();
+    fetch(s.port, "PUT", "/x", "Content-Length: 1000\r\n", g_data, 1000, &r);
+    CHECK("spool unlink fails: upload refused with 500", r.status == 500);
+    free(r.buf);
+    CHECK("spool unlink fails: handler never runs", calls() == c0);
+    CHECK("spool unlink fails: server stops", srv_stop(&s) == 0);
+    atomic_store(&g_fi_spool, 0);
+    if ((d = opendir(g_spool)) != NULL) { /* the name left behind holds no body byte */
+        while ((e = readdir(d)) != NULL) {
+            char path[512];
+            struct stat st;
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+            snprintf(path, sizeof path, "%s/%s", g_spool, e->d_name);
+            names++;
+            if (stat(path, &st) == 0 && st.st_size == 0) empty++;
+            unlink(path);
+        }
+        closedir(d);
+    }
+    CHECK("spool unlink fails: nothing written to the name left behind", names == 1 && empty == 1);
+}
+
+/* An inline handler earlier in the same poll batch holds the loop past an
+ * upload's deadline: the upload must not be read on or reach the handler.
+ * Slots go in connect order, so g (0) runs before u (2) in the batch that n
+ * (1) builds up by holding the loop first. Returns u's status. */
+static int upload_behind(unsigned port, long nap_ms, int *handled)
+{
+    char hdr[256];
+    hres r;
+    int g = lo_connect(port, 0), n = lo_connect(port, 0), u = lo_connect(port, 0), st, c0;
+    msleep(50);
+    c0 = calls();
+    snprintf(hdr, sizeof hdr, "PUT /late HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 1000\r\n\r\n", port);
+    send_str(u, hdr);
+    send_all(u, g_data, 10);
+    msleep(100); /* u in C_BODY, deadline in 1000 ms */
+    snprintf(hdr, sizeof hdr, "GET /nap?ms=300 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", port);
+    send_str(n, hdr);
+    msleep(100); /* n's handler holds the loop: g and u become readable together */
+    snprintf(hdr, sizeof hdr, "GET /nap?ms=%ld HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", nap_ms, port);
+    send_str(g, hdr);
+    send_all(u, g_data + 10, 990);
+    read_resp(u, &r);
+    st = r.status;
+    if (st == 200 && !echo_ok(&r, "PUT", "/late", g_data, 1000)) st = -1;
+    free(r.buf);
+    *handled = calls() - c0;
+    read_resp(g, &r);
+    if (r.status != 200) st = -2;
+    free(r.buf);
+    read_resp(n, &r);
+    if (r.status != 200) st = -3;
+    free(r.buf);
+    close(g);
+    close(n);
+    close(u);
+    return st;
+}
+
+static void test_upload_after_inline_delay(void)
+{
+    server s;
+    int handled = -1, st;
+    if (srv_start(&s, 0, 1, 0, 1000, 0) != 0) {
+        CHECK("inline delay: server start", 0);
+        return;
+    }
+    st = upload_behind(s.port, 100, &handled);
+    CHECK("upload finishing in time behind an inline handler still runs", st == 200 && handled == 1);
+    st = upload_behind(s.port, 1500, &handled);
+    CHECK("upload overtaken by an inline handler: 408", st == 408);
+    CHECK("upload overtaken by an inline handler: handler never runs", handled == 0);
+    CHECK("inline delay: server stops", srv_stop(&s) == 0);
+}
+
 /* ------------------------------------------------------------ downloads */
 
 static void test_downloads(unsigned workers)
@@ -1302,6 +1495,43 @@ static void test_download_cancel(void)
     send_str(fd, hdr);
     msleep(100);
     CHECK("stop with a stalled download returns within the drain", srv_stop(&s) == 0 && s.stopped_in < 1500);
+    close(fd);
+}
+
+/* A send that stalls past the stop drain: the next file chunk is not read
+ * any more, the reply is cut where it is. */
+static void test_download_no_read_after_drain(void)
+{
+    server s;
+    char hdr[256], buf[16384];
+    size_t got = 0;
+    long long t0;
+    ssize_t k;
+    int fd;
+    if (srv_start(&s, 0, 0, 0, 5000, 0) != 0) {
+        CHECK("drain read: server start", 0);
+        return;
+    }
+    atomic_store(&g_fi_slept, 0);
+    atomic_store(&g_fi_late, 0);
+    fd = lo_connect(s.port, 262144);
+    snprintf(hdr, sizeof hdr, "GET /file?w=big HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+    send_str(fd, hdr);
+    while (got < 512 * 1024 && (k = recv(fd, buf, sizeof buf, 0)) > 0) got += (size_t)k;
+    ok_app_stop(s.app);
+    for (t0 = now_ms(); now_ms() - t0 < 150;) { /* keep it flowing into the drain */
+        if ((k = recv(fd, buf, sizeof buf, 0)) <= 0) break;
+        got += (size_t)k;
+        msleep(5);
+    }
+    atomic_store(&g_fi_slow, 1);
+    while ((k = recv(fd, buf, sizeof buf, 0)) > 0) got += (size_t)k;
+    CHECK("drain read: server stops", srv_stop(&s) == 0);
+    atomic_store(&g_fi_slow, 0);
+    CHECK("drain read: the send stalled past the drain", atomic_load(&g_fi_slept) == 1);
+    CHECK("drain read: no file chunk read after the drain ended", atomic_load(&g_fi_late) == 0);
+    CHECK("drain read: reply cut short", got < BIG_SIZE);
+    atomic_store(&g_fi_slept, 0);
     close(fd);
 }
 
@@ -1622,6 +1852,7 @@ int main(void)
 {
     char tmpl[] = "/tmp/oktransfer.XXXXXX";
     int base_fds;
+    fi_init();
     signal(SIGPIPE, SIG_IGN); /* producers must expect EPIPE, see docs/host.md */
     make_data();
     if (!mkdtemp(tmpl)) {
@@ -1637,12 +1868,9 @@ int main(void)
         perror("write test files");
         return 1;
     }
-    {
-        char spool[96];
-        snprintf(spool, sizeof spool, "%s/spool", g_dir);
-        mkdir(spool, 0700);
-        setenv("TMPDIR", spool, 1); /* uploads spool here; it must stay empty */
-    }
+    snprintf(g_spool, sizeof g_spool, "%s/spool", g_dir);
+    mkdir(g_spool, 0700);
+    setenv("TMPDIR", g_spool, 1); /* uploads spool here; it must stay empty */
     base_fds = count_fds();
 
     test_parse_unit();
@@ -1652,9 +1880,12 @@ int main(void)
     test_uploads(2);
     test_concurrent_uploads();
     test_slow_uploads();
+    test_spool_unlink_fails();
+    test_upload_after_inline_delay();
     test_downloads(0);
     test_downloads(2);
     test_download_cancel();
+    test_download_no_read_after_drain();
     test_steady_readers();
     test_sse(0);
     test_sse(2);
@@ -1662,12 +1893,8 @@ int main(void)
 
     join_producers();
     CHECK("no fd leaked overall", count_fds() == base_fds);
-    {
-        char spool[96];
-        snprintf(spool, sizeof spool, "%s/spool", g_dir);
-        CHECK("no spool file left behind", dir_entries(spool) == 0);
-        rmdir(spool);
-    }
+    CHECK("no spool file left behind", dir_entries(g_spool) == 0);
+    rmdir(g_spool);
     unlink(g_main_path);
     unlink(g_big_path);
     unlink(g_empty_path);
