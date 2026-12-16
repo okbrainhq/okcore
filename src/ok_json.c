@@ -390,7 +390,7 @@ int ok_res_header(ok_response *res, const char *name, const char *value)
         }
     }
     vl = strlen(value);
-    if (name[nl] || nl > 64 || vl < 1 || vl > 128 || !ok__header_value_ok(value) ||
+    if (name[nl] || nl > 64 || vl < 1 || vl > OK_MAX_RES_HEADER_VALUE || !ok__header_value_ok(value) ||
         value[0] == ' ' || value[vl - 1] == ' ' || (std && strcmp(std, "ETag") == 0 && !entity_tag_ok(value))) {
         errno = EINVAL;
         return -1;

@@ -163,12 +163,42 @@ static int path_ok(const char *p)
     return 1;
 }
 
+/* cfg.bind_ipv4: exactly four decimal octets (no leading zeros, signs,
+ * spaces or short forms), a unicast address: not 0.0.0.0/8 (the wildcard),
+ * multicast 224/4, reserved 240/4 or broadcast. Whether it is an address of
+ * this host is left to bind(2) (EADDRNOTAVAIL). */
+static int parse_ipv4(const char *s, struct in_addr *out)
+{
+    unsigned long v = 0;
+    for (int k = 0; k < 4; k++) {
+        unsigned o = 0, d = 0;
+        if (k && *s++ != '.') return -1;
+        for (; *s >= '0' && *s <= '9'; s++) {
+            if (d == 1 && o == 0) return -1; /* leading zero */
+            o = o * 10 + (unsigned)(*s - '0');
+            if (++d > 3 || o > 255) return -1;
+        }
+        if (!d) return -1;
+        v = v << 8 | o;
+    }
+    if (*s || (v >> 24) == 0 || (v >> 24) >= 224) return -1;
+    out->s_addr = htonl((uint32_t)v);
+    return 0;
+}
+
 static int config_ok(const ok_config *c)
 {
+    struct in_addr a;
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
         c->workers > OK_MAX_WORKERS || c->max_upload > OK_MAX_UPLOAD ||
         (c->html_isolation != 0 && c->html_isolation != 1) ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
+        return 0;
+    /* Service listener: one dedicated file backend, nothing else. The default
+     * host never binds anything but 127.0.0.1. */
+    if (c->service_listener < OK_SERVICE_OFF || c->service_listener > OK_SERVICE_BROWSER ||
+        (c->bind_ipv4 && (!c->service_listener || parse_ipv4(c->bind_ipv4, &a) != 0)) ||
+        (c->service_listener && (!c->write_handler || c->route_count || c->asset_count || c->fallback)))
         return 0;
     for (size_t i = 0; i < c->route_count; i++) {
         if (!path_ok(c->routes[i].path) || !c->routes[i].handler) return 0;
@@ -238,6 +268,8 @@ ok_app *ok_app_open(const ok_config *cfg)
     sa.sin_family = AF_INET;
     sa.sin_port = htons((unsigned short)cfg->port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (cfg->bind_ipv4 && parse_ipv4(cfg->bind_ipv4, &sa.sin_addr) != 0) { errno = EINVAL; goto fail; }
+    app->cfg.bind_ipv4 = NULL; /* borrowed; not needed after bind */
     if ((app->lfd = socket(AF_INET, SOCK_STREAM, 0)) < 0 || set_flags(app->lfd) < 0 ||
         setsockopt(app->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
         bind(app->lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(app->lfd, 64) < 0 ||
@@ -396,6 +428,7 @@ static int reply(ok_app *app, conn *c, int status, const char *mime, const void 
                  size_t len, int copy, int head_only, const ok_response *meta, long long now)
 {
     int rc = 0, hflags = (app->cfg.write_handler ? OK_HEAD_WRITES : 0) |
+                         (app->cfg.service_listener ? OK_HEAD_SERVICE : 0) |
                          (app->cfg.html_isolation ? OK_HEAD_HTML_ISOLATION : 0);
     conn_release(app, c);
     c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, mime, len, meta, hflags);
@@ -873,9 +906,16 @@ static int dispatch(ok_app *app, conn *c, size_t slot, size_t head_len, long lon
 
     memset(req, 0, sizeof *req);
     req->body_fd = -1;
-    st = ok__parse_request_ex(c->in, head_len, app->port, app->cfg.write_handler != NULL, req);
+    st = ok__parse_request_ex(c->in, head_len, app->port,
+                              (app->cfg.write_handler ? OK_PARSE_WRITES : 0) |
+                                  (app->cfg.service_listener ? OK_PARSE_SERVICE : 0) |
+                                  (app->cfg.service_listener == OK_SERVICE_BROWSER ? OK_PARSE_BROWSER : 0),
+                              req);
     if (st) { reply_error(app, c, st, req->is_head, now); return 0; }
     if (req->is_write) return start_write(app, c, slot, head_len, now);
+    /* Service listener: GET/HEAD go to the file backend too (no routes or
+     * assets exist there). */
+    if (app->cfg.service_listener) h = app->cfg.write_handler;
     for (size_t i = 0; i < app->cfg.route_count && !h; i++)
         if (strcmp(app->cfg.routes[i].path, req->path) == 0) h = app->cfg.routes[i].handler;
     if (!h) {

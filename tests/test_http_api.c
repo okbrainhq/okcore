@@ -128,10 +128,10 @@ static void test_res_unit(void)
                                            "x-content-type-options", "Content-Type", "Set-Cookie", "",
                                            "X-012345678901234567890123456789012345678901234567890123456789012" };
         static const char *bad_vals[] = { "", " 1", "1 ", "a\r\nX-B: c", "a\tb", "caf\xc3\xa9" };
-        char long_val[130];
+        static char long_val[OK_MAX_RES_HEADER_VALUE + 2];
         int all = 1;
-        memset(long_val, 'v', 129);
-        long_val[129] = '\0';
+        memset(long_val, 'v', OK_MAX_RES_HEADER_VALUE + 1);
+        long_val[OK_MAX_RES_HEADER_VALUE + 1] = '\0';
         for (size_t i = 0; i < OK_COUNTOF(bad_names); i++)
             if (ok_res_header(&res, bad_names[i], "1") != -1 || errno != EINVAL) all = 0;
         for (size_t i = 0; i < OK_COUNTOF(bad_vals); i++)
@@ -139,7 +139,7 @@ static void test_res_unit(void)
         if (ok_res_header(&res, "X-A", long_val) != -1 || errno != EINVAL) all = 0;
         if (ok_res_header(&res, NULL, "1") != -1 || ok_res_header(&res, "X-A", NULL) != -1) all = 0;
         CHECK("bad header names/values: EINVAL, nothing added", all && res.nextra == 0 && !res.extra[0]);
-        CHECK("128-byte value ok", ok_res_header(&res, "X-Long", long_val + 1) == 0 && res.nextra == 1);
+        CHECK("OK_MAX_RES_HEADER_VALUE-byte value ok", ok_res_header(&res, "X-Long", long_val + 1) == 0 && res.nextra == 1);
     }
     CHECK("X-OKPhotos-Rev added", ok_res_header(&res, "X-OKPhotos-Rev", "42") == 0 && res.nextra == 2);
     CHECK("duplicate (case-insensitive): EEXIST",
@@ -147,13 +147,24 @@ static void test_res_unit(void)
               ok_res_header(&res, "X-Long", "1") == -1 && errno == EEXIST);
     CHECK("prefix name is not a duplicate", ok_res_header(&res, "X-OKPhotos", "1") == 0 &&
                                                 ok_res_header(&res, "X-OKPhotos-Rev2", "1") == 0);
-    CHECK("5th header: ENOSPC", ok_res_header(&res, "X-E", "1") == -1 && errno == ENOSPC && res.nextra == 4);
+    {
+        int all = 1;
+        char n[16];
+        for (int i = 4; i < OK_MAX_RES_HEADERS; i++) {
+            snprintf(n, sizeof n, "X-F%d", i);
+            if (ok_res_header(&res, n, "1") != 0) all = 0;
+        }
+        CHECK("OK_MAX_RES_HEADERS (16) lines fit", all && res.nextra == OK_MAX_RES_HEADERS);
+    }
+    CHECK("17th header: ENOSPC", ok_res_header(&res, "X-E", "1") == -1 && errno == ENOSPC &&
+                                     res.nextra == OK_MAX_RES_HEADERS);
     CHECK("extra lines exact", strstr(res.extra, "X-OKPhotos-Rev: 42\r\nX-OKPhotos: 1\r\nX-OKPhotos-Rev2: 1\r\n") != NULL);
     {
-        char head[1024];
+        static char head[OK_HEAD_MAX];
         size_t n = ok__head(head, sizeof head, 200, res.mime, res.len, &res);
-        CHECK("head with 4 extras + etag fits", n > 0 && strstr(head, "ETag: \"v2\"\r\n") &&
-                                                    !strstr(head, "no-store"));
+        CHECK("head with 16 extras (one of 1024 bytes) + etag fits",
+              n > 0 && strstr(head, "ETag: \"v2\"\r\n") && !strstr(head, "no-store") &&
+                  strstr(head, "\r\nX-F15: 1\r\n\r\n"));
     }
     {
         /* Worst-case head: longest reason, OK_MIME_MAX type, 20-digit length,
@@ -173,36 +184,42 @@ static void test_res_unit(void)
     }
     ok__res_reset(&res);
     {
-        static const char *names[] = { "X-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
-                                       "X-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2" };
-        char v[129];
-        int a, b2;
-        memset(v, 'v', 128);
-        v[128] = '\0';
-        a = ok_res_bytes(&res, 200, "a/b", "x", 1) == 0 && ok_res_header(&res, names[0], v) == 0;
+        /* 64-byte names + 1024-byte values: 1092-byte lines, 7 fit (7644). */
+        static char v[OK_MAX_RES_HEADER_VALUE + 1];
+        char name[65];
+        int a = ok_res_bytes(&res, 200, "a/b", "x", 1) == 0, b2;
+        memset(v, 'v', OK_MAX_RES_HEADER_VALUE);
+        memset(name, 'A', 64);
+        name[0] = 'X', name[1] = '-', name[64] = '\0';
+        for (int i = 0; i < 7; i++) {
+            name[63] = (char)('1' + i);
+            if (ok_res_header(&res, name, v) != 0) a = 0;
+        }
+        name[63] = '8';
         errno = 0;
-        b2 = ok_res_header(&res, names[1], v) == -1 && errno == ENOSPC;
-        CHECK("byte budget: ENOSPC before 4 lines", a && b2 && res.nextra == 1 &&
-                                                        strlen(res.extra) < OK_RES_EXTRA_MAX);
-    }
-    ok__res_reset(&res);
-    {
-        /* 196 + 188 = exactly OK_RES_EXTRA_MAX bytes of lines; one more byte is ENOSPC. */
-        static const char *names[] = { "X-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
-                                       "X-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2" };
-        char v[129];
-        int a, over, exact;
-        memset(v, 'v', 128);
-        v[128] = '\0';
-        a = ok_res_bytes(&res, 200, "a/b", "x", 1) == 0 && ok_res_header(&res, names[0], v) == 0;
+        b2 = ok_res_header(&res, name, v) == -1 && errno == ENOSPC;
+        CHECK("byte budget: ENOSPC before 16 lines", a && b2 && res.nextra == 7 &&
+                                                         strlen(res.extra) == 7 * 1092);
+        /* 7644 + 64 + 2 + 480 + 2 = 8192 = exactly OK_RES_EXTRA_MAX bytes. */
         errno = 0;
-        over = ok_res_header(&res, names[1], v + 128 - 121) == -1 && errno == ENOSPC && res.nextra == 1;
-        exact = ok_res_header(&res, names[1], v + 128 - 120) == 0 && res.nextra == 2;
-        CHECK("byte budget: exactly OK_RES_EXTRA_MAX bytes fit, one over is ENOSPC",
-              a && over && exact && strlen(res.extra) == OK_RES_EXTRA_MAX && res.extra[OK_RES_EXTRA_MAX] == '\0');
+        b2 = ok_res_header(&res, name, v + OK_MAX_RES_HEADER_VALUE - 481) == -1 && errno == ENOSPC &&
+             res.nextra == 7;
+        a = ok_res_header(&res, name, v + OK_MAX_RES_HEADER_VALUE - 480) == 0 && res.nextra == 8;
+        CHECK("byte budget: exactly OK_MAX_RES_HEADER_BYTES fit, one over is ENOSPC",
+              a && b2 && OK_RES_EXTRA_MAX == OK_MAX_RES_HEADER_BYTES && strlen(res.extra) == OK_RES_EXTRA_MAX &&
+                  res.extra[OK_RES_EXTRA_MAX] == '\0');
         errno = 0;
         CHECK("full byte budget: next header ENOSPC", ok_res_header(&res, "X-B", "1") == -1 && errno == ENOSPC);
+        {
+            static char head[OK_HEAD_MAX];
+            size_t n = ok__head_ex(head, sizeof head, 405, res.mime, res.len, &res,
+                                   OK_HEAD_WRITES | OK_HEAD_HTML_ISOLATION);
+            CHECK("full 8192-byte extras render once, after the base headers",
+                  n > OK_MAX_RES_HEADER_BYTES && n < sizeof head && strstr(head, "Connection: close\r\nAllow: ") &&
+                      strstr(head, res.extra) && strcmp(head + n - 4, "\r\n\r\n") == 0);
+        }
     }
+    ok__res_reset(&res);
 
     /* Every successful body setter clears the metadata; a failed one keeps it. */
     CHECK("prep", ok_res_bytes(&res, 200, "image/jpeg", g_big, BIG) == 0 && ok_res_cache(&res, "v1", 1) == 0 &&
