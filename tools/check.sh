@@ -53,8 +53,15 @@ fi
 find . \( -name .git -o -path ./build \) -prune -o -type f -exec $HASH {} + > "$tmp/raw" ||
   { echo "check: cannot fingerprint the tree" >&2; exit 2; }
 
+# web/ files embedded in build/hello (the Makefile's ASSET_FILES) also affect
+# http; other web/ files (live.js, live.css, ...) only ship in the SDK. Read-only
+# query; if it fails every web/ file is treated as embedded (conservative).
+embedded=$(printf 'include Makefile\n.PHONY: ok-print-assets\nok-print-assets:\n\t@echo $(ASSET_FILES)\n' |
+  MAKEFLAGS= MFLAGS= $MAKE --no-print-directory -s -f - ok-print-assets 2>/dev/null) || embedded=""
+[ -n "$embedded" ] || embedded="*"
+
 # Map each file to the suites it affects. Unknown files affect every suite.
-awk -v all="$ALL" '{
+awk -v all="$ALL" -v emb=" $embedded " '{
   h = $1; p = $0; sub(/^[^ ]+ [ *]?/, "", p); sub(/^\.\//, "", p)
   if (p ~ /^docs\// || p ~ /^[^\/]*\.md$/ || p ~ /^\.git(ignore|attributes)$/ ||
       p ~ /^\.(idea|vscode)\// ||
@@ -62,7 +69,7 @@ awk -v all="$ALL" '{
   if (p == "Makefile" || p == "tools/check.sh")        s = all
   else if (p ~ /^(src|include)\//)                     s = "unit http sdk"
   else if (p ~ /^tests\/[^\/]*\.[ch]$/)                s = "unit"
-  else if (p ~ /^web\//)                               s = "web http sdk"
+  else if (p ~ /^web\//)                               s = (emb == " * " || index(emb, " " p " ")) ? "web http sdk" : "web sdk"
   else if (p ~ /^examples\/hello\/[^\/]*\.[ch]$/)      s = "http sdk"
   else if (p ~ /^examples\/hello\//)                   s = "web http sdk"
   else if (p ~ /^examples\//)                          s = "sdk"
@@ -95,6 +102,7 @@ missing() { # suite -> reason it cannot run here, or nothing
     unit) set -- tests/test_*.c; [ -f "$1" ] || echo "no tests/test_*.c" ;;
     web) if [ ! -f tests/test_web.mjs ]; then echo "missing tests/test_web.mjs"
          elif [ ! -f tests/test_compare.mjs ]; then echo "missing tests/test_compare.mjs"
+         elif [ ! -f tests/test_live.mjs ]; then echo "missing tests/test_live.mjs"
          elif [ -z "$NODE_V" ]; then echo "node not found ($NODE)"; fi ;;
     http|sdk) if [ ! -f tests/test_hello.sh ]; then echo "missing tests/test_hello.sh"
          elif [ -z "$CURL_V" ]; then echo "curl not found ($CURL)"; fi ;;
@@ -138,14 +146,21 @@ run_suite() {
           for c in tests/test_*.c; do bins="$bins build/$(basename "$c" .c)"; done
           $MAKE --no-print-directory $bins || return 1
           for b in $bins; do echo "-- $b"; "$b" || return 1; done ;;
-    web)  "$NODE" tests/test_web.mjs && "$NODE" --test tests/test_compare.mjs ;;
+    web)  "$NODE" tests/test_web.mjs && "$NODE" --test tests/test_compare.mjs &&
+          "$NODE" --test tests/test_live.mjs ;;
     http) $MAKE --no-print-directory build/hello && sh tests/test_hello.sh build/hello ;;
     sdk)  $MAKE --no-print-directory sdk || return 1
           for r in "$(pwd -P)" "$(pwd)"; do
             if grep -rlF "$r" build/sdk; then echo "sdk: files above embed absolute path $r"; return 1; fi
           done
           d="$tmp/copy/sdk"   # outside the repo: proves the SDK is self-contained
-          $MAKE --no-print-directory -C build/sdk fetch DEST="$d" &&
+          $MAKE --no-print-directory -C build/sdk fetch DEST="$d" || return 1
+          # Every public header and web file (jobs.h, live.js, live.css, ...) must
+          # arrive byte-identical in the fetched copy.
+          for f in include/ok/*.h web/*; do
+            [ -f "$f" ] || continue
+            cmp -s "$f" "$d/$f" || { echo "sdk: fetched copy lacks or differs: $f"; return 1; }
+          done
           $MAKE --no-print-directory -C "$d" &&
           sh tests/test_hello.sh "$d/build/hello" &&
           $MAKE --no-print-directory -C "$d" verify || return 1

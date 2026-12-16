@@ -11,15 +11,15 @@ M=${MAKE:-make}
 work=$(mktemp -d "${TMPDIR:-/tmp}/okselftest.XXXXXX") || exit 2
 [ "${KEEP:-0}" = 1 ] && echo "fixture: $work" || trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM
-P=$work/proj LOG=$work/run.log OUT=$work/out
-export OKFX_LOG=$LOG NODE=$work/bin/node CURL=$work/bin/curl
+P=$work/proj LOG=$work/run.log OUT=$work/out NLOG=$work/node.log
+export OKFX_LOG=$LOG OKFX_NODELOG=$NLOG NODE=$work/bin/node CURL=$work/bin/curl
 npass=0 nfail=0
 
 # --- stub project -------------------------------------------------------------
 mkdir -p "$P/tools" "$P/src" "$P/include/ok" "$P/tests" "$P/web" "$P/examples/hello" "$work/bin"
 cp "$repo/Makefile" "$P/" && cp "$repo/tools/check.sh" "$repo/tools/sdk.sh" "$repo/tools/ok-compare.mjs" "$P/tools/" || exit 2
 echo "stub license" > "$P/LICENSE"
-printf '#!/bin/sh\n[ "$1" = --version ] && { echo v0-fake; exit 0; }\necho web >> "$OKFX_LOG"\n' > "$work/bin/node"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo v0-fake; exit 0; }\necho web >> "$OKFX_LOG"\necho "$*" >> "$OKFX_NODELOG"\n' > "$work/bin/node"
 printf '#!/bin/sh\necho "curl 0-fake"\n' > "$work/bin/curl"
 chmod +x "$work/bin/node" "$work/bin/curl"
 cat > "$P/include/ok/ok.h" <<'EOF'
@@ -29,6 +29,7 @@ cat > "$P/include/ok/ok.h" <<'EOF'
 const char *ok_version(void);
 #endif
 EOF
+printf '#ifndef OK_JOBS_H\n#define OK_JOBS_H\nint ok_jobs_stub(void);\n#endif\n' > "$P/include/ok/jobs.h"
 printf '#define OK_PRIV_VERSION "0.1.0"\n' > "$P/src/priv.h"
 printf '#include "ok/ok.h"\n#include "priv.h"\nconst char *ok_version(void) { return OK_PRIV_VERSION; }\n' > "$P/src/core.c"
 cat > "$P/tools/embed.c" <<'EOF'
@@ -59,11 +60,13 @@ int main(void) {
   return 0;
 }
 EOF
-for f in examples/hello/index.html examples/hello/app.js examples/hello/app.css web/ok.css web/ok.js; do
+for f in examples/hello/index.html examples/hello/app.js examples/hello/app.css web/ok.css web/ok.js \
+         web/live.js web/live.css; do  # live.* ship in the SDK but are not embedded in hello
   echo "/* $f */" > "$P/$f"
 done
 echo "// web test (run by fake node)" > "$P/tests/test_web.mjs"
 echo "// compare test (run by fake node)" > "$P/tests/test_compare.mjs"
+echo "// live test (run by fake node)" > "$P/tests/test_live.mjs"
 cat > "$P/tests/test_hello.sh" <<'EOF'
 #!/bin/sh
 "${CURL:?CURL not exported}" --version >/dev/null || exit 1
@@ -139,6 +142,25 @@ grep -q 'changed(1): web/ok.css' "$OUT" && ok "plan names the changed file" || b
 mk check; expect "web edit: runs web+http+sdk, not unit" 0 "http sdk web"
 newer build/assets.h && newer build/hello && ! newer build/libokcore.a &&
   ok "web edit regenerated assets.h + hello, left libokcore.a" || bad "web edit rebuild set"
+
+mark; : > "$NLOG"; echo "/* edit */" >> "$P/web/live.js"
+check_plan "non-embedded UI edit (web/live.js) plans web+sdk only" "web sdk" "unit http selftest"
+mk check; expect "live.js edit: web+sdk, no C unit/http tests" 0 "sdk web"
+! newer build/assets.h && ! newer build/hello && ! newer build/libokcore.a &&
+  ok "live.js edit rebuilt no C artifacts" || bad "live.js edit rebuild set"
+grep -qx -- '--test tests/test_live.mjs' "$NLOG" && grep -qx 'tests/test_web.mjs' "$NLOG" &&
+  grep -qx -- '--test tests/test_compare.mjs' "$NLOG" && ok "web suite runs test_web, test_compare and test_live" ||
+  { cp "$NLOG" "$OUT"; bad "web suite node invocations"; }
+cmp -s "$P/web/live.js" "$P/build/sdk/web/live.js" && ok "sdk suite restaged the edited live.js" || bad "live.js in sdk"
+echo "/* edit */" >> "$P/web/live.css"
+check_plan "web/live.css edit plans web+sdk only" "web sdk" "unit http selftest"
+mk check; expect "live.css edit: web+sdk" 0 "sdk web"
+echo "// edit" >> "$P/tests/test_live.mjs"
+check_plan "test_live.mjs edit plans web only" "web" "unit http sdk selftest"
+mk check; expect "test_live.mjs edit runs web only" 0 "web"
+echo "/* edit */" >> "$P/include/ok/jobs.h"
+check_plan "jobs.h edit plans unit+http+sdk" "unit http sdk" "web selftest"
+mk check; expect "jobs.h edit runs C suites" 0 "http sdk unit"
 
 tick; echo "/* edit */" >> "$P/examples/hello/main.c"
 mk check; expect "example main.c edit: only integration suites" 0 "http sdk"
@@ -218,6 +240,11 @@ mk check; [ $rc != 0 ] && [ "$(status ok-check: web)" = INCOMPLETE ] && grep -q 
   ok "missing web test file is INCOMPLETE and fails, not PASS" || bad "missing test file"
 mv "$work/test_web.mjs" "$P/tests/"
 mk check; expect "restored test file runs web" 0 "web"
+mv "$P/tests/test_live.mjs" "$work/"
+mk check; [ $rc != 0 ] && [ "$(status ok-check: web)" = INCOMPLETE ] && grep -q 'missing tests/test_live.mjs' "$OUT" &&
+  ok "missing test_live.mjs is INCOMPLETE and fails" || bad "missing test_live.mjs"
+mv "$work/test_live.mjs" "$P/tests/"
+mk check; expect "restored test_live.mjs runs web" 0 "web"
 
 cp "$P/tools/check.sh" "$work/check.sh.orig"; echo "# edit" >> "$P/tools/check.sh"
 check_plan "tool script edit plans every suite" "$ALL" ""
@@ -265,9 +292,13 @@ mk run; [ $rc = 0 ] && grep -q 'http://127.0.0.1:8080/' "$OUT" && ok "make run s
 # --- SDK -----------------------------------------------------------------------
 mk sdk; S=$P/build/sdk
 has_all() { for f in "$@"; do [ -f "$S/$f" ] || { echo "     missing $f"; return 1; }; done; }
+listed() { d=$1; shift; for f in "$@"; do grep -q "  $f\$" "$d/SHA256SUMS" || { echo "     unlisted $f"; return 1; }; done; }
+same() { a=$1 b=$2; shift 2; for f in "$@"; do cmp -s "$a/$f" "$b/$f" || { echo "     differs $f"; return 1; }; done; }
 [ $rc = 0 ] && [ "$(cat "$S/VERSION")" = 0.1.0 ] && has_all include/ok/ok.h lib/libokcore.a bin/ok-embed bin/ok-sdk bin/ok-compare.mjs \
-  web/ok.css web/ok.js examples/hello/main.c examples/hello/index.html LICENSE SHA256SUMS Makefile README.md &&
-  ok "make sdk stages the 0.1.0 layout" || bad "sdk layout"
+  web/ok.css web/ok.js examples/hello/main.c examples/hello/index.html LICENSE SHA256SUMS Makefile README.md \
+  include/ok/jobs.h web/live.js web/live.css &&
+  listed "$S" include/ok/jobs.h web/live.js web/live.css &&
+  ok "make sdk stages the SDK layout incl. jobs.h, live.js, live.css in SHA256SUMS" || bad "sdk layout"
 grep -rlF "$P" "$S" >/dev/null && bad "SDK embeds the absolute build path" || ok "SDK has no absolute build paths"
 mk sdk VERSION=9.9.9; [ $rc != 0 ] && grep -q 'does not match OK_VERSION 0.1.0' "$OUT" && [ "$(cat "$S/VERSION")" = 0.1.0 ] &&
   ok "VERSION override that mismatches ok.h is rejected" || bad "VERSION mismatch"
@@ -277,6 +308,14 @@ cp -p "$work/ok.h.orig" "$P/include/ok/ok.h"; mk sdk
 C=$work/consumer/okcore-sdk
 mk -C "$S" fetch DEST=rel; [ $rc != 0 ] && [ ! -e "$S/rel" ] && ok "make fetch rejects a relative DEST" || bad "relative DEST"
 mk -C "$S" fetch DEST="$C"; [ $rc = 0 ] && ok "make -C build/sdk fetch copies + verifies" || bad "fetch"
+same "$P" "$C" include/ok/jobs.h web/live.js web/live.css &&
+  ok "fetched SDK has identical jobs.h, live.js, live.css" || bad "fetch required files"
+# An SDK whose manifest consistently omits a required file must not verify or fetch.
+R=$work/req-sdk; cp -R "$S" "$R"; rm "$R/web/live.js"; grep -v '  web/live.js$' "$S/SHA256SUMS" > "$R/SHA256SUMS"
+! sh "$R/bin/ok-sdk" verify "$R" > "$OUT" 2>&1 && grep -q 'required: web/live.js' "$OUT" &&
+  ! sh "$R/bin/ok-sdk" fetch "$R" "$work/req-copy" >> "$OUT" 2>&1 && [ ! -e "$work/req-copy" ] &&
+  ok "verify/fetch reject an SDK lacking web/live.js even with a consistent manifest" || bad "required file check"
+rm -rf "$R"
 mv "$P" "$work/moved"   # the original tree is gone: SDK must stand alone
 (cd "$C" && $M --no-print-directory && build/hello) > "$OUT" 2>&1 && grep -q 'http://127.0.0.1' "$OUT" &&
   ok "copied SDK builds and runs hello with only SDK files" || bad "standalone SDK build"

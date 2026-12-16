@@ -3,7 +3,8 @@
 # bin/ok-sdk for integrity checks and offline copies.
 #   sh tools/sdk.sh stage OUT VERSION  (repo root, via `make sdk`); VERSION must
 #                                      equal OK_VERSION in include/ok/ok.h
-#   sh bin/ok-sdk verify [DIR]         DIR/SHA256SUMS must list exactly DIR's files
+#   sh bin/ok-sdk verify [DIR]         DIR/SHA256SUMS must list exactly DIR's files,
+#                                      including every REQUIRED file below
 #   sh bin/ok-sdk fetch SRC DEST       copy a local SDK dir (offline) and verify it;
 #                                      never overwrites DEST
 set -eu
@@ -14,6 +15,10 @@ elif command -v sha256 >/dev/null 2>&1; then HASH="sha256 -r"
 else echo "ok-sdk: need sha256sum, shasum or sha256" >&2; exit 2; fi
 
 die() { echo "ok-sdk: $*" >&2; exit 1; }
+
+# Files every SDK must contain (verify, and so stage and fetch, enforce this).
+REQUIRED="VERSION HOST LICENSE Makefile README.md bin/ok-embed bin/ok-sdk lib/libokcore.a
+  include/ok/ok.h include/ok/jobs.h web/ok.css web/ok.js web/live.js web/live.css"
 
 sums() { # dir out -> "hash  path" for every file except SHA256SUMS and build/
   # Fails (instead of silently omitting) on unreadable or non-regular files.
@@ -28,6 +33,9 @@ verify() {
   d=${1:-.}
   [ -f "$d/SHA256SUMS" ] || die "$d: missing SHA256SUMS"
   [ -f "$d/VERSION" ] || die "$d: missing VERSION"
+  lost=$(awk -v req="$REQUIRED" 'BEGIN { n = split(req, r, /[ \n]+/) } { have[$2] = 1 }
+    END { for (i = 1; i <= n; i++) if (r[i] != "" && !(r[i] in have)) print "  required: " r[i] }' "$d/SHA256SUMS")
+  [ -z "$lost" ] || { printf '%s\n' "$lost" >&2; die "$d: SHA256SUMS lacks required SDK files"; }
   vt=$(mktemp "${TMPDIR:-/tmp}/oksdk.XXXXXX")
   sums "$d" "$vt" || { rm -f "$vt" "$vt.raw"; die "$d: cannot hash files"; }
   if cmp -s "$vt" "$d/SHA256SUMS"; then rm -f "$vt"; echo "ok-sdk: $d verified (version $(cat "$d/VERSION"))"; return 0; fi
@@ -151,8 +159,9 @@ Your own app: compile with
 \`-std=c11 -D_POSIX_C_SOURCE=200809L -I<sdk>/include\` and link \`<sdk>/lib/libokcore.a\`.
 Embed web assets with \`<sdk>/bin/ok-embed /path=file ... > assets.h\`.
 
-Layout: include/ok/*.h, lib/libokcore.a, bin/ok-embed, bin/ok-sdk, web/,
-examples/hello/, Makefile, LICENSE, VERSION, HOST, SHA256SUMS.
+Layout: include/ok/*.h (ok.h, jobs.h), lib/libokcore.a, bin/ok-embed, bin/ok-sdk,
+bin/ok-compare.mjs, web/ (ok.css, ok.js; opt-in live.js, live.css), examples/hello/,
+Makefile, LICENSE, VERSION, HOST, SHA256SUMS.
 EOF
 }
 
