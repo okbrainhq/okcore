@@ -17,7 +17,7 @@ npass=0 nfail=0
 
 # --- stub project -------------------------------------------------------------
 mkdir -p "$P/tools" "$P/src" "$P/include/ok" "$P/tests" "$P/web" "$P/examples/hello" "$work/bin"
-cp "$repo/Makefile" "$P/" && cp "$repo/tools/check.sh" "$repo/tools/sdk.sh" "$P/tools/" || exit 2
+cp "$repo/Makefile" "$P/" && cp "$repo/tools/check.sh" "$repo/tools/sdk.sh" "$repo/tools/ok-compare.mjs" "$P/tools/" || exit 2
 echo "stub license" > "$P/LICENSE"
 printf '#!/bin/sh\n[ "$1" = --version ] && { echo v0-fake; exit 0; }\necho web >> "$OKFX_LOG"\n' > "$work/bin/node"
 printf '#!/bin/sh\necho "curl 0-fake"\n' > "$work/bin/curl"
@@ -63,6 +63,7 @@ for f in examples/hello/index.html examples/hello/app.js examples/hello/app.css 
   echo "/* $f */" > "$P/$f"
 done
 echo "// web test (run by fake node)" > "$P/tests/test_web.mjs"
+echo "// compare test (run by fake node)" > "$P/tests/test_compare.mjs"
 cat > "$P/tests/test_hello.sh" <<'EOF'
 #!/bin/sh
 "${CURL:?CURL not exported}" --version >/dev/null || exit 1
@@ -225,6 +226,9 @@ check_plan "reverted tool edit matches last pass again" "" "$ALL"
 mark; echo "/* edit */" >> "$P/tools/embed.c"
 mk check; expect "embed tool edit runs http+sdk" 0 "http sdk"
 newer build/ok-embed && newer build/hello && ok "embed edit rebuilt ok-embed and hello" || bad "embed rebuild"
+echo "// edit" >> "$P/tools/ok-compare.mjs"
+check_plan "ok-compare edit plans web+sdk" "web sdk" "unit http selftest"
+mk check; expect "ok-compare edit runs web+sdk, not unit" 0 "sdk web"
 
 cp "$work/bin/curl" "$work/bin/curl2"
 MKENV="CURL=$work/bin/curl2"; check_plan "same curl at another path plans http+sdk" "http sdk" "unit web selftest"; MKENV=
@@ -261,7 +265,7 @@ mk run; [ $rc = 0 ] && grep -q 'http://127.0.0.1:8080/' "$OUT" && ok "make run s
 # --- SDK -----------------------------------------------------------------------
 mk sdk; S=$P/build/sdk
 has_all() { for f in "$@"; do [ -f "$S/$f" ] || { echo "     missing $f"; return 1; }; done; }
-[ $rc = 0 ] && [ "$(cat "$S/VERSION")" = 0.1.0 ] && has_all include/ok/ok.h lib/libokcore.a bin/ok-embed bin/ok-sdk \
+[ $rc = 0 ] && [ "$(cat "$S/VERSION")" = 0.1.0 ] && has_all include/ok/ok.h lib/libokcore.a bin/ok-embed bin/ok-sdk bin/ok-compare.mjs \
   web/ok.css web/ok.js examples/hello/main.c examples/hello/index.html LICENSE SHA256SUMS Makefile README.md &&
   ok "make sdk stages the 0.1.0 layout" || bad "sdk layout"
 grep -rlF "$P" "$S" >/dev/null && bad "SDK embeds the absolute build path" || ok "SDK has no absolute build paths"

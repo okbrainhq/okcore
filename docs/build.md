@@ -56,9 +56,9 @@ Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 | Suite | Runs | Inputs (besides `Makefile`, `tools/check.sh`, unknown files) | Environment |
 | --- | --- | --- | --- |
 | `unit` | every `build/test_*` built from `tests/test_*.c` | `src/`, `include/`, `tests/*.c`, `tests/*.h` | build config, OS |
-| `web` | `node tests/test_web.mjs` | `web/`, non-C files in `examples/hello/`, `tests/*.mjs`, `tests/*.js`, `tests/web/` | `node --version`, OS |
+| `web` | `node tests/test_web.mjs` and `node --test tests/test_compare.mjs` | `web/`, non-C files in `examples/hello/`, `tests/*.mjs`, `tests/*.js`, `tests/web/`, `tools/ok-compare.mjs` | `node --version`, OS |
 | `http` | `sh tests/test_hello.sh build/hello` | `src/`, `include/`, `web/`, `examples/hello/`, `tools/embed.c`, `tests/test_hello.sh` | build config, OS, `curl --version` |
-| `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths | as `http` plus `examples/`, `tools/sdk.sh`, `LICENSE` | as `http` |
+| `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths | as `http` plus `examples/`, `tools/ok-compare.mjs`, `tools/sdk.sh`, `LICENSE` | as `http` |
 | `selftest` | `sh tests/test_check.sh` | `tests/test_check.sh`, `tools/sdk.sh` | build config, OS |
 
 `env:curl` / `env:node` are the resolved tool path plus its `--version` line, so
@@ -71,7 +71,8 @@ Ignored (never trigger tests): `docs/`, top-level `*.md`, `.gitignore`,
 Any other file not matched above is **unknown** and conservatively affects every suite.
 
 So: a web-only edit runs `web`, `http`, `sdk` (not `unit`), and rebuilds
-`assets.h`/`hello` but not the library; editing `examples/hello/main.c` runs only
+`assets.h`/`hello` but not the library; editing `tools/ok-compare.mjs` runs only
+`web` and `sdk` (never `unit`); editing `examples/hello/main.c` runs only
 `http` and `sdk`; editing `src/` runs `unit`, `http`, `sdk`; no change runs nothing.
 
 ### `make check-plan` / `make check` / `make test`
@@ -153,7 +154,7 @@ old-mtime edits, the `HOST` check, `make clean`, and `make -j8 check`. The fixtu
 `make sdk` builds the library, `ok-embed` and `assets.h`, then stages `build/sdk/`:
 
 ```
-include/ok/*.h  lib/libokcore.a  bin/ok-embed  bin/ok-sdk
+include/ok/*.h  lib/libokcore.a  bin/ok-embed  bin/ok-sdk  bin/ok-compare.mjs
 web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION  HOST  SHA256SUMS
 ```
 
