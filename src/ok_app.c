@@ -604,7 +604,8 @@ static int stream_moving(const ok_app *app, conn *c, long long now)
 }
 
 /* An anonymous regular file for a request body: O_TMPFILE (never linked)
- * in $TMPDIR, /var/tmp or /tmp, else a mkstemp file unlinked at once. */
+ * in $TMPDIR, /var/tmp or /tmp, else a mkstemp file unlinked at once (-1 if
+ * that unlink fails: the request is refused rather than spooled to a name). */
 static int spool_open(const ok_app *app)
 {
     const char *dirs[3] = { app->spool_dir, "/var/tmp", "/tmp" };
@@ -627,7 +628,14 @@ static int spool_open(const ok_app *app)
         }
 #endif
         if (fd >= 0) {
-            unlink(path);
+            /* Fail closed: a name we could not remove would keep the body
+             * reachable after the request, so nothing is written to it. */
+            if (unlink(path) != 0) {
+                int e = errno;
+                close(fd);
+                errno = e;
+                return -1;
+            }
             return fd;
         }
         if (errno == EMFILE || errno == ENFILE) return -1;
@@ -733,6 +741,12 @@ static int run_write(ok_app *app, conn *c, size_t slot, long long now)
 {
     ok_request *req = &c->req;
     int rc;
+    /* Last bound before dispatch: a body that completed at or after its
+     * upload deadline (fresh clock, not the batch's) is 408, never run. */
+    if (c->state == C_BODY && now_ms() >= c->deadline) {
+        reply_error(app, c, 408, 0, now);
+        return 0;
+    }
     c->stream = 0;
     req->body_size = (size_t)c->btotal;
     req->body_fd = -1;
@@ -809,13 +823,24 @@ static int start_write(ok_app *app, conn *c, size_t slot, size_t head_len, long 
     return 0;
 }
 
-/* C_BODY readable. Returns 1 if the write handler ran on this thread. */
-static int on_body(ok_app *app, conn *c, size_t slot, long long now)
+/* C_BODY readable. Returns 1 if the write handler ran on this thread.
+ * The clock is read before every recv: an inline handler earlier in the
+ * batch may have run past this upload's deadline, and bytes read after it
+ * must neither extend the window nor reach the handler (408). Progress is
+ * credited at that same reading, so a slow client that is on time keeps its
+ * window. */
+static int on_body(ok_app *app, conn *c, size_t slot)
 {
     size_t burst = 0;
     while (burst < WRITE_BURST) { /* fairness: like writes, at most this per event */
-        ssize_t n = recv(c->fd, c->out, sizeof c->out, 0);
+        long long now = now_ms();
+        ssize_t n;
         int st;
+        if (now >= c->deadline) {
+            reply_error(app, c, 408, 0, now); /* too slow: the handler never runs */
+            return 0;
+        }
+        n = recv(c->fd, c->out, sizeof c->out, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) c->state = 0;
@@ -920,10 +945,20 @@ static void end_response(ok_app *app, conn *c, int stopping)
     c->deadline = now_ms() + (app->cfg.timeout_ms < LINGER_MS ? app->cfg.timeout_ms : LINGER_MS);
 }
 
-/* Sends at most WRITE_BURST bytes, and nothing at or after the connection's
- * deadline or (stopping) the drain end: the clock is read before every send,
- * so time spent elsewhere in the batch cannot stretch either bound. File
- * replies refill out[] from their fd and earn fresh deadlines by progress. */
+/* Too late to touch this reply: its deadline passed without stream progress,
+ * or (stopping) the drain ended. Reads the clock itself. */
+static int write_late(const ok_app *app, conn *c, int stopping, long long drain_until, long long *now)
+{
+    long long t = now_ms();
+    *now = t;
+    return (t >= c->deadline && !stream_moving(app, c, t)) || (stopping && t >= drain_until);
+}
+
+/* Sends at most WRITE_BURST bytes, and neither sends nor reads file data at
+ * or after the connection's deadline or (stopping) the drain end: the clock
+ * is read right before every send and every pread, so time spent elsewhere
+ * in the batch cannot stretch either bound. File replies refill out[] from
+ * their fd only when a send may follow, and earn fresh deadlines by progress. */
 static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
 {
     size_t burst = 0;
@@ -932,12 +967,21 @@ static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
         size_t left;
         ssize_t n;
         long long t;
+        int file = 0;
         if (c->out_off < c->out_len) p = c->out + c->out_off, left = c->out_len - c->out_off;
         else if (c->body_off < c->body_len)
             p = (const char *)c->body + c->body_off, left = c->body_len - c->body_off;
-        else if (c->ffd >= 0 && c->fleft > 0) {
+        else if (c->ffd >= 0 && c->fleft > 0) p = NULL, left = 0, file = 1;
+        else break;
+        if (burst >= WRITE_BURST) return; /* rest on the next POLLOUT */
+        if (write_late(app, c, stopping, drain_until, &t)) {
+            c->state = 0; /* too late: cut off, nothing more read or sent */
+            return;
+        }
+        if (file) {
             /* Next file chunk into out[] (the head is gone by now). pread:
-             * the app's own offset on its fd is never touched. */
+             * the app's own offset on its fd is never touched. The loop
+             * comes back here and re-checks the clock before sending it. */
             size_t want = c->fleft < (long long)sizeof c->out ? (size_t)c->fleft : sizeof c->out;
             ssize_t r = pread(c->ffd, c->out, want, (off_t)c->foff);
             if (r < 0 && errno == EINTR) continue;
@@ -950,12 +994,6 @@ static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
             c->foff += r;
             c->fleft -= r;
             continue;
-        } else break;
-        if (burst >= WRITE_BURST) return; /* rest on the next POLLOUT */
-        t = now_ms();
-        if ((t >= c->deadline && !stream_moving(app, c, t)) || (stopping && t >= drain_until)) {
-            c->state = 0; /* too late: cut off */
-            return;
         }
         if (left > WRITE_BURST - burst) left = WRITE_BURST - burst;
         n = send(c->fd, p, left, SEND_FLAGS);
@@ -1329,7 +1367,7 @@ int ok_app_run(ok_app *app)
                 /* A handler may have called ok_app_stop: honour it before
                  * reading any further connection of this batch. (Inline
                  * handlers only: with workers, reads never run one.) */
-                int ran = c->state == C_READ ? on_read(app, c, i, now_ms()) : on_body(app, c, i, now_ms());
+                int ran = c->state == C_READ ? on_read(app, c, i, now_ms()) : on_body(app, c, i);
                 if (ran && c->state == C_SSE) c->deadline = now_ms() + app->cfg.timeout_ms;
                 if (ran && c->state == C_WRITE) c->deadline = now_ms() + app->cfg.timeout_ms;
                 if (ran && !stopping && wake_drain(app)) {
