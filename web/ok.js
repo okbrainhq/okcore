@@ -257,10 +257,7 @@ export function createClient({
     const link = createAbortLink(options.signal, timeoutMs);
     init.signal = link.signal;
 
-    let response;
-    try {
-      response = await fetchFn(url, init);
-    } catch (cause) {
+    function failTransport(cause, status, fallbackMessage) {
       const durationMs = Math.max(0, Math.round(nowMs() - started));
       const isTimeout = link.didTimeout();
       const isAbort = !isTimeout && (link.signal.aborted || cause?.name === "AbortError");
@@ -269,34 +266,36 @@ export function createClient({
         ? `Request timed out after ${timeoutMs} ms`
         : isAbort
           ? "Request cancelled"
-          : "Unable to reach server";
+          : fallbackMessage;
 
-      const err = new OkHttpError({ kind, message, status: null, url, method, durationMs, cause });
+      const err = new OkHttpError({ kind, message, status, url, method, durationMs, cause });
       link.cleanup();
-      emitExchange({ id, ok: false, kind, status: null, method, url, durationMs, error: message, data: null });
+      emitExchange({ id, ok: false, kind, status, method, url, durationMs, error: message, data: null });
       throw err;
+    }
+
+    let response;
+    try {
+      response = await fetchFn(url, init);
+    } catch (cause) {
+      failTransport(cause, null, "Unable to reach server");
+    }
+
+    if (link.signal.aborted) {
+      failTransport(link.signal.reason, null, "Request cancelled");
     }
 
     let rawText = "";
     try {
       rawText = await response.text();
     } catch (cause) {
-      const durationMs = Math.max(0, Math.round(nowMs() - started));
-      const isTimeout = link.didTimeout();
-      const isAbort = !isTimeout && (link.signal.aborted || cause?.name === "AbortError");
-      const kind = isTimeout ? "timeout" : isAbort ? "abort" : "network";
-      const message = isTimeout
-        ? `Request timed out after ${timeoutMs} ms`
-        : isAbort
-          ? "Request cancelled"
-          : "Failed to read response body";
-
-      const err = new OkHttpError({ kind, message, status: response.status, url, method, durationMs, cause });
-      link.cleanup();
-      emitExchange({ id, ok: false, kind, status: response.status, method, url, durationMs, error: message, data: null });
-      throw err;
+      failTransport(cause, response.status, "Failed to read response body");
     } finally {
       link.cleanup();
+    }
+
+    if (link.signal.aborted) {
+      failTransport(link.signal.reason, response.status, "Request cancelled");
     }
 
     const durationMs = Math.max(0, Math.round(nowMs() - started));
@@ -529,10 +528,22 @@ export function bindForm(
 ) {
   const latest = createLatest();
   let busy = false;
+  let destroyed = false;
+
+  function abort() {
+    latest.abort();
+    if (busy) {
+      busy = false;
+      onBusyChange?.(false);
+    }
+  }
 
   async function run(event = null) {
     if (event && typeof event.preventDefault === "function") {
       event.preventDefault();
+    }
+    if (destroyed) {
+      return undefined;
     }
     if (!cancelPrevious && busy) {
       return undefined;
@@ -544,6 +555,10 @@ export function bindForm(
     const handle = latest.next();
     busy = true;
     onBusyChange?.(true);
+
+    if (destroyed || !handle.isCurrent()) {
+      return undefined;
+    }
 
     try {
       return await onSubmit({
@@ -568,16 +583,11 @@ export function bindForm(
 
   return {
     submit: () => run(null),
-    abort: () => {
-      latest.abort();
-      if (busy) {
-        busy = false;
-        onBusyChange?.(false);
-      }
-    },
+    abort,
     destroy() {
-      latest.abort();
+      destroyed = true;
       form.removeEventListener("submit", listener);
+      abort();
     },
   };
 }
