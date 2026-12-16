@@ -477,6 +477,151 @@ test("web/ok.js: createClient supports AbortSignal cancellation and timeoutMs", 
   );
 });
 
+test("web/ok.js: createClient treats late fetch or body completion after abort as abort without emitting ok exchange", async () => {
+  const exchanges = [];
+  let resolveFetch;
+  const lateFetch = () =>
+    new Promise((resolve) => {
+      resolveFetch = resolve;
+    });
+
+  const client1 = ok.createClient({
+    fetch: lateFetch,
+    onExchange: (rec) => exchanges.push(rec),
+  });
+
+  const ac1 = new AbortController();
+  const req1 = client1.get("./api/hello", { signal: ac1.signal });
+  ac1.abort();
+  resolveFetch(jsonResponse({ message: "stale" }));
+
+  await assert.rejects(
+    () => req1,
+    (err) => err instanceof ok.OkHttpError && err.isAbort() && err.kind === "abort",
+  );
+  assert.equal(exchanges.length, 1);
+  assert.equal(exchanges[0].kind, "abort");
+  assert.equal(exchanges[0].ok, false);
+  assert.equal(exchanges[0].data, null);
+
+  // Also guard late response.text() completion after abort
+  let resolveText;
+  const lateBodyFetch = async () => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    text: () =>
+      new Promise((resolve) => {
+        resolveText = resolve;
+      }),
+  });
+
+  const client2 = ok.createClient({
+    fetch: lateBodyFetch,
+    onExchange: (rec) => exchanges.push(rec),
+  });
+
+  const ac2 = new AbortController();
+  const req2 = client2.get("./api/hello", { signal: ac2.signal });
+  await new Promise((r) => setTimeout(r, 0));
+  ac2.abort();
+  resolveText(JSON.stringify({ message: "stale-body" }));
+
+  await assert.rejects(
+    () => req2,
+    (err) => err instanceof ok.OkHttpError && err.isAbort() && err.kind === "abort",
+  );
+  assert.equal(exchanges.length, 2);
+  assert.equal(exchanges[1].kind, "abort");
+  assert.equal(exchanges[1].ok, false);
+  assert.equal(exchanges[1].data, null);
+});
+
+test("web/ok.js: bindForm.destroy resets busy state during pending submit, ignores late completion, and allows clean remount", async () => {
+  const form = new MockElement("form");
+  const submitBtn = new MockElement("button");
+  submitBtn.textContent = "Greet";
+
+  const busyHistory = [];
+  let submitCount = 0;
+  let capturedSignal = null;
+  let capturedIsCurrent = null;
+  let resolveSubmit = null;
+
+  const binding1 = ok.bindForm(form, {
+    onBusyChange(busy) {
+      busyHistory.push(busy);
+      ok.setButtonState(submitBtn, { loading: busy, label: "Greet", loadingLabel: "Sending…" });
+    },
+    onSubmit({ signal, isCurrent }) {
+      submitCount += 1;
+      capturedSignal = signal;
+      capturedIsCurrent = isCurrent;
+      return new Promise((resolve) => {
+        resolveSubmit = resolve;
+      });
+    },
+  });
+
+  const submitEv = form.dispatchEvent("submit");
+  assert.equal(submitEv.defaultPrevented, true);
+  assert.equal(submitCount, 1);
+  assert.deepEqual(busyHistory, [true]);
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(submitBtn.getAttribute("aria-busy"), "true");
+  assert.equal(submitBtn.getAttribute("data-ok-state"), "loading");
+  assert.equal(submitBtn.textContent, "Sending…");
+
+  // Destroy during pending submit must abort, detach listener, and reset busy/button state immediately
+  binding1.destroy();
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(capturedIsCurrent(), false);
+  assert.deepEqual(busyHistory, [true, false]);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.getAttribute("aria-disabled"), null);
+  assert.equal(submitBtn.getAttribute("aria-busy"), null);
+  assert.equal(submitBtn.getAttribute("data-ok-state"), null);
+  assert.equal(submitBtn.textContent, "Greet");
+
+  // Repeated destroy and post-destroy submit/dispatch must be no-ops
+  binding1.destroy();
+  await binding1.submit();
+  form.dispatchEvent("submit");
+  assert.equal(submitCount, 1);
+  assert.deepEqual(busyHistory, [true, false]);
+
+  // Late completion of the destroyed submit must not re-fire onBusyChange
+  resolveSubmit("late-result");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(busyHistory, [true, false]);
+  assert.equal(capturedIsCurrent(), false);
+
+  // Remounting a new binding on the same form works cleanly
+  const remountBusy = [];
+  let remountCount = 0;
+  const binding2 = ok.bindForm(form, {
+    onBusyChange(busy) {
+      remountBusy.push(busy);
+      ok.setButtonState(submitBtn, { loading: busy, label: "Greet", loadingLabel: "Sending…" });
+    },
+    async onSubmit() {
+      remountCount += 1;
+      return "ok";
+    },
+  });
+
+  form.dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(submitCount, 1);
+  assert.equal(remountCount, 1);
+  assert.deepEqual(remountBusy, [true, false]);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.textContent, "Greet");
+
+  binding2.destroy();
+});
+
 test("web/ok.js: accessible status, button, field error, theme, and form helpers", async () => {
   // Status helper
   const statusEl = new MockElement("p");
@@ -741,6 +886,85 @@ test("Hello demo: visible theme switch toggles between OK and Studio themes and 
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(dom2.inspectUrl.textContent, "GET ./api/status");
   assert.deepEqual(JSON.parse(dom2.inspectBody.textContent), { ok: true, version: "0.1.0" });
+
+  app2.destroy();
+});
+
+test("Hello demo: destroy during pending submit restores button state and remount ignores late completion including inspector", async () => {
+  const dom = createMockHelloDom();
+  const storage = createMemoryStorage();
+
+  const firstRequests = [];
+  let resolveFirstFetch = null;
+  // Intentionally ignores AbortSignal to test late completion after destroy + remount
+  const firstFetch = (url, init = {}) =>
+    new Promise((resolve) => {
+      firstRequests.push({ url, signal: init.signal });
+      resolveFirstFetch = resolve;
+    });
+
+  const app1 = hello.mountHelloApp({ root: dom.root, fetch: firstFetch, storage, autoLoad: false });
+
+  dom.input.value = "First";
+  const firstRun = app1.greet();
+  assert.equal(firstRequests.length, 1);
+  assert.equal(dom.submitBtn.disabled, true);
+  assert.equal(dom.submitBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(dom.submitBtn.getAttribute("aria-busy"), "true");
+  assert.equal(dom.submitBtn.getAttribute("data-ok-state"), "loading");
+  assert.equal(dom.submitBtn.textContent, "Sending…");
+
+  // Teardown while submit is still pending must restore button state immediately
+  app1.destroy();
+  assert.equal(firstRequests[0].signal.aborted, true);
+  assert.equal(dom.submitBtn.disabled, false);
+  assert.equal(dom.submitBtn.getAttribute("aria-disabled"), null);
+  assert.equal(dom.submitBtn.getAttribute("aria-busy"), null);
+  assert.equal(dom.submitBtn.getAttribute("data-ok-state"), null);
+  assert.equal(dom.submitBtn.textContent, "Greet");
+
+  // Unmounted form submit must not invoke destroyed handler
+  dom.form.dispatchEvent("submit");
+  assert.equal(firstRequests.length, 1);
+
+  // Remount onto the same DOM and complete a new submit via form submission
+  const { fetchMock: secondFetch, requests: secondRequests } = createContractBackendMock();
+  const app2 = hello.mountHelloApp({ root: dom.root, fetch: secondFetch, storage, autoLoad: false });
+
+  dom.input.value = "Second";
+  dom.form.dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(firstRequests.length, 1);
+  assert.equal(secondRequests.length, 1);
+  assert.equal(dom.outputEl.textContent, "Hello, Second!");
+  assert.equal(dom.resultBox.getAttribute("data-ok-tone"), "ok");
+  assert.equal(dom.submitBtn.disabled, false);
+  assert.equal(dom.submitBtn.textContent, "Greet");
+  assert.equal(dom.inspectUrl.textContent, "GET ./api/hello?name=Second");
+  assert.equal(dom.inspectStatus.getAttribute("data-ok-tone"), "ok");
+  assert.deepEqual(JSON.parse(dom.inspectBody.textContent), {
+    message: "Hello, Second!",
+    version: "0.1.0",
+  });
+
+  // Late completion of destroyed app1's fetch must not overwrite output, button, or inspector
+  resolveFirstFetch(jsonResponse({ message: "Hello, First!", version: "0.1.0" }));
+  await firstRun;
+
+  assert.equal(dom.outputEl.textContent, "Hello, Second!");
+  assert.equal(dom.resultBox.getAttribute("data-ok-tone"), "ok");
+  assert.equal(dom.submitBtn.disabled, false);
+  assert.equal(dom.submitBtn.getAttribute("aria-busy"), null);
+  assert.equal(dom.submitBtn.getAttribute("data-ok-state"), null);
+  assert.equal(dom.submitBtn.textContent, "Greet");
+  assert.equal(dom.inspectUrl.textContent, "GET ./api/hello?name=Second");
+  assert.match(dom.inspectSummary.textContent, /^GET \.\/api\/hello\?name=Second/);
+  assert.equal(dom.inspectStatus.getAttribute("data-ok-tone"), "ok");
+  assert.deepEqual(JSON.parse(dom.inspectBody.textContent), {
+    message: "Hello, Second!",
+    version: "0.1.0",
+  });
 
   app2.destroy();
 });
