@@ -2,7 +2,8 @@
  *
  * Scope: GET/HEAD on 127.0.0.1 only, one request per connection, no TLS,
  * no request bodies, no writes. See docs/host.md for the full contract.
- * Requires C11 + POSIX.1-2008; links against libc only.
+ * Requires C11 + POSIX.1-2008 with POSIX threads: compile and link with
+ * -pthread (libc only on glibc >= 2.34 and musl; no other libraries).
  */
 #ifndef OK_OK_H
 #define OK_OK_H
@@ -13,16 +14,19 @@
 extern "C" {
 #endif
 
-#define OK_VERSION "0.1.0"
+#define OK_VERSION "0.2.0"
 #define OK_VERSION_MAJOR 0
-#define OK_VERSION_MINOR 1
+#define OK_VERSION_MINOR 2
 #define OK_VERSION_PATCH 0
 
 /* Fixed limits (bytes unless noted). */
 #define OK_MAX_REQUEST 8192        /* request line + headers -> 431/414 */
 #define OK_MAX_TARGET 2048         /* request-target -> 414 */
 #define OK_MAX_HEADERS 64          /* header lines -> 431 */
-#define OK_MAX_BODY 16384          /* dynamic (handler) response body */
+#define OK_MAX_BODY 16384          /* JSON bodies; ok_res_bytes is stored inline up to this */
+#define OK_MAX_BYTES 2097152       /* ok_res_bytes body (2 MiB); above OK_MAX_BODY: heap */
+#define OK_MAX_REPLY_MEMORY 16777216 /* all heap bodies held by one app at once (16 MiB) */
+#define OK_MAX_WORKERS 16          /* ok_config.workers upper bound */
 #define OK_DEFAULT_MAX_CLIENTS 32  /* concurrent connections; more get 503 */
 #define OK_DEFAULT_TIMEOUT_MS 5000 /* per phase: read request, write reply */
 
@@ -48,8 +52,12 @@ typedef struct ok_request ok_request;   /* valid only during the handler */
 typedef struct ok_response ok_response; /* valid only during the handler */
 
 /* Return 0 after setting a response. A non-zero return, or returning without
- * setting a response, makes the host send 500 {"error":"internal error"}.
- * HEAD requests run the same handler; the body is dropped automatically. */
+ * setting a response, makes the host send 500 {"error":"internal error"}
+ * (503 {"error":"busy"} if a setter failed with ENOBUFS/ENOMEM).
+ * HEAD requests run the same handler; the body is dropped automatically.
+ * With ok_config.workers == 0 handlers run on the poll thread and must not
+ * block; with workers > 0 they run concurrently on worker threads and may
+ * block, but must bound their own run time (see docs/host.md). */
 typedef int (*ok_handler)(const ok_request *req, ok_response *res, void *user);
 
 /* Exact, case-sensitive match on the raw (undecoded) path. Routes win over
@@ -113,9 +121,13 @@ size_t ok_json_escape(char *dst, size_t cap, const char *src, size_t len);
 int ok_json_write(char *dst, size_t cap, const ok_json_field *fields,
                   size_t count, size_t *out_len);
 
-/* Response setters; each returns 0 or -1 (the last successful call wins).
- * status must be 200..599 excluding 204, 205 and 304. Bodies are copied and
- * limited to OK_MAX_BODY bytes. */
+/* Response setters; each returns 0 or -1 (the last successful call wins; a
+ * failed call leaves the previous response untouched). status must be
+ * 200..599 excluding 204, 205 and 304. Bodies are copied. JSON is limited to
+ * OK_MAX_BODY bytes (ENOSPC). ok_res_bytes accepts up to OK_MAX_BYTES
+ * (ENOSPC above); bodies over OK_MAX_BODY are copied to a heap buffer owned
+ * by the host and counted against OK_MAX_REPLY_MEMORY (ENOBUFS when the app
+ * is already holding that much, ENOMEM if malloc fails). */
 int ok_res_json(ok_response *res, int status, const ok_json_field *fields,
                 size_t count);
 int ok_res_error(ok_response *res, int status, const char *message); /* {"error":message} */
@@ -133,6 +145,13 @@ typedef struct ok_config {
     void *user;                 /* passed to every handler */
     unsigned max_clients;       /* 0 = OK_DEFAULT_MAX_CLIENTS, max 1024 */
     unsigned timeout_ms;        /* 0 = OK_DEFAULT_TIMEOUT_MS, max 60000 */
+    unsigned workers;           /* 0 = handlers inline on the poll thread (default);
+                                   1..OK_MAX_WORKERS = run route and fallback
+                                   handlers on that many threads (assets stay
+                                   on the poll thread) */
+    ok_handler fallback;        /* NULL = 404; else called for any GET/HEAD path
+                                   that matches no route and no asset (it must
+                                   validate the raw path itself) */
 } ok_config;
 
 typedef struct ok_app ok_app;
@@ -145,8 +164,11 @@ ok_app *ok_app_open(const ok_config *cfg);
 unsigned ok_app_port(const ok_app *app);
 
 /* Serve until stopped. Returns 0 after a graceful stop, -1 + errno on fatal
- * error. On stop: listener closes, clients without a complete request are
- * closed at once, responses in flight get at most 1 s to finish. */
+ * error. On stop: listener closes, clients without a complete request and
+ * queued (not yet started) handler jobs are dropped at once, responses in
+ * flight (being written or computed by a running handler) get at most 1 s to
+ * finish. With workers, run then also waits for every running handler to
+ * return (handlers are never cancelled), and joins all worker threads. */
 int ok_app_run(ok_app *app);
 
 /* Request stop. Async-signal-safe and thread-safe: it only writes one byte to

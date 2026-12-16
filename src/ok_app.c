@@ -1,16 +1,25 @@
-/* Single-threaded poll(2) host: loopback listener, bounded connections,
- * one request per connection, graceful stop.
+/* poll(2) host: loopback listener, bounded connections, one request per
+ * connection, graceful stop. All sockets and connection state belong to the
+ * thread running ok_app_run. Optional worker threads (cfg.workers) only run
+ * route/fallback handlers on self-contained jobs: a job carries a copy of the
+ * request and its own ok_response, travels main -> queue -> worker -> done
+ * list -> main under qmu, and the done pipe wakes the poll loop. Workers
+ * never touch connections; a finished job whose connection is gone is freed.
  *
  * Stop requests travel only through the non-blocking self-pipe wake[]: the
  * writer side (ok_app_stop, signal handler) does nothing but write(2) one
  * byte, and the loop keeps its "stopping" state in locals. There is no
  * shared flag, so no data race between threads and nothing that is not
  * async-signal-safe. A full pipe (EAGAIN) already holds a pending wake. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* accept4: atomic close-on-exec while handlers may fork */
+#endif
 #include "ok_internal.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -31,16 +40,31 @@
 #define LINGER_MAX 65536
 #define DRAIN_MS 1000
 #define ACCEPT_BURST 64
+#define QUEUE_MAX 64 /* jobs waiting for a free worker; more -> 503 busy */
 
-enum { C_READ = 1, C_WRITE, C_LINGER };
+enum { C_READ = 1, C_WRITE, C_LINGER, C_WORK };
+
+/* A dynamic request handed to a worker. Owned by the queue, then by the
+ * worker running it, then by the done list; only the loop thread frees it. */
+typedef struct job {
+    struct job *next;
+    size_t slot;                  /* conns[] index of the requesting client */
+    ok_handler handler;
+    int rc;
+    ok_request req;               /* points into target[] */
+    ok_response res;
+    char target[OK_MAX_TARGET + 2]; /* path NUL query NUL */
+} job;
 
 typedef struct conn {
     int fd, state;
     long long deadline;
     size_t in_len, drained;
     size_t out_len, out_off;      /* head (+ copied body) in out[] */
-    const unsigned char *body;    /* static asset body, after out[] */
+    const unsigned char *body;    /* asset or heap body, after out[] */
     size_t body_len, body_off;
+    char *heap;                   /* owned, budgeted body (== body) or NULL */
+    job *job;                     /* C_WORK: its queued or running job */
     char in[OK_MAX_REQUEST];
     char out[HEAD_MAX + OK_MAX_BODY];
 } conn;
@@ -55,9 +79,20 @@ struct ok_app {
     conn **conns;          /* cfg.max_clients slots */
     struct pollfd *pfd;    /* max_clients + 2 */
     size_t *pmap;          /* pfd index -> conn slot */
-    ok_response res;       /* scratch for handlers */
+    ok_response res;       /* loop-thread scratch: inline handlers, errors */
+    ok_budget budget;      /* heap bodies of all responses */
     int sig_installed;
+    int sync_init;         /* budget.mu, qmu, qcv initialised */
     struct sigaction old_int, old_term;
+    /* workers: queue/done lists and q_stop are guarded by qmu */
+    pthread_mutex_t qmu;
+    pthread_cond_t qcv;
+    job *q_head, *q_tail, *done;
+    size_t q_len;
+    int q_stop;
+    int done_pipe[2];      /* workers -> loop: "a job finished" */
+    pthread_t *threads;
+    unsigned nthreads;
 };
 
 static volatile sig_atomic_t g_sig_fd = -1;
@@ -89,6 +124,7 @@ static int path_ok(const char *p)
 static int config_ok(const ok_config *c)
 {
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
+        c->workers > OK_MAX_WORKERS ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
         return 0;
     for (size_t i = 0; i < c->route_count; i++) {
@@ -119,12 +155,31 @@ ok_app *ok_app_open(const ok_config *cfg)
     app->cfg = *cfg;
     if (!app->cfg.max_clients) app->cfg.max_clients = OK_DEFAULT_MAX_CLIENTS;
     if (!app->cfg.timeout_ms) app->cfg.timeout_ms = OK_DEFAULT_TIMEOUT_MS;
-    app->lfd = app->wake[0] = app->wake[1] = -1;
+    app->lfd = app->wake[0] = app->wake[1] = app->done_pipe[0] = app->done_pipe[1] = -1;
     app->conns = calloc(app->cfg.max_clients, sizeof *app->conns);
-    app->pfd = calloc(app->cfg.max_clients + 2, sizeof *app->pfd);
-    app->pmap = calloc(app->cfg.max_clients + 2, sizeof *app->pmap);
-    if (!app->conns || !app->pfd || !app->pmap) goto fail;
+    app->pfd = calloc(app->cfg.max_clients + 3, sizeof *app->pfd);
+    app->pmap = calloc(app->cfg.max_clients + 3, sizeof *app->pmap);
+    if (app->cfg.workers) app->threads = calloc(app->cfg.workers, sizeof *app->threads);
+    if (!app->conns || !app->pfd || !app->pmap || (app->cfg.workers && !app->threads)) goto fail;
+    if ((e = pthread_mutex_init(&app->budget.mu, NULL)) != 0) { errno = e; goto fail; }
+    if ((e = pthread_mutex_init(&app->qmu, NULL)) != 0) {
+        pthread_mutex_destroy(&app->budget.mu);
+        errno = e;
+        goto fail;
+    }
+    if ((e = pthread_cond_init(&app->qcv, NULL)) != 0) {
+        pthread_mutex_destroy(&app->qmu);
+        pthread_mutex_destroy(&app->budget.mu);
+        errno = e;
+        goto fail;
+    }
+    app->sync_init = 1;
+    app->budget.cap = OK_MAX_REPLY_MEMORY;
+    app->res.budget = &app->budget;
     if (pipe(app->wake) < 0 || set_flags(app->wake[0]) < 0 || set_flags(app->wake[1]) < 0)
+        goto fail;
+    if (app->cfg.workers && (pipe(app->done_pipe) < 0 || set_flags(app->done_pipe[0]) < 0 ||
+                             set_flags(app->done_pipe[1]) < 0))
         goto fail;
 
     memset(&sa, 0, sizeof sa);
@@ -157,16 +212,18 @@ static void wake_write(int fd)
     errno = e;
 }
 
-/* Loop side: empty the pipe. Returns 1 if a stop byte was pending. */
-static int wake_drain(ok_app *app)
+/* Loop side: empty a pipe. Returns 1 if a byte was pending. */
+static int pipe_drain(int fd)
 {
     char buf[64];
     ssize_t n;
     int seen = 0;
-    while ((n = read(app->wake[0], buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR))
+    while ((n = read(fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR))
         if (n > 0) seen = 1;
     return seen;
 }
+
+static int wake_drain(ok_app *app) { return pipe_drain(app->wake[0]); }
 
 void ok_app_stop(ok_app *app)
 {
@@ -205,12 +262,31 @@ int ok_app_stop_on_signals(ok_app *app)
     return 0;
 }
 
+static void conn_free_heap(ok_app *app, conn *c)
+{
+    if (!c->heap) return;
+    free(c->heap);
+    ok__budget_give(&app->budget, c->body_len);
+    c->heap = NULL;
+    c->body = NULL;
+    c->body_len = c->body_off = 0;
+}
+
+/* A queued job of this conn must already be gone (begin_stop/stop_workers);
+ * a running one is orphaned and freed when it reaches the done list. */
 static void conn_close(ok_app *app, size_t i)
 {
+    conn_free_heap(app, app->conns[i]);
     close(app->conns[i]->fd);
     free(app->conns[i]);
     app->conns[i] = NULL;
     app->nconns--;
+}
+
+static void job_free(job *j)
+{
+    ok__res_reset(&j->res);
+    free(j);
 }
 
 void ok_app_free(ok_app *app)
@@ -227,24 +303,37 @@ void ok_app_free(ok_app *app)
     if (app->lfd >= 0) close(app->lfd);
     if (app->wake[0] >= 0) close(app->wake[0]);
     if (app->wake[1] >= 0) close(app->wake[1]);
+    if (app->done_pipe[0] >= 0) close(app->done_pipe[0]);
+    if (app->done_pipe[1] >= 0) close(app->done_pipe[1]);
+    if (app->sync_init) {
+        ok__res_reset(&app->res);
+        pthread_cond_destroy(&app->qcv);
+        pthread_mutex_destroy(&app->qmu);
+        pthread_mutex_destroy(&app->budget.mu);
+    }
     free(app->conns);
     free(app->pfd);
     free(app->pmap);
+    free(app->threads);
     free(app);
 }
 
 /* ---- responses ---- */
 
-static void reply(ok_app *app, conn *c, int status, const char *mime, const void *body,
-                  size_t len, int copy, int head_only, long long now)
+/* Returns 0, or -1 if the head did not fit and a bodyless 500 was set. */
+static int reply(ok_app *app, conn *c, int status, const char *mime, const void *body,
+                 size_t len, int copy, int head_only, long long now)
 {
     const char *extra = status == 405 ? "Allow: GET, HEAD\r\n" : NULL;
+    int rc = 0;
+    conn_free_heap(app, c);
     c->out_len = ok__head(c->out, HEAD_MAX, status, mime, len, extra);
     c->out_off = c->body_off = c->body_len = 0;
     c->body = NULL;
     if (!c->out_len) { /* cannot happen with validated mimes; fail safe */
         status = 500;
         len = 0;
+        rc = -1;
         c->out_len = ok__head(c->out, HEAD_MAX, status, "text/plain", 0, NULL);
     }
     if (!head_only && len) {
@@ -258,6 +347,7 @@ static void reply(ok_app *app, conn *c, int status, const char *mime, const void
     }
     c->state = C_WRITE;
     c->deadline = now + app->cfg.timeout_ms;
+    return rc;
 }
 
 static void reply_error(ok_app *app, conn *c, int status, int head_only, long long now)
@@ -271,6 +361,7 @@ static void reply_error(ok_app *app, conn *c, int status, int head_only, long lo
     case 414: msg = "uri too long"; break;
     case 431: msg = "headers too large"; break;
     case 500: msg = "internal error"; break;
+    case 503: msg = "busy"; break;
     case 505: msg = "http version not supported"; break;
     default: msg = "bad request"; status = 400; break;
     }
@@ -278,36 +369,95 @@ static void reply_error(ok_app *app, conn *c, int status, int head_only, long lo
     reply(app, c, status, app->res.mime, app->res.body, app->res.len, 1, head_only, now);
 }
 
-static int dispatch(ok_app *app, conn *c, size_t head_len, long long now)
+/* Send a handler's result. A heap body moves to the connection (freed when
+ * written or on close); for HEAD it stays in res, which the caller resets. */
+static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int head_only,
+                           long long now)
+{
+    if (rc != 0 || !res->status) {
+        reply_error(app, c, res->overload ? 503 : 500, head_only, now);
+    } else if (!res->heap) {
+        reply(app, c, res->status, res->mime, res->body, res->len, 1, head_only, now);
+    } else if (reply(app, c, res->status, res->mime, NULL, res->len, 0, 1, now) == 0 &&
+               !head_only) {
+        c->heap = res->heap;
+        c->body = (const unsigned char *)res->heap;
+        c->body_len = res->len;
+        res->heap = NULL; /* budget moves with it */
+        res->len = 0;
+    }
+}
+
+/* Queue a handler for the workers, or reply 503 when the queue is full. */
+static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_request *req,
+                      long long now)
+{
+    size_t pl = strlen(req->path), ql = strlen(req->query);
+    job *j = NULL;
+    int full;
+
+    pthread_mutex_lock(&app->qmu);
+    full = app->q_len >= QUEUE_MAX;
+    pthread_mutex_unlock(&app->qmu);
+    if (full || !(j = malloc(sizeof *j))) {
+        reply_error(app, c, 503, req->is_head, now);
+        return;
+    }
+    j->next = NULL;
+    j->slot = slot;
+    j->handler = h;
+    j->rc = 0;
+    memset(&j->res, 0, offsetof(ok_response, body));
+    j->res.budget = &app->budget;
+    memcpy(j->target, req->path, pl + 1);
+    memcpy(j->target + pl + 1, req->query, ql + 1);
+    j->req.method = req->is_head ? "HEAD" : "GET";
+    j->req.path = j->target;
+    j->req.query = j->target + pl + 1;
+    j->req.is_head = req->is_head;
+    c->job = j;
+    c->state = C_WORK;
+    c->deadline = LLONG_MAX; /* handlers bound their own time; see docs/host.md */
+    pthread_mutex_lock(&app->qmu);
+    if (app->q_tail) app->q_tail->next = j;
+    else app->q_head = j;
+    app->q_tail = j;
+    app->q_len++;
+    pthread_cond_signal(&app->qcv);
+    pthread_mutex_unlock(&app->qmu);
+}
+
+/* Returns 1 if a handler ran on this thread (it may have called ok_app_stop). */
+static int dispatch(ok_app *app, conn *c, size_t slot, size_t head_len, long long now)
 {
     ok_request req;
     const char *path;
-    int st;
+    ok_handler h = NULL;
+    int st, rc;
 
     memset(&req, 0, sizeof req);
     st = ok__parse_request(c->in, head_len, app->port, &req);
     if (st) { reply_error(app, c, st, req.is_head, now); return 0; }
-    for (size_t i = 0; i < app->cfg.route_count; i++) {
-        if (strcmp(app->cfg.routes[i].path, req.path) != 0) continue;
-        app->res.status = 0;
-        app->res.len = 0;
-        if (app->cfg.routes[i].handler(&req, &app->res, app->cfg.user) != 0 || !app->res.status)
-            reply_error(app, c, 500, req.is_head, now);
-        else
-            reply(app, c, app->res.status, app->res.mime, app->res.body, app->res.len, 1,
-                  req.is_head, now);
-        return 1;
-    }
-    path = strcmp(req.path, "/") == 0 ? "/index.html" : req.path;
-    for (size_t i = 0; i < app->cfg.asset_count; i++) {
-        const ok_asset *a = &app->cfg.assets[i];
-        if (strcmp(a->path, path) == 0) {
-            reply(app, c, 200, a->mime, a->data, a->size, 0, req.is_head, now);
-            return 0;
+    for (size_t i = 0; i < app->cfg.route_count && !h; i++)
+        if (strcmp(app->cfg.routes[i].path, req.path) == 0) h = app->cfg.routes[i].handler;
+    if (!h) {
+        path = strcmp(req.path, "/") == 0 ? "/index.html" : req.path;
+        for (size_t i = 0; i < app->cfg.asset_count; i++) {
+            const ok_asset *a = &app->cfg.assets[i];
+            if (strcmp(a->path, path) == 0) {
+                reply(app, c, 200, a->mime, a->data, a->size, 0, req.is_head, now);
+                return 0;
+            }
         }
+        h = app->cfg.fallback;
     }
-    reply_error(app, c, 404, req.is_head, now);
-    return 0;
+    if (!h) { reply_error(app, c, 404, req.is_head, now); return 0; }
+    if (app->nthreads) { start_job(app, c, slot, h, &req, now); return 0; }
+    ok__res_reset(&app->res);
+    rc = h(&req, &app->res, app->cfg.user);
+    finish_handler(app, c, &app->res, rc, req.is_head, now);
+    ok__res_reset(&app->res); /* frees a heap body kept by HEAD or a failed handler */
+    return 1;
 }
 
 /* ---- connection I/O ---- */
@@ -319,8 +469,8 @@ static int head_method(const conn *c)
     return c->in_len >= 5 && memcmp(c->in, "HEAD ", 5) == 0;
 }
 
-/* Returns 1 if a route handler ran (it may have called ok_app_stop). */
-static int on_read(ok_app *app, conn *c, long long now)
+/* Returns 1 if a handler ran inline (it may have called ok_app_stop). */
+static int on_read(ok_app *app, conn *c, size_t slot, long long now)
 {
     size_t old = c->in_len;
     ssize_t n = recv(c->fd, c->in + c->in_len, sizeof c->in - c->in_len, 0);
@@ -336,7 +486,7 @@ static int on_read(ok_app *app, conn *c, long long now)
             return 0;
         }
         if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0)
-            return dispatch(app, c, i + 1, now);
+            return dispatch(app, c, slot, i + 1, now);
     }
     if (c->in_len == sizeof c->in)
         reply_error(app, c, memchr(c->in, '\n', c->in_len) ? 431 : 414, head_method(c), now);
@@ -364,6 +514,7 @@ static void on_write(ok_app *app, conn *c, int stopping, long long now)
     }
     /* Half-close and drain so unread client bytes do not turn into an RST
      * that could destroy the response in flight. */
+    conn_free_heap(app, c);
     shutdown(c->fd, SHUT_WR);
     c->state = stopping ? 0 : C_LINGER;
     c->deadline = now + (app->cfg.timeout_ms < LINGER_MS ? app->cfg.timeout_ms : LINGER_MS);
@@ -388,7 +539,11 @@ static void accept_some(ok_app *app, long long now)
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
         conn *c;
-        int fd = accept(app->lfd, NULL, NULL);
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        int fd = accept4(app->lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
+        int fd = accept(app->lfd, NULL, NULL); /* FD_CLOEXEC set just below */
+#endif
         if (fd < 0) {
             if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
                 app->accept_pause = now + 100; /* avoid spinning on a readable listener */
@@ -406,19 +561,127 @@ static void accept_some(ok_app *app, long long now)
         c->state = C_READ;
         c->deadline = now + app->cfg.timeout_ms;
         c->in_len = c->drained = 0;
+        c->heap = NULL;
+        c->body = NULL;
+        c->body_len = c->body_off = 0;
+        c->job = NULL;
         app->conns[i] = c;
         app->nconns++;
     }
 }
 
+/* ---- workers ---- */
+
+static void *worker_main(void *arg)
+{
+    ok_app *app = arg;
+    pthread_mutex_lock(&app->qmu);
+    for (;;) {
+        job *j;
+        while (!app->q_head && !app->q_stop) pthread_cond_wait(&app->qcv, &app->qmu);
+        if (app->q_stop) break;
+        j = app->q_head;
+        app->q_head = j->next;
+        if (!app->q_head) app->q_tail = NULL;
+        app->q_len--;
+        pthread_mutex_unlock(&app->qmu);
+        j->rc = j->handler(&j->req, &j->res, app->cfg.user);
+        pthread_mutex_lock(&app->qmu);
+        j->next = app->done;
+        app->done = j;
+        pthread_mutex_unlock(&app->qmu);
+        wake_write(app->done_pipe[1]); /* EAGAIN: a wake-up is already pending */
+        pthread_mutex_lock(&app->qmu);
+    }
+    pthread_mutex_unlock(&app->qmu);
+    return NULL;
+}
+
+/* Take every job still waiting for a worker; their clients get no reply. */
+static void cancel_queued(ok_app *app)
+{
+    job *q;
+    pthread_mutex_lock(&app->qmu);
+    q = app->q_head;
+    app->q_head = app->q_tail = NULL;
+    app->q_len = 0;
+    pthread_mutex_unlock(&app->qmu);
+    while (q) {
+        job *n = q->next;
+        conn *c = app->conns[q->slot];
+        if (c && c->job == q) c->job = NULL;
+        job_free(q);
+        q = n;
+    }
+}
+
+/* Deliver finished jobs to clients that are still waiting for them. */
+static void collect_done(ok_app *app, int stopping, long long now)
+{
+    job *d;
+    pipe_drain(app->done_pipe[0]); /* before taking the list: no lost wake-up */
+    pthread_mutex_lock(&app->qmu);
+    d = app->done;
+    app->done = NULL;
+    pthread_mutex_unlock(&app->qmu);
+    while (d) {
+        job *n = d->next;
+        conn *c = app->conns[d->slot];
+        if (c && c->job == d) {
+            c->job = NULL;
+            finish_handler(app, c, &d->res, d->rc, d->req.is_head, now);
+            on_write(app, c, stopping, now); /* try at once; usually completes */
+            if (!c->state) conn_close(app, d->slot);
+        }
+        job_free(d);
+        d = n;
+    }
+}
+
+/* Drop queued jobs, wait for running handlers to return (they are never
+ * cancelled), join every worker and free what they produced. */
+static void stop_workers(ok_app *app)
+{
+    job *d;
+    if (!app->nthreads) return;
+    cancel_queued(app);
+    pthread_mutex_lock(&app->qmu);
+    app->q_stop = 1;
+    pthread_cond_broadcast(&app->qcv);
+    pthread_mutex_unlock(&app->qmu);
+    for (unsigned k = 0; k < app->nthreads; k++) pthread_join(app->threads[k], NULL);
+    app->nthreads = 0;
+    d = app->done;
+    app->done = NULL;
+    while (d) {
+        job *n = d->next;
+        job_free(d);
+        d = n;
+    }
+    pipe_drain(app->done_pipe[0]);
+}
+
 /* Enter the stopping phase: no more accepts or reads. Only responses already
- * being written survive, for at most DRAIN_MS. */
+ * being written or computed by a running handler survive, for at most
+ * DRAIN_MS; handler jobs still waiting in the queue are dropped. */
 static void begin_stop(ok_app *app)
 {
     close(app->lfd);
     app->lfd = -1;
-    for (size_t i = 0; i < app->cfg.max_clients; i++) /* idle/partial and lingering go now */
-        if (app->conns[i] && app->conns[i]->state != C_WRITE) conn_close(app, i);
+    if (app->nthreads) cancel_queued(app);
+    for (size_t i = 0; i < app->cfg.max_clients; i++) { /* idle/partial and lingering go now */
+        conn *c = app->conns[i];
+        if (c && c->state != C_WRITE && !(c->state == C_WORK && c->job)) conn_close(app, i);
+    }
+}
+
+static void run_cleanup(ok_app *app)
+{
+    for (size_t i = 0; i < app->cfg.max_clients; i++)
+        if (app->conns[i]) conn_close(app, i);
+    if (app->lfd >= 0) close(app->lfd);
+    app->lfd = -1;
+    stop_workers(app);
 }
 
 int ok_app_run(ok_app *app)
@@ -430,14 +693,22 @@ int ok_app_run(ok_app *app)
 #ifndef MSG_NOSIGNAL
     signal(SIGPIPE, SIG_IGN);
 #endif
+    app->q_stop = 0;
+    for (unsigned k = 0; k < app->cfg.workers; k++) {
+        if ((e = pthread_create(&app->threads[k], NULL, worker_main, app)) != 0) {
+            errno = e;
+            goto fatal;
+        }
+        app->nthreads++;
+    }
     for (;;) {
         size_t n = 0, first, max = app->cfg.max_clients;
         long long now = now_ms(), next = -1;
-        int rc, timeout;
+        int rc, timeout, lk = -1, dk = -1;
 
         if (stopping && (app->nconns == 0 || now >= drain_until)) break;
 
-        /* Expire deadlines. */
+        /* Expire deadlines (C_WORK has none: handlers bound their own time). */
         for (size_t i = 0; i < max; i++) {
             conn *c = app->conns[i];
             if (!c || c->deadline > now) continue;
@@ -448,7 +719,13 @@ int ok_app_run(ok_app *app)
 
         app->pfd[n].fd = app->wake[0];
         app->pfd[n++].events = POLLIN;
-        if (!stopping) { /* slot 1 is always the listener (fd -1 = ignored by poll) */
+        if (app->nthreads) {
+            dk = (int)n;
+            app->pfd[n].fd = app->done_pipe[0];
+            app->pfd[n++].events = POLLIN;
+        }
+        if (!stopping) { /* fd -1 = ignored by poll */
+            lk = (int)n;
             app->pfd[n].fd = now >= app->accept_pause ? app->lfd : -1;
             app->pfd[n++].events = POLLIN;
             if (now < app->accept_pause) next = app->accept_pause;
@@ -456,7 +733,7 @@ int ok_app_run(ok_app *app)
         first = n;
         for (size_t i = 0; i < max; i++) {
             conn *c = app->conns[i];
-            if (!c) continue;
+            if (!c || c->state == C_WORK) continue;
             app->pmap[n] = i;
             app->pfd[n].fd = c->fd;
             app->pfd[n++].events = c->state == C_WRITE ? POLLOUT : POLLIN;
@@ -477,6 +754,7 @@ int ok_app_run(ok_app *app)
             drain_until = now + DRAIN_MS;
             begin_stop(app);
         }
+        if (dk >= 0 && app->pfd[dk].revents) collect_done(app, stopping, now);
         for (size_t k = first; k < n; k++) {
             size_t i = app->pmap[k];
             conn *c = app->conns[i];
@@ -484,7 +762,7 @@ int ok_app_run(ok_app *app)
             if (c->state == C_READ) {
                 /* A handler may have called ok_app_stop: honour it before
                  * reading any further connection of this batch. */
-                if (on_read(app, c, now) && !stopping && wake_drain(app)) {
+                if (on_read(app, c, i, now) && !stopping && wake_drain(app)) {
                     stopping = 1;
                     drain_until = now + DRAIN_MS;
                     begin_stop(app); /* keeps c: it is now in C_WRITE */
@@ -495,19 +773,13 @@ int ok_app_run(ok_app *app)
                 on_write(app, c, stopping, now); /* try at once; usually completes */
             if (!c->state) conn_close(app, i);
         }
-        if (!stopping && app->pfd[1].revents) accept_some(app, now);
+        if (!stopping && lk >= 0 && app->pfd[lk].revents) accept_some(app, now);
     }
-    for (size_t i = 0; i < app->cfg.max_clients; i++)
-        if (app->conns[i]) conn_close(app, i);
-    if (app->lfd >= 0) close(app->lfd);
-    app->lfd = -1;
+    run_cleanup(app);
     return 0;
 fatal:
     e = errno;
-    for (size_t i = 0; i < app->cfg.max_clients; i++)
-        if (app->conns[i]) conn_close(app, i);
-    if (app->lfd >= 0) close(app->lfd);
-    app->lfd = -1;
+    run_cleanup(app);
     errno = e;
     return -1;
 }

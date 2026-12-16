@@ -6,7 +6,7 @@
 VERSION   := $(shell sed -n 's/^\#define OK_VERSION "\([^"]*\)".*/\1/p' include/ok/ok.h 2>/dev/null)
 B          = build
 CFLAGS    ?= -O2
-OK_CFLAGS  = -std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude -Ibuild -Wall -Wextra -Wpedantic
+OK_CFLAGS  = -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic
 DEPFLAGS   = -MMD -MP
 
 # Map the source dir out of debug info so artifacts carry no absolute paths.
@@ -83,7 +83,7 @@ $(B)/obj/hello/%.o: examples/hello/%.c $(B)/assets.h $(B)/src.stamp $(B)/example
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(B)/hello: $(EX_OBJS) $(B)/libokcore.a $(B)/hello.stamp
-	$(CC) $(LDFLAGS) -o $@ $(EX_OBJS) $(B)/libokcore.a $(LDLIBS)
+	$(CC) -pthread $(LDFLAGS) -o $@ $(EX_OBJS) $(B)/libokcore.a $(LDLIBS)
 
 $(B)/test_%: tests/test_%.c $(B)/libokcore.a $(B)/src.stamp $(B)/tests.stamp $(B)/config.stamp
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) -o $@ $< $(B)/libokcore.a $(LDLIBS)

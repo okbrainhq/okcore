@@ -23,9 +23,10 @@ need to be a git checkout.
 - `build/assets.h` — `build/ok-embed /index.html=examples/hello/index.html /app.js=examples/hello/app.js /app.css=examples/hello/app.css /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js > build/assets.h`
 - `build/hello` — `examples/hello/*.c` + `assets.h`, linked with `libokcore.a` and libc
 
-Compile flags: `-std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude -Ibuild -Wall -Wextra -Wpedantic`,
+Compile flags: `-std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic`,
 plus `CPPFLAGS`, `CFLAGS` (default `-O2`) and `-ffile-prefix-map=<repo>=.` when the
-compiler supports it (keeps absolute paths out of debug info). Link uses `LDFLAGS`/`LDLIBS`.
+compiler supports it (keeps absolute paths out of debug info). Link uses `-pthread`
+(libokcore.a uses POSIX threads since 0.2) plus `LDFLAGS`/`LDLIBS`; the SDK Makefile does the same.
 
 Incremental and parallel-safe:
 
