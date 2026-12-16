@@ -158,24 +158,31 @@ static int h_slow(const ok_request *req, ok_response *res, void *user)
 }
 
 /* n bytes of the pattern; fail=1 returns -1 after setting it; over=1
- * replaces it with small JSON; ms delays before setting the body. */
+ * replaces it with small JSON; ms delays before setting the body; hold
+ * delays after it, so the (budgeted) body is held by the running handler. */
 static int h_blob(const ok_request *req, ok_response *res, void *user)
 {
     int n = count_param(req, "n", 0), ms = count_param(req, "ms", 0), rc;
+    int hold = count_param(req, "hold", 0);
     (void)user;
     if (ms > 0) msleep(ms > 5000 ? 5000 : ms);
     rc = ok_res_bytes(res, 200, "application/octet-stream", g_pat, n < 0 ? 0 : (size_t)n);
+    if (hold > 0) msleep(hold > 5000 ? 5000 : hold);
     if (count_param(req, "fail", 0)) return -1;
     if (count_param(req, "over", 0)) return ok_res_error(res, 200, "replaced");
     return rc;
 }
 
+/* ms delays first; ok_app_stop is the last thing before returning, so the
+ * worker is back at the queue right after the stop request. */
 static int h_stop(const ok_request *req, ok_response *res, void *user)
 {
     ctx *cx = user;
-    (void)req;
+    int ms = count_param(req, "ms", 0), rc;
+    if (ms > 0) msleep(ms > 5000 ? 5000 : ms);
+    rc = ok_res_error(res, 200, "stopping");
     ok_app_stop(cx->app);
-    return ok_res_error(res, 200, "stopping");
+    return rc;
 }
 
 /* App-validated dynamic paths: /thumb/<[a-z0-9.]+>. */
@@ -217,7 +224,8 @@ static void *run_main(void *arg)
     return NULL;
 }
 
-static int srv_open(server *s, unsigned workers, ok_handler fallback, unsigned max_clients)
+static int srv_open(server *s, unsigned workers, ok_handler fallback, unsigned max_clients,
+                    unsigned timeout_ms)
 {
     ok_config cfg;
     memset(s, 0, sizeof *s);
@@ -231,16 +239,17 @@ static int srv_open(server *s, unsigned workers, ok_handler fallback, unsigned m
     cfg.workers = workers;
     cfg.fallback = fallback;
     cfg.max_clients = max_clients;
-    cfg.timeout_ms = 5000;
+    cfg.timeout_ms = timeout_ms;
     s->app = s->cx.app = ok_app_open(&cfg);
     if (!s->app) return -1;
     s->port = ok_app_port(s->app);
     return 0;
 }
 
-static int srv_start(server *s, unsigned workers, ok_handler fallback, unsigned max_clients)
+static int srv_start_t(server *s, unsigned workers, ok_handler fallback, unsigned max_clients,
+                       unsigned timeout_ms)
 {
-    if (srv_open(s, workers, fallback, max_clients) != 0) return -1;
+    if (srv_open(s, workers, fallback, max_clients, timeout_ms) != 0) return -1;
     if (pthread_create(&s->th, NULL, run_main, s) != 0) {
         ok_app_free(s->app);
         s->app = NULL;
@@ -248,6 +257,11 @@ static int srv_start(server *s, unsigned workers, ok_handler fallback, unsigned 
     }
     s->running = 1;
     return 0;
+}
+
+static int srv_start(server *s, unsigned workers, ok_handler fallback, unsigned max_clients)
+{
+    return srv_start_t(s, workers, fallback, max_clients, 5000);
 }
 
 static int srv_stop(server *s)
@@ -360,6 +374,27 @@ static int fetch(unsigned port, const char *method, const char *target, hresp *r
     if (send_req(fd, port, method, target) == 0) rc = read_resp(fd, r);
     close(fd);
     return rc;
+}
+
+/* Block (SO_RCVTIMEO) until a whole response head is readable, without
+ * consuming it. Returns its status, 0 on EOF/timeout before a head. A
+ * deterministic sync point: the server has produced this reply. */
+static int wait_head(int fd)
+{
+    char buf[512];
+    ssize_t n, last = -1;
+    long long until = now_ms() + 10000;
+    while (now_ms() < until) {
+        int st;
+        n = recv(fd, buf, sizeof buf - 1, MSG_PEEK);
+        if (n <= 0) return 0;
+        buf[n] = '\0';
+        if (strstr(buf, "\r\n\r\n") || n == (ssize_t)sizeof buf - 1)
+            return sscanf(buf, "HTTP/1.1 %d", &st) == 1 ? st : 0;
+        if (n == last) msleep(2); /* no new bytes yet: PEEK would not block */
+        last = n;
+    }
+    return 0;
 }
 
 static int body_is(const hresp *r, const char *s)
@@ -548,34 +583,51 @@ static void test_slow_handler(void)
     CHECK("slow: stops cleanly", srv_stop(&s) == 0);
 }
 
-/* Many simultaneous clients across all request kinds, byte-exact. */
-typedef struct hammer { unsigned port; int id, iters, bad, done; } hammer;
+/* Many simultaneous clients across all request kinds, byte-exact. Every
+ * reply is classified: exact, dropped (no byte at all: refused or closed
+ * by a stop), truncated (an exact prefix cut at the drain deadline) or
+ * corrupt (anything else: wrong status, length or bytes). */
+typedef struct hammer { unsigned port; int id, iters, bad, done, dropped, truncated, corrupt; } hammer;
+
+enum { R_EXACT, R_DROPPED, R_TRUNCATED, R_CORRUPT };
+
+static int classify(const hresp *r, int fetched, const void *want, size_t want_len)
+{
+    static const char st[] = "HTTP/1.1 200 ";
+    if (!fetched || r->len == 0) return R_DROPPED;
+    if (!r->body) /* head incomplete: a prefix of a 200 head is a truncation */
+        return memcmp(r->buf, st, r->len < sizeof st - 1 ? r->len : sizeof st - 1) == 0 ? R_TRUNCATED
+                                                                                      : R_CORRUPT;
+    if (r->status != 200 || r->clen != (long)want_len || r->body_len > want_len ||
+        memcmp(r->body, want, r->body_len) != 0)
+        return R_CORRUPT;
+    return r->body_len < want_len ? R_TRUNCATED : R_EXACT;
+}
 
 static void *hammer_main(void *arg)
 {
     hammer *h = arg;
     for (int i = 0; i < h->iters; i++) {
         hresp r;
-        char t[96];
-        int kind = (h->id + i) % 5, okay;
+        char t[96], want[64];
+        const void *w = want;
+        int kind = (h->id + i) % 5, got;
         size_t n = (size_t)(h->id * 7919 + i * 104729) % (OK_MAX_BYTES / 4) + 1;
         switch (kind) {
-        case 0: snprintf(t, sizeof t, "/api/blob?n=%zu", n); break;
-        case 1: snprintf(t, sizeof t, "/api/fast"); break;
-        case 2: snprintf(t, sizeof t, "/"); break;
-        case 3: snprintf(t, sizeof t, "/thumb/t%d.png", i); break;
-        default: snprintf(t, sizeof t, "/api/slow?ms=20"); break;
+        case 0: snprintf(t, sizeof t, "/api/blob?n=%zu", n); w = g_pat; break;
+        case 1: snprintf(t, sizeof t, "/api/fast"); snprintf(want, sizeof want, "{\"ok\":true,\"method\":\"GET\"}"); break;
+        case 2: snprintf(t, sizeof t, "/"); snprintf(want, sizeof want, "<h1>hi</h1>"); break;
+        case 3: snprintf(t, sizeof t, "/thumb/t%d.png", i); snprintf(want, sizeof want, "thumb:t%d.png?", i); break;
+        default: snprintf(t, sizeof t, "/api/slow?ms=20"); snprintf(want, sizeof want, "{\"slept\":20}"); break;
         }
-        if (fetch(h->port, "GET", t, &r) != 0) okay = 0;
-        else if (kind == 0) okay = blob_ok(&r, n);
-        else if (kind == 2) okay = r.status == 200 && body_is(&r, "<h1>hi</h1>");
-        else if (kind == 3) {
-            char want[64];
-            snprintf(want, sizeof want, "thumb:t%d.png?", i);
-            okay = r.status == 200 && body_is(&r, want);
-        } else okay = r.status == 200 && r.body_len > 0 && r.clen == (long)r.body_len;
-        if (!okay) h->bad++;
-        else h->done++;
+        if (kind != 0) n = strlen(want);
+        got = fetch(h->port, "GET", t, &r) == 0;
+        switch (classify(&r, got, w, n)) {
+        case R_EXACT: h->done++; break;
+        case R_DROPPED: h->dropped++, h->bad++; break;
+        case R_TRUNCATED: h->truncated++, h->bad++; break;
+        default: h->corrupt++, h->bad++; break;
+        }
         hresp_free(&r);
     }
     return NULL;
@@ -592,7 +644,8 @@ static void test_simultaneous(unsigned workers)
     CHECK("hammer: server starts", srv_start(&s, workers, h_fallback, 64) == 0);
     if (!s.running) return;
     for (int i = 0; i < N; i++) {
-        h[i].port = s.port, h[i].id = i, h[i].iters = 15, h[i].bad = h[i].done = 0;
+        memset(&h[i], 0, sizeof h[i]);
+        h[i].port = s.port, h[i].id = i, h[i].iters = 15;
         if (pthread_create(&th[made], NULL, hammer_main, &h[i]) == 0) made++;
     }
     for (int i = 0; i < made; i++) pthread_join(th[i], NULL), bad += h[i].bad, done += h[i].done;
@@ -601,49 +654,79 @@ static void test_simultaneous(unsigned workers)
     CHECK("hammer: stops cleanly", srv_stop(&s) == 0);
 }
 
-/* Slow consumers hold large bodies; the total is bounded and excess gets 503. */
+/* Large bodies held at once are bounded by OK_MAX_REPLY_MEMORY; excess gets
+ * 503. Deterministic: each handler sets 2 MiB and then holds it (hold=) on
+ * its own worker, so all N bodies are wanted at the same time, whatever the
+ * socket buffers would absorb. Every reply is read whole (status and body). */
 static void test_reply_budget(void)
 {
-    enum { N = 14 };
+    enum { N = 14, FIT = OK_MAX_REPLY_MEMORY / OK_MAX_BYTES };
     server s;
     int fds[N], n503 = 0, n200 = 0, sent = 0;
     char t[64];
     hresp r;
-    CHECK("budget: server starts", srv_start(&s, 4, NULL, 64) == 0);
+    CHECK("budget: 14-worker server starts", srv_start(&s, N, NULL, 64) == 0);
     if (!s.running) return;
-    snprintf(t, sizeof t, "/api/blob?n=%d", OK_MAX_BYTES);
+    snprintf(t, sizeof t, "/api/blob?n=%d&hold=1200", OK_MAX_BYTES);
     for (int i = 0; i < N; i++) {
-        fds[i] = dial(s.port, 4096); /* tiny window: the server cannot flush 2 MiB */
+        fds[i] = dial(s.port, 0);
         if (fds[i] >= 0 && send_req(fds[i], s.port, "GET", t) == 0) sent++;
     }
-    msleep(700);
+    msleep(300);
+    CHECK("budget: assets still served meanwhile", fetch(s.port, "GET", "/", &r) == 0 && r.status == 200);
+    hresp_free(&r);
     for (int i = 0; i < N; i++) {
-        char head[256];
-        ssize_t got;
-        int st = 0;
         if (fds[i] < 0) continue;
-        got = recv(fds[i], head, sizeof head - 1, 0);
-        if (got > 0) {
-            head[got] = '\0';
-            if (sscanf(head, "HTTP/1.1 %d", &st) != 1) st = 0;
-        }
-        if (st == 503 && strstr(head, "{\"error\":\"busy\"}")) n503++;
-        if (st == 200) n200++;
+        read_resp(fds[i], &r);
+        if (r.status == 503 && body_is(&r, "{\"error\":\"busy\"}")) n503++;
+        else if (blob_ok(&r, OK_MAX_BYTES)) n200++;
+        hresp_free(&r);
+        close(fds[i]);
     }
     {
         char name[128];
-        snprintf(name, sizeof name, "budget: %d stalled 2 MiB readers -> %d x 200 held, %d x 503 busy", N, n200, n503);
-        CHECK(name, sent == N && n200 >= 1 && n200 <= OK_MAX_REPLY_MEMORY / OK_MAX_BYTES && n503 >= N - 8 &&
-                        n200 + n503 == N);
+        snprintf(name, sizeof name, "budget: %d concurrent 2 MiB bodies -> %d x 200 (exact), %d x 503 busy", N,
+                 n200, n503);
+        CHECK(name, sent == N && n200 == FIT && n503 == N - FIT);
     }
-    CHECK("budget: assets still served meanwhile", fetch(s.port, "GET", "/", &r) == 0 && r.status == 200);
+    CHECK("budget: released after the replies", fetch(s.port, "GET", "/api/blob?n=2097152", &r) == 0 &&
+                                                    blob_ok(&r, OK_MAX_BYTES));
+    hresp_free(&r);
+    CHECK("budget: stops cleanly", srv_stop(&s) == 0);
+}
+
+/* Readers that never read: whether a 2 MiB reply stalls depends on kernel
+ * socket buffers, so only the guaranteed outcome is checked: by the write
+ * deadline (timeout_ms, counted from the reply) every such reply is done or
+ * cut off and its budget is back, so a full 2 MiB reply fits again. */
+static void test_stalled_writes(void)
+{
+    enum { N = 12 };
+    server s;
+    int fds[N], heads = 0;
+    char t[64];
+    hresp r;
+    long long t0;
+    CHECK("stalled: server with 4 workers, timeout 400 ms", srv_start_t(&s, 4, NULL, 64, 400) == 0);
+    if (!s.running) return;
+    snprintf(t, sizeof t, "/api/blob?n=%d", OK_MAX_BYTES);
+    for (int i = 0; i < N; i++) {
+        fds[i] = dial(s.port, 4096);
+        if (fds[i] >= 0 && send_req(fds[i], s.port, "GET", t) != 0) { close(fds[i]); fds[i] = -1; }
+    }
+    for (int i = 0; i < N; i++) heads += fds[i] >= 0 && wait_head(fds[i]) != 0;
+    t0 = now_ms();
+    CHECK("stalled: every client got a head (200 or 503)", heads == N);
+    CHECK("stalled: assets served while they stall", fetch(s.port, "GET", "/", &r) == 0 && r.status == 200);
+    hresp_free(&r);
+    /* every reply started before t0, so each write deadline is <= t0 + 400 */
+    msleep(400 + 250 - (now_ms() - t0 > 400 ? 400 : (long)(now_ms() - t0)));
+    CHECK("stalled: budget recovered after the write deadline (2 MiB fits)",
+          fetch(s.port, "GET", t, &r) == 0 && blob_ok(&r, OK_MAX_BYTES));
     hresp_free(&r);
     for (int i = 0; i < N; i++)
         if (fds[i] >= 0) close(fds[i]);
-    msleep(300);
-    CHECK("budget: released after readers leave", fetch(s.port, "GET", t, &r) == 0 && blob_ok(&r, OK_MAX_BYTES));
-    hresp_free(&r);
-    CHECK("budget: stops cleanly", srv_stop(&s) == 0);
+    CHECK("stalled: stops cleanly", srv_stop(&s) == 0);
 }
 
 /* More jobs than QUEUE_MAX waiting behind one busy worker -> some 503. */
@@ -760,34 +843,150 @@ static void test_stop_drain(void)
     }
 }
 
-/* Stop at random moments while clients hammer the app. Responses that do
- * arrive must be complete; run must return 0 and leave nothing behind. */
+/* One worker runs a handler that calls ok_app_stop while a follower job is
+ * queued behind it: the worker must not take the follower (its handler never
+ * starts, its client is closed without a reply); the stopping handler's own
+ * response is delivered. Repeated, since the window is microseconds wide. */
+static void test_stop_follower(void)
+{
+    int all = 1, started_total = 0, rounds = 0;
+    for (int round = 0; round < 8; round++) {
+        server s;
+        pthread_t ta, tb;
+        bg a, b;
+        int ma = 0, mb = 0, started;
+        if (srv_start(&s, 1, NULL, 0) != 0) { all = 0; continue; }
+        memset(&a, 0, sizeof a);
+        memset(&b, 0, sizeof b);
+        a.port = b.port = s.port, a.method = b.method = "GET";
+        snprintf(a.target, sizeof a.target, "/api/stop?ms=250");
+        snprintf(b.target, sizeof b.target, "/api/slow?ms=50");
+        ma = pthread_create(&ta, NULL, bg_fetch, &a) == 0;
+        msleep(60); /* the stop handler is running on the only worker */
+        mb = pthread_create(&tb, NULL, bg_fetch, &b) == 0; /* queued behind it */
+        pthread_join(s.th, NULL); /* the handler's own stop ends the run */
+        s.running = 0;
+        if (ma) pthread_join(ta, NULL);
+        if (mb) pthread_join(tb, NULL);
+        ctx_get(&s, &started, NULL);
+        started_total += started;
+        all &= ma && mb && s.rc == 0 && a.r.status == 200 && body_is(&a.r, "{\"error\":\"stopping\"}") &&
+               started == 0 && b.r.len == 0;
+        hresp_free(&a.r);
+        hresp_free(&b.r);
+        srv_stop(&s);
+        rounds++;
+    }
+    CHECK("stop follower: stopping worker takes no queued job; own reply delivered (8 rounds)",
+          all && rounds == 8 && started_total == 0);
+}
+
+/* Late completion while stopping: a job that finishes inside the drain is
+ * delivered whole; one that finishes after it gets no byte at all, its
+ * 2 MiB result is freed (ASan), and run still waits for it. */
+static void test_stop_late_completion(void)
+{
+    server s;
+    pthread_t th[2];
+    bg b[2];
+    int made = 0;
+    long long t0;
+    CHECK("late: server with 2 workers", srv_start(&s, 2, NULL, 0) == 0);
+    if (!s.running) return;
+    memset(b, 0, sizeof b);
+    for (int i = 0; i < 2; i++) {
+        b[i].port = s.port, b[i].method = "GET";
+        snprintf(b[i].target, sizeof b[i].target, "/api/blob?n=%d&ms=%d", OK_MAX_BYTES, i ? 1300 : 400);
+        if (pthread_create(&th[i], NULL, bg_fetch, &b[i]) == 0) made++;
+    }
+    msleep(100);
+    t0 = now_ms();
+    ok_app_stop(s.app);
+    pthread_join(s.th, NULL);
+    s.running = 0;
+    for (int i = 0; i < made; i++) pthread_join(th[i], NULL);
+    CHECK("late: completion inside the drain delivered whole", made == 2 && blob_ok(&b[0].r, OK_MAX_BYTES));
+    CHECK("late: completion after the drain sends nothing; client closed by the deadline",
+          made == 2 && b[1].r.len == 0 && b[1].done - t0 < 1250);
+    CHECK("late: run returned 0 after the late handler", s.rc == 0 && s.ended - t0 >= 1100);
+    hresp_free(&b[0].r);
+    hresp_free(&b[1].r);
+    srv_stop(&s);
+}
+
+typedef struct stopper { ok_app *app; pthread_mutex_t *mu; pthread_cond_t *cv; int *go; int sig; } stopper;
+
+/* Waits for the gate, then requests a stop: ok_app_stop, or SIGTERM to its
+ * own thread (the async-signal path) when sig is set. */
+static void *stopper_main(void *arg)
+{
+    stopper *st = arg;
+    pthread_mutex_lock(st->mu);
+    while (!*st->go) pthread_cond_wait(st->cv, st->mu);
+    pthread_mutex_unlock(st->mu);
+    if (st->sig) raise(SIGTERM);
+    else ok_app_stop(st->app);
+    return NULL;
+}
+
+/* Stop at random moments while clients hammer the app. Every reply must be
+ * exact or dropped (or a truncated exact prefix: the drain deadline); a
+ * corrupt one fails. Odd rounds stop from 3 threads released together,
+ * one of them through SIGTERM (ok_app_stop_on_signals) every other time;
+ * run must return 0 and leave nothing behind. */
 static void test_stop_race(void)
 {
-    int bad = 0, rounds = 0, partial = 0;
+    int bad = 0, rounds = 0, dropped = 0, truncated = 0, corrupt = 0, exact = 0;
     for (int round = 0; round < 12; round++) {
-        enum { N = 6 };
+        enum { N = 6, S = 3 };
         server s;
-        pthread_t th[N];
+        pthread_t th[N], sth[S];
         hammer h[N];
-        int made = 0;
+        stopper st[S];
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        int made = 0, smade = 0, go = 0, sig = 0;
         if (srv_start(&s, round % 3 == 0 ? 0 : (unsigned)(1 + round % 4), h_fallback, 32) != 0) { bad++; continue; }
+        if (round % 4 == 3) { /* only raise SIGTERM once the handler is in place */
+            if (ok_app_stop_on_signals(s.app) == 0) sig = 1;
+            else bad++;
+        }
         for (int i = 0; i < N; i++) {
-            h[i].port = s.port, h[i].id = i + round, h[i].iters = 40, h[i].bad = h[i].done = 0;
+            memset(&h[i], 0, sizeof h[i]);
+            h[i].port = s.port, h[i].id = i + round, h[i].iters = 40;
             if (pthread_create(&th[made], NULL, hammer_main, &h[i]) == 0) made++;
+        }
+        if (round % 2) {
+            for (int i = 0; i < S; i++) {
+                st[i].app = s.app, st[i].mu = &mu, st[i].cv = &cv, st[i].go = &go;
+                st[i].sig = sig && i == 0;
+                if (pthread_create(&sth[smade], NULL, stopper_main, &st[i]) == 0) smade++;
+            }
         }
         msleep(5 + (round * 37) % 60);
         if (round % 2) {
-            /* several stoppers at once */
-            ok_app_stop(s.app);
-            ok_app_stop(s.app);
+            pthread_mutex_lock(&mu);
+            go = 1;
+            pthread_cond_broadcast(&cv);
+            pthread_mutex_unlock(&mu);
+            ok_app_stop(s.app); /* races the released stoppers */
+            for (int i = 0; i < smade; i++) pthread_join(sth[i], NULL); /* before free */
+            if (smade != S) bad++;
         }
         if (srv_stop(&s) != 0) bad++;
-        for (int i = 0; i < made; i++) pthread_join(th[i], NULL), partial += h[i].bad;
+        for (int i = 0; i < made; i++) {
+            pthread_join(th[i], NULL);
+            exact += h[i].done, dropped += h[i].dropped, truncated += h[i].truncated, corrupt += h[i].corrupt;
+        }
+        if (made != N) bad++;
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
         rounds++;
     }
-    CHECK("stop race: 12 rounds (inline and 1..4 workers), run returns 0 each time", bad == 0 && rounds == 12);
-    printf("# stop race: %d requests refused/dropped after stop (expected)\n", partial);
+    CHECK("stop race: 12 rounds (inline and 1..4 workers, concurrent and signal stops), run returns 0",
+          bad == 0 && rounds == 12);
+    CHECK("stop race: no corrupt reply (each exact, dropped or a truncated exact prefix)", corrupt == 0);
+    printf("# stop race: %d exact, %d dropped, %d truncated, %d corrupt\n", exact, dropped, truncated, corrupt);
 }
 
 /* A full 2 MiB body is in flight to a slow reader when stop arrives: the
@@ -802,8 +1001,11 @@ static void test_stop_with_large_inflight(void)
     if (!s.running) return;
     fd = dial(s.port, 4096);
     snprintf(t, sizeof t, "/api/blob?n=%d", OK_MAX_BYTES);
-    if (fd >= 0) send_req(fd, s.port, "GET", t);
-    msleep(200);
+    /* Sync on the reply head instead of sleeping: the 2 MiB reply exists and
+     * is being (or has been) written when stop arrives. Whether it is still
+     * stalled then depends on kernel buffers; the drain bound holds either way. */
+    CHECK("inflight: 2 MiB reply under way before stop",
+          fd >= 0 && send_req(fd, s.port, "GET", t) == 0 && wait_head(fd) == 200);
     t0 = now_ms();
     CHECK("inflight: stop with a stalled 2 MiB reply returns within the drain",
           srv_stop(&s) == 0 && now_ms() - t0 < 1600);
@@ -823,8 +1025,11 @@ int main(void)
     test_simultaneous(0);
     test_simultaneous(4);
     test_reply_budget();
+    test_stalled_writes();
     test_queue_overload();
     test_stop_drain();
+    test_stop_follower();
+    test_stop_late_completion();
     test_stop_race();
     test_stop_with_large_inflight();
     free(g_pat);

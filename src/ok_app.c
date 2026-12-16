@@ -39,6 +39,7 @@
 #define LINGER_MAX 65536
 #define DRAIN_MS 1000
 #define ACCEPT_BURST 64
+#define WRITE_BURST 262144 /* bytes per on_write call; the rest waits for POLLOUT */
 #define QUEUE_MAX 64 /* jobs waiting for a free worker; more -> 503 busy */
 
 enum { C_READ = 1, C_WRITE, C_LINGER, C_WORK };
@@ -83,7 +84,9 @@ struct ok_app {
     int sig_installed;
     int sync_init;         /* budget.mu, qmu, qcv initialised */
     struct sigaction old_int, old_term;
-    /* workers: queue/done lists and q_stop are guarded by qmu */
+    /* workers: queue/done lists and q_stop are guarded by qmu. The loop sets
+     * q_stop before it drains a stop byte, so "stop byte pending or q_stop"
+     * holds from ok_app_stop until the workers are joined. */
     pthread_mutex_t qmu;
     pthread_cond_t qcv;
     job *q_head, *q_tail, *done;
@@ -487,16 +490,25 @@ static int on_read(ok_app *app, conn *c, size_t slot, long long now)
             reply_error(app, c, 400, head_method(c), now); /* fail fast on bare LF / NUL */
             return 0;
         }
-        if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0)
-            return dispatch(app, c, slot, i + 1, now);
+        if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0) {
+            int ran = dispatch(app, c, slot, i + 1, now);
+            if (ran && c->state == C_WRITE) /* the handler's time is not write time */
+                c->deadline = now_ms() + app->cfg.timeout_ms;
+            return ran;
+        }
     }
     if (c->in_len == sizeof c->in)
         reply_error(app, c, memchr(c->in, '\n', c->in_len) ? 431 : 414, head_method(c), now);
     return 0;
 }
 
-static void on_write(ok_app *app, conn *c, int stopping, long long now)
+/* Sends at most WRITE_BURST bytes, and nothing at or after the connection's
+ * deadline or (stopping) the drain end: the clock is read before every send,
+ * so time spent elsewhere in the batch cannot stretch either bound. */
+static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
 {
+    long long limit = stopping && drain_until < c->deadline ? drain_until : c->deadline;
+    size_t burst = 0;
     for (;;) {
         const char *p;
         size_t left;
@@ -505,12 +517,19 @@ static void on_write(ok_app *app, conn *c, int stopping, long long now)
         else if (c->body_off < c->body_len)
             p = (const char *)c->body + c->body_off, left = c->body_len - c->body_off;
         else break;
+        if (burst >= WRITE_BURST) return; /* rest on the next POLLOUT */
+        if (now_ms() >= limit) {
+            c->state = 0; /* too late: cut off */
+            return;
+        }
+        if (left > WRITE_BURST - burst) left = WRITE_BURST - burst;
         n = send(c->fd, p, left, SEND_FLAGS);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
             c->state = 0;
             return;
         }
+        burst += (size_t)n;
         if (c->out_off < c->out_len) c->out_off += (size_t)n;
         else c->body_off += (size_t)n;
     }
@@ -519,7 +538,7 @@ static void on_write(ok_app *app, conn *c, int stopping, long long now)
     conn_free_heap(app, c);
     shutdown(c->fd, SHUT_WR);
     c->state = stopping ? 0 : C_LINGER;
-    c->deadline = now + (app->cfg.timeout_ms < LINGER_MS ? app->cfg.timeout_ms : LINGER_MS);
+    c->deadline = now_ms() + (app->cfg.timeout_ms < LINGER_MS ? app->cfg.timeout_ms : LINGER_MS);
 }
 
 static void on_linger(conn *c)
@@ -574,13 +593,30 @@ static void accept_some(ok_app *app, long long now)
 
 /* ---- workers ---- */
 
+/* Called with qmu held: is a stop byte waiting that the loop has not latched
+ * into q_stop yet? Peeks only (the byte stays for the loop), so a handler that
+ * called ok_app_stop cannot let its worker take the next queued job first. */
+static int stop_pending(ok_app *app)
+{
+    struct pollfd p;
+    int r;
+    p.fd = app->wake[0];
+    p.events = POLLIN;
+    p.revents = 0;
+    while ((r = poll(&p, 1, 0)) < 0 && errno == EINTR) {}
+    return r != 0; /* error: fail safe, wait for the loop */
+}
+
 static void *worker_main(void *arg)
 {
     ok_app *app = arg;
     pthread_mutex_lock(&app->qmu);
     for (;;) {
         job *j;
-        while (!app->q_head && !app->q_stop) pthread_cond_wait(&app->qcv, &app->qmu);
+        /* A pending stop parks the worker until the loop latches q_stop and
+         * broadcasts; a job it is running still completes and is delivered. */
+        while (!app->q_stop && (!app->q_head || stop_pending(app)))
+            pthread_cond_wait(&app->qcv, &app->qmu);
         if (app->q_stop) break;
         j = app->q_head;
         app->q_head = j->next;
@@ -599,14 +635,18 @@ static void *worker_main(void *arg)
     return NULL;
 }
 
-/* Take every job still waiting for a worker; their clients get no reply. */
+/* Latch q_stop (workers take no further job and exit after the one they run)
+ * and take every job still waiting for a worker; their clients get no reply.
+ * Must run before the loop drains the stop byte; see stop_pending. */
 static void cancel_queued(ok_app *app)
 {
     job *q;
     pthread_mutex_lock(&app->qmu);
+    app->q_stop = 1;
     q = app->q_head;
     app->q_head = app->q_tail = NULL;
     app->q_len = 0;
+    pthread_cond_broadcast(&app->qcv);
     pthread_mutex_unlock(&app->qmu);
     while (q) {
         job *n = q->next;
@@ -617,8 +657,9 @@ static void cancel_queued(ok_app *app)
     }
 }
 
-/* Deliver finished jobs to clients that are still waiting for them. */
-static void collect_done(ok_app *app, int stopping, long long now)
+/* Deliver finished jobs to clients that are still waiting for them. While
+ * stopping, a job that completes at or after the drain end gets no reply. */
+static void collect_done(ok_app *app, int stopping, long long drain_until)
 {
     job *d;
     pipe_drain(app->done_pipe[0]); /* before taking the list: no lost wake-up */
@@ -630,9 +671,14 @@ static void collect_done(ok_app *app, int stopping, long long now)
         job *n = d->next;
         conn *c = app->conns[d->slot];
         if (c && c->job == d) {
+            long long t = now_ms();
             c->job = NULL;
-            finish_handler(app, c, &d->res, d->rc, d->req.is_head, now);
-            on_write(app, c, stopping, now); /* try at once; usually completes */
+            if (stopping && t >= drain_until) {
+                c->state = 0;
+            } else {
+                finish_handler(app, c, &d->res, d->rc, d->req.is_head, t); /* fresh window */
+                on_write(app, c, stopping, drain_until); /* try at once; usually completes */
+            }
             if (!c->state) conn_close(app, d->slot);
         }
         job_free(d);
@@ -646,11 +692,7 @@ static void stop_workers(ok_app *app)
 {
     job *d;
     if (!app->nthreads) return;
-    cancel_queued(app);
-    pthread_mutex_lock(&app->qmu);
-    app->q_stop = 1;
-    pthread_cond_broadcast(&app->qcv);
-    pthread_mutex_unlock(&app->qmu);
+    cancel_queued(app); /* latches q_stop */
     for (unsigned k = 0; k < app->nthreads; k++) pthread_join(app->threads[k], NULL);
     app->nthreads = 0;
     d = app->done;
@@ -665,7 +707,8 @@ static void stop_workers(ok_app *app)
 
 /* Enter the stopping phase: no more accepts or reads. Only responses already
  * being written or computed by a running handler survive, for at most
- * DRAIN_MS; handler jobs still waiting in the queue are dropped. */
+ * DRAIN_MS; handler jobs still waiting in the queue are dropped. With workers
+ * this latches q_stop, so call it before draining the stop byte. */
 static void begin_stop(ok_app *app)
 {
     close(app->lfd);
@@ -696,6 +739,10 @@ int ok_app_run(ok_app *app)
     signal(SIGPIPE, SIG_IGN);
 #endif
     app->q_stop = 0;
+    if (wake_drain(app)) { /* stopped before run: start no worker at all */
+        run_cleanup(app);
+        return 0;
+    }
     for (unsigned k = 0; k < app->cfg.workers; k++) {
         if ((e = pthread_create(&app->threads[k], NULL, worker_main, app)) != 0) {
             errno = e;
@@ -750,32 +797,38 @@ int ok_app_run(ok_app *app)
             goto fatal;
         }
         now = now_ms();
-        /* A stop seen in this batch wins over every other event in it. */
-        if (app->pfd[0].revents && wake_drain(app) && !stopping) {
-            stopping = 1;
-            drain_until = now + DRAIN_MS;
-            begin_stop(app);
+        /* A stop seen in this batch wins over every other event in it. The
+         * queue is stopped (q_stop latched) before the byte is drained. */
+        if (app->pfd[0].revents) {
+            if (!stopping) {
+                stopping = 1;
+                drain_until = now + DRAIN_MS;
+                begin_stop(app);
+            }
+            wake_drain(app);
         }
-        if (dk >= 0 && app->pfd[dk].revents) collect_done(app, stopping, now);
+        if (stopping && now >= drain_until) continue; /* the top of the loop ends it */
+        if (dk >= 0 && app->pfd[dk].revents) collect_done(app, stopping, drain_until);
         for (size_t k = first; k < n; k++) {
             size_t i = app->pmap[k];
             conn *c = app->conns[i];
             if (!app->pfd[k].revents || !c) continue; /* !c: closed by begin_stop */
             if (c->state == C_READ) {
                 /* A handler may have called ok_app_stop: honour it before
-                 * reading any further connection of this batch. */
-                if (on_read(app, c, i, now) && !stopping && wake_drain(app)) {
+                 * reading any further connection of this batch. (Inline
+                 * handlers only: with workers, reads never run one.) */
+                if (on_read(app, c, i, now_ms()) && !stopping && wake_drain(app)) {
                     stopping = 1;
-                    drain_until = now + DRAIN_MS;
+                    drain_until = now_ms() + DRAIN_MS;
                     begin_stop(app); /* keeps c: it is now in C_WRITE */
                 }
-            } else if (c->state == C_WRITE) on_write(app, c, stopping, now);
+            } else if (c->state == C_WRITE) on_write(app, c, stopping, drain_until);
             else on_linger(c);
             if (c->state == C_WRITE && app->pfd[k].events == POLLIN)
-                on_write(app, c, stopping, now); /* try at once; usually completes */
+                on_write(app, c, stopping, drain_until); /* try at once; usually completes */
             if (!c->state) conn_close(app, i);
         }
-        if (!stopping && lk >= 0 && app->pfd[lk].revents) accept_some(app, now);
+        if (!stopping && lk >= 0 && app->pfd[lk].revents) accept_some(app, now_ms());
     }
     run_cleanup(app);
     return 0;
