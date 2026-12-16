@@ -36,12 +36,42 @@ static int authority_ok(const char *v, const char *port)
     return *r == ':' && strcmp(r + 1, port) == 0;
 }
 
+/* Methods that reach ok_config.write_handler (RFC 9110 + RFC 4918 WebDAV). */
+static const char *const write_methods[] = { "POST", "PUT", "PATCH", "DELETE", "PROPFIND", "PROPPATCH",
+                                             "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK" };
+
+int ok__is_write_method(const char *m)
+{
+    for (size_t i = 0; m && i < sizeof write_methods / sizeof write_methods[0]; i++)
+        if (strcmp(m, write_methods[i]) == 0) return 1;
+    return 0;
+}
+
+/* Content-Length = 1*DIGIT; at most 19 digits so it cannot overflow. */
+static int parse_length(const char *v, unsigned long long *out)
+{
+    unsigned long long n = 0;
+    size_t i;
+    for (i = 0; v[i]; i++) {
+        if (v[i] < '0' || v[i] > '9' || i >= 19) return -1;
+        n = n * 10 + (unsigned)(v[i] - '0');
+    }
+    if (i == 0) return -1;
+    *out = n;
+    return 0;
+}
+
 int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
+{
+    return ok__parse_request_ex(buf, len, port, 0, req);
+}
+
+int ok__parse_request_ex(char *buf, size_t len, unsigned port, int writes, ok_request *req)
 {
     char *p = buf, *end = buf + len, *sp, *target, *line;
     char portstr[8];
-    const char *host = NULL, *origin = NULL;
-    int nhost = 0, norigin = 0, nheaders = 0;
+    const char *host = NULL, *origin = NULL, *te = NULL, *cl = NULL, *expect = NULL, *fetch_site = NULL;
+    int nhost = 0, norigin = 0, nheaders = 0, nte = 0, ncl = 0, nexpect = 0, nsite = 0, body_ok;
     size_t tlen;
 
     /* Known before any validation, so even early error replies omit the body. */
@@ -59,6 +89,7 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     if (sp == p || sp >= end || *sp != ' ') return 400;
     *sp = '\0';
     req->method = p;
+    body_ok = writes && ok__is_write_method(p);
     target = sp + 1;
     for (sp = target; sp < end && (unsigned char)*sp > 0x20 && (unsigned char)*sp < 0x7F; sp++) {}
     tlen = (size_t)(sp - target);
@@ -93,8 +124,14 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
             if (((unsigned char)*q < 0x20 && *q != '\t') || *q == 0x7F) return 400;
         if (ok__ieq(name, "host")) nhost++, host = val;
         else if (ok__ieq(name, "origin")) norigin++, origin = val;
-        else if (ok__ieq(name, "transfer-encoding")) return 400;
-        else if (ok__ieq(name, "content-length") && strcmp(val, "0") != 0) return 400;
+        else if (ok__ieq(name, "transfer-encoding")) {
+            if (!body_ok) return 400; /* no bodies outside write methods */
+            nte++, te = val;
+        } else if (ok__ieq(name, "content-length")) {
+            if (!body_ok && strcmp(val, "0") != 0) return 400;
+            ncl++, cl = val;
+        } else if (body_ok && ok__ieq(name, "expect")) nexpect++, expect = val;
+        else if (body_ok && ok__ieq(name, "sec-fetch-site")) nsite++, fetch_site = val;
         p = eol + 2;
     }
 
@@ -105,7 +142,28 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
         const char *r = iprefix(origin, "http://");
         if (!r || !authority_ok(r, portstr)) return 403;
     }
-    if (!req->is_head && strcmp(req->method, "GET") != 0) return 405;
+    if (!req->is_head && strcmp(req->method, "GET") != 0 && !body_ok) return 405;
+    if (body_ok) {
+        /* Exactly one unambiguous framing; anything a proxy could read
+         * differently (duplicates, lists, CL + TE) is refused. */
+        req->is_write = 1;
+        if (ncl > 1 || nte > 1 || nexpect > 1 || nsite > 1 || (ncl && nte)) return 400;
+        /* Browsers send Sec-Fetch-Site; only same-origin pages and direct
+         * navigation ("none") may write. Origin was checked above. */
+        if (fetch_site && strcmp(fetch_site, "same-origin") != 0 && strcmp(fetch_site, "none") != 0)
+            return 403;
+        if (te) {
+            if (!ok__ieq(te, "chunked")) return 501;
+            req->body_mode = OK_BODY_CHUNKED;
+        } else if (cl) {
+            if (parse_length(cl, &req->content_length) != 0) return 400;
+            req->body_mode = req->content_length ? OK_BODY_LENGTH : OK_BODY_NONE;
+        }
+        if (expect) {
+            if (!ok__ieq(expect, "100-continue")) return 417;
+            req->expect_continue = 1;
+        }
+    }
 
     req->headers = line + 10;
     req->headers_len = (size_t)(p - (line + 10));
@@ -117,6 +175,9 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     }
     return 0;
 }
+
+int ok_req_body_fd(const ok_request *r) { return r && r->body_size ? r->body_fd : -1; }
+size_t ok_req_body_size(const ok_request *r) { return r ? r->body_size : 0; }
 
 int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
 {
@@ -152,26 +213,54 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
     "Cross-Origin-Resource-Policy: same-origin\r\n" \
     "Connection: close\r\n"
 #define HEAD_ALLOW "Allow: GET, HEAD\r\n"
+#define HEAD_ALLOW_W \
+    "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n"
+#define HEAD_RANGES "Accept-Ranges: bytes\r\n"
 #define LIT(s) (sizeof(s) - 1)
 _Static_assert(63 /* status line: num[64] */ +
                    LIT("Content-Type: ") + OK_MIME_MAX + LIT("\r\nContent-Length: ") + 20 + 2 +
+                   LIT(HEAD_RANGES) + LIT("Content-Range: bytes -/\r\n") + 3 * 20 +
                    LIT(HEAD_IMMUTABLE) + LIT("ETag: \"\"\r\n") + OK_MAX_ETAG + LIT(HEAD_BASE) +
-                   LIT(HEAD_ALLOW) + OK_RES_EXTRA_MAX + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
+                   LIT(HEAD_ALLOW_W) + OK_RES_EXTRA_MAX + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
                "OK_HEAD_MAX too small for the worst-case reply head");
+_Static_assert(LIT("Content-Range: bytes -/\r\n") + 3 * 20 < 96, "Content-Range fits num[96]");
 
 size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body_len,
                 const ok_response *meta)
 {
-    char num[64];
+    return ok__head_ex(dst, cap, status, mime, body_len, meta, 0);
+}
+
+size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t body_len,
+                   const ok_response *meta, int allow_write)
+{
+    char num[96];
     ok_buf b = { dst, cap, 0 };
+    int kind = meta ? meta->kind : OK_RK_BODY;
     snprintf(num, sizeof num, "HTTP/1.1 %d %s\r\n", status, ok__reason(status));
     ok__puts(&b, num);
-    if (status != 304) { /* a 304 describes the cached body: no type, no length */
-        snprintf(num, sizeof num, "\r\nContent-Length: %zu\r\n", body_len);
-        ok__puts(&b, "Content-Type: ");
-        ok__puts(&b, mime);
-        ok__puts(&b, num);
+    /* A 304 describes the cached body and a 204 has none: no type, no length. */
+    if (status != 304 && status != 204) {
+        if (mime && *mime) {
+            ok__puts(&b, "Content-Type: ");
+            ok__puts(&b, mime);
+            ok__puts(&b, "\r\n");
+        }
+        if (kind != OK_RK_SSE) { /* an event stream ends with the connection */
+            if (kind == OK_RK_FILE)
+                snprintf(num, sizeof num, "Content-Length: %lld\r\n", meta->file_len);
+            else
+                snprintf(num, sizeof num, "Content-Length: %zu\r\n", body_len);
+            ok__puts(&b, num);
+        }
     }
+    if (kind == OK_RK_FILE) ok__puts(&b, HEAD_RANGES);
+    if (meta && meta->crange == 1)
+        snprintf(num, sizeof num, "Content-Range: bytes %lld-%lld/%lld\r\n", meta->file_off,
+                 meta->file_off + meta->file_len - 1, meta->file_size);
+    else if (meta && meta->crange == 2)
+        snprintf(num, sizeof num, "Content-Range: bytes */%lld\r\n", meta->file_size);
+    if (meta && meta->crange) ok__puts(&b, num);
     ok__puts(&b, meta && meta->immutable ? HEAD_IMMUTABLE : "Cache-Control: no-store\r\n");
     if (meta && meta->etag[0]) {
         ok__puts(&b, "ETag: \"");
@@ -179,7 +268,7 @@ size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body
         ok__puts(&b, "\"\r\n");
     }
     ok__puts(&b, HEAD_BASE);
-    if (status == 405) ok__puts(&b, HEAD_ALLOW);
+    if (status == 405) ok__puts(&b, allow_write ? HEAD_ALLOW_W : HEAD_ALLOW);
     if (meta) ok__puts(&b, meta->extra);
     ok__puts(&b, "\r\n");
     if (b.len >= cap) return 0;

@@ -16,6 +16,9 @@ typedef struct ok_budget {
 int ok__budget_take(ok_budget *b, size_t n); /* 0, or -1 if over cap */
 void ok__budget_give(ok_budget *b, size_t n);
 
+/* Request body framing found by ok__parse_request_ex (write methods only). */
+enum { OK_BODY_NONE = 0, OK_BODY_LENGTH, OK_BODY_CHUNKED };
+
 struct ok_request {
     const char *method;
     const char *path;
@@ -23,6 +26,12 @@ struct ok_request {
     const char *headers;   /* parsed header lines (see ok__parse_request) */
     size_t headers_len;
     int is_head;
+    int is_write;          /* a write method (only with writes enabled) */
+    int body_mode;         /* OK_BODY_* */
+    int expect_continue;   /* "Expect: 100-continue" */
+    unsigned long long content_length; /* OK_BODY_LENGTH */
+    int body_fd;           /* spooled body; meaningful only if body_size > 0 */
+    size_t body_size;
 };
 
 #define OK_RES_EXTRA_MAX 384 /* bytes of ok_res_header lines per response */
@@ -32,13 +41,23 @@ struct ok_request {
  * OK_MAX_ETAG tag, base headers, Allow, full extras, NUL) fits. */
 #define OK_HEAD_MAX 1280
 
+/* ok_response.kind: what the body is. FILE and SSE own `fd`. */
+enum { OK_RK_BODY = 0, OK_RK_FILE, OK_RK_SSE };
+
 struct ok_response {
     int status;            /* 0 = not set */
     int overload;          /* a setter failed with ENOBUFS/ENOMEM -> 503 */
-    char mime[128];        /* validated Content-Type */
+    char mime[128];        /* validated Content-Type ("" = none) */
     size_t len;
     char *heap;            /* owned body of len bytes when len > OK_MAX_BODY */
     ok_budget *budget;     /* heap is accounted here */
+    /* Body kind; reset by every successful body setter (the fd is closed). */
+    int kind;              /* OK_RK_* */
+    int fd;                /* owned dup when kind != OK_RK_BODY */
+    long long file_off;    /* FILE: first byte to send */
+    long long file_len;    /* FILE: bytes to send (Content-Length) */
+    long long file_size;   /* FILE 206 / 416: complete length for Content-Range */
+    int crange;            /* 0 none, 1 "bytes a-b/size", 2 "bytes STAR/size" (416) */
     /* Reply metadata; cleared by every successful body setter. */
     int immutable;         /* 1 = private immutable Cache-Control, else no-store */
     unsigned nextra;       /* lines in extra[] (<= OK_MAX_RES_HEADERS) */
@@ -47,7 +66,8 @@ struct ok_response {
     char body[OK_MAX_BODY]; /* must stay last: jobs clear everything before it */
 };
 
-/* Free res->heap (returning its budget) and clear the response. */
+/* Free res->heap (returning its budget), close an owned fd and clear the
+ * response. */
 void ok__res_reset(ok_response *res);
 
 /* Bounded string builder; `overflow` latches once cap is exceeded. */
@@ -74,10 +94,25 @@ int ok__ieq(const char *a, const char *b); /* ASCII case-insensitive equality */
  * it contains NULs, so copy it with memcpy. */
 int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req);
 
+/* Same, with write methods enabled when `writes` is non-zero: POST, PUT,
+ * PATCH, DELETE and the WebDAV methods are accepted (req->is_write) with
+ * strict body framing: one Content-Length of 1..19 digits, or exactly one
+ * "Transfer-Encoding: chunked" (other codings 501), never both (400). They
+ * also need an "Expect" of 100-continue if any (else 417) and a
+ * Sec-Fetch-Site of same-origin or none if any (else 403). GET/HEAD and
+ * writes == 0 behave exactly like ok__parse_request. */
+int ok__parse_request_ex(char *buf, size_t len, unsigned port, int writes, ok_request *req);
+int ok__is_write_method(const char *method);
+
 /* Serialize the status line and headers. `meta` (NULL for host replies)
- * adds a handler's Cache-Control policy, ETag and X- lines; 304 gets no
- * Content-Type or Content-Length. Returns length or 0 if no fit. */
+ * adds a handler's Cache-Control policy, ETag and X- lines and its body
+ * kind (file: Content-Length from the range, Accept-Ranges, Content-Range;
+ * event stream: no Content-Length); 204/304 get no Content-Type or
+ * Content-Length, an empty mime no Content-Type. Returns length or 0 if no
+ * fit. ok__head_ex: `allow_write` lists the write methods in a 405 Allow. */
 size_t ok__head(char *dst, size_t cap, int status, const char *mime,
                 size_t body_len, const ok_response *meta);
+size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime,
+                   size_t body_len, const ok_response *meta, int allow_write);
 
 #endif

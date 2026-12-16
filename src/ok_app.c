@@ -6,6 +6,16 @@
  * list -> main under qmu, and the done pipe wakes the poll loop. Workers
  * never touch connections; a finished job whose connection is gone is freed.
  *
+ * Transport (0.2 opt-in): write methods go to cfg.write_handler after their
+ * body has been framed (Content-Length or chunked) and spooled to an
+ * unlinked temporary file by this thread (C_BODY), so a handler only ever
+ * sees a complete body. ok_res_file replies stream from a dup'ed fd with
+ * pread into out[] (C_WRITE); ok_res_sse replies relay a pipe into out[]
+ * (C_SSE), reading the pipe only when out[] is empty, so the pipe itself is
+ * the backpressure. Uploads, file streams and backlogged event streams use a
+ * progress deadline (progress(), sent_progress(), stream_moving()); an idle
+ * event stream has none. No worker is held by either.
+ *
  * Stop requests travel only through the non-blocking self-pipe wake[]: the
  * writer side (ok_app_stop, signal handler) does nothing but write(2) one
  * byte, and the loop keeps its "stopping" state in locals. There is no
@@ -23,9 +33,12 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,8 +54,18 @@
 #define ACCEPT_BURST 64
 #define WRITE_BURST 262144 /* bytes per on_write call; the rest waits for POLLOUT */
 #define QUEUE_MAX 64 /* jobs waiting for a free worker; more -> 503 busy */
+/* Uploads, file downloads and backlogged event streams must move this many
+ * bytes per timeout_ms (a fresh window starts each time they do), so a
+ * trickling client cannot hold a slot for long: about 13 KB/s with the
+ * default 5 s timeout. Sends are judged by what the client acknowledged
+ * (SIOCOUTQ), not by what the kernel buffered (see stream_moving()). */
+#define MIN_PROGRESS 65536
 
-enum { C_READ = 1, C_WRITE, C_LINGER, C_WORK };
+enum { C_READ = 1, C_WRITE, C_LINGER, C_WORK, C_BODY, C_SSE };
+
+/* Chunked request body parser states (RFC 9112 7.1, without extensions or
+ * trailer fields, which are refused). */
+enum { CS_SIZE, CS_SIZE_LF, CS_DATA, CS_DATA_CR, CS_DATA_LF, CS_END_CR, CS_END_LF };
 
 /* A dynamic request handed to a worker. Owned by the queue, then by the
  * worker running it, then by the done list; only the loop thread frees it. */
@@ -51,9 +74,10 @@ typedef struct job {
     size_t slot;                  /* conns[] index of the requesting client */
     ok_handler handler;
     int rc;
+    int body_fd;                  /* owned request body spool, or -1 */
     ok_request req;               /* points into data[] */
     ok_response res;
-    char data[];                  /* path NUL query NUL header lines (ok_req_header) */
+    char data[];                  /* method NUL path NUL query NUL header lines (ok_req_header) */
 } job;
 
 typedef struct conn {
@@ -65,8 +89,21 @@ typedef struct conn {
     size_t body_len, body_off;
     char *heap;                   /* owned, budgeted body (== body) or NULL */
     job *job;                     /* C_WORK: its queued or running job */
+    int stream;                   /* deadline is a progress window (progress()) */
+    size_t win;                   /* bytes moved in the current window */
+    unsigned long long sent;      /* stream: reply bytes handed to the kernel */
+    unsigned long long mark;      /* stream: bytes acknowledged when the window began */
+    int spool;                    /* C_BODY / inline write handler: body file, or -1 */
+    int ffd;                      /* C_WRITE: file being sent from foff, or -1 */
+    int sfd;                      /* C_SSE: event source (counted in nsse), or -1 */
+    long long foff, fleft;
+    int bmode, cstate;            /* C_BODY: OK_BODY_LENGTH/CHUNKED, CS_* */
+    unsigned cdigits;             /* hex digits of the current chunk size */
+    unsigned long long bleft;     /* bytes left in the body or the current chunk */
+    unsigned long long btotal;    /* body bytes spooled so far */
+    ok_request req;               /* parsed head; points into in[] */
     char in[OK_MAX_REQUEST];
-    char out[OK_HEAD_MAX + OK_MAX_BODY];
+    char out[OK_HEAD_MAX + OK_MAX_BODY]; /* reply head/body; body and stream chunks */
 } conn;
 
 struct ok_app {
@@ -81,6 +118,9 @@ struct ok_app {
     size_t *pmap;          /* pfd index -> conn slot */
     ok_response res;       /* loop-thread scratch: inline handlers, errors */
     ok_budget budget;      /* heap bodies of all responses */
+    size_t max_upload;     /* effective body cap (write_handler only) */
+    unsigned nsse, sse_cap; /* open event streams; at most max_clients / 2 */
+    char spool_dir[256];   /* $TMPDIR if usable, else "" (then /var/tmp, /tmp) */
     int sig_installed;
     int sync_init;         /* budget.mu, qmu, qcv initialised */
     struct sigaction old_int, old_term;
@@ -126,7 +166,7 @@ static int path_ok(const char *p)
 static int config_ok(const ok_config *c)
 {
     if (!c || c->port > 65535 || c->max_clients > 1024 || c->timeout_ms > 60000 ||
-        c->workers > OK_MAX_WORKERS ||
+        c->workers > OK_MAX_WORKERS || c->max_upload > OK_MAX_UPLOAD ||
         (c->route_count && !c->routes) || (c->asset_count && !c->assets))
         return 0;
     for (size_t i = 0; i < c->route_count; i++) {
@@ -157,10 +197,19 @@ ok_app *ok_app_open(const ok_config *cfg)
     app->cfg = *cfg;
     if (!app->cfg.max_clients) app->cfg.max_clients = OK_DEFAULT_MAX_CLIENTS;
     if (!app->cfg.timeout_ms) app->cfg.timeout_ms = OK_DEFAULT_TIMEOUT_MS;
+    if (app->cfg.write_handler)
+        app->max_upload = app->cfg.max_upload ? app->cfg.max_upload : OK_DEFAULT_MAX_UPLOAD;
+    app->sse_cap = app->cfg.max_clients / 2 ? app->cfg.max_clients / 2 : 1;
+    {
+        const char *t = getenv("TMPDIR"); /* read once, here, not from the loop */
+        if (t && t[0] == '/' && strlen(t) < sizeof app->spool_dir)
+            memcpy(app->spool_dir, t, strlen(t) + 1);
+    }
     app->lfd = app->wake[0] = app->wake[1] = app->done_pipe[0] = app->done_pipe[1] = -1;
     app->conns = calloc(app->cfg.max_clients, sizeof *app->conns);
-    app->pfd = calloc(app->cfg.max_clients + 3, sizeof *app->pfd);
-    app->pmap = calloc(app->cfg.max_clients + 3, sizeof *app->pmap);
+    /* wake, done, listener + up to two per connection (event stream: socket and pipe) */
+    app->pfd = calloc(2 * (size_t)app->cfg.max_clients + 3, sizeof *app->pfd);
+    app->pmap = calloc(2 * (size_t)app->cfg.max_clients + 3, sizeof *app->pmap);
     if (app->cfg.workers) app->threads = calloc(app->cfg.workers, sizeof *app->threads);
     if (!app->conns || !app->pfd || !app->pmap || (app->cfg.workers && !app->threads)) goto fail;
     if ((e = pthread_mutex_init(&app->budget.mu, NULL)) != 0) { errno = e; goto fail; }
@@ -274,11 +323,28 @@ static void conn_free_heap(ok_app *app, conn *c)
     c->body_len = c->body_off = 0;
 }
 
+/* Release everything a connection holds besides its socket: heap body,
+ * body spool, file and event source (closing it makes the producer's next
+ * write fail with EPIPE). */
+static void conn_release(ok_app *app, conn *c)
+{
+    conn_free_heap(app, c);
+    if (c->spool >= 0) close(c->spool);
+    if (c->ffd >= 0) close(c->ffd);
+    if (c->sfd >= 0) {
+        close(c->sfd);
+        app->nsse--;
+    }
+    c->spool = c->ffd = c->sfd = -1;
+    c->fleft = 0;
+    c->stream = 0;
+}
+
 /* A queued job of this conn must already be gone (begin_stop/stop_workers);
  * a running one is orphaned and freed when it reaches the done list. */
 static void conn_close(ok_app *app, size_t i)
 {
-    conn_free_heap(app, app->conns[i]);
+    conn_release(app, app->conns[i]);
     close(app->conns[i]->fd);
     free(app->conns[i]);
     app->conns[i] = NULL;
@@ -287,7 +353,8 @@ static void conn_close(ok_app *app, size_t i)
 
 static void job_free(job *j)
 {
-    ok__res_reset(&j->res);
+    ok__res_reset(&j->res); /* closes a file/event fd nobody took */
+    if (j->body_fd >= 0) close(j->body_fd);
     free(j);
 }
 
@@ -327,16 +394,16 @@ void ok_app_free(ok_app *app)
 static int reply(ok_app *app, conn *c, int status, const char *mime, const void *body,
                  size_t len, int copy, int head_only, const ok_response *meta, long long now)
 {
-    int rc = 0;
-    conn_free_heap(app, c);
-    c->out_len = ok__head(c->out, OK_HEAD_MAX, status, mime, len, meta);
+    int rc = 0, wr = app->cfg.write_handler != NULL;
+    conn_release(app, c);
+    c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, mime, len, meta, wr);
     c->out_off = c->body_off = c->body_len = 0;
     c->body = NULL;
     if (!c->out_len) { /* cannot happen with validated mimes; fail safe */
         status = 500;
         len = 0;
         rc = -1;
-        c->out_len = ok__head(c->out, OK_HEAD_MAX, status, "text/plain", 0, NULL);
+        c->out_len = ok__head_ex(c->out, OK_HEAD_MAX, status, "text/plain", 0, NULL, wr);
     }
     if (!head_only && len) {
         if (copy) {
@@ -360,33 +427,60 @@ static void reply_error(ok_app *app, conn *c, int status, int head_only, long lo
     case 404: msg = "not found"; break;
     case 405: msg = "method not allowed"; break;
     case 408: msg = "request timeout"; break;
+    case 413: msg = "content too large"; break;
     case 414: msg = "uri too long"; break;
+    case 417: msg = "expectation failed"; break;
     case 431: msg = "headers too large"; break;
     case 500: msg = "internal error"; break;
+    case 501: msg = "not implemented"; break;
     case 503: msg = "busy"; break;
     case 505: msg = "http version not supported"; break;
+    case 507: msg = "insufficient storage"; break;
     default: msg = "bad request"; status = 400; break;
     }
     ok_res_error(&app->res, status, msg);
     reply(app, c, status, app->res.mime, app->res.body, app->res.len, 1, head_only, NULL, now);
 }
 
-/* Send a handler's result. A heap body moves to the connection (freed when
- * written or on close); for HEAD it stays in res, which the caller resets. */
+/* Send a handler's result. A heap body, file or event source moves to the
+ * connection (released when written or on close); for HEAD it stays in res,
+ * which the caller resets. */
 static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int head_only,
                            long long now)
 {
     if (rc != 0 || !res->status) {
         reply_error(app, c, res->overload ? 503 : 500, head_only, now);
-    } else if (!res->heap) {
+    } else if (res->kind == OK_RK_SSE && !head_only && app->nsse >= app->sse_cap) {
+        reply_error(app, c, 503, 0, now); /* streams may not take every slot */
+    } else if (!res->heap && res->kind == OK_RK_BODY) {
         reply(app, c, res->status, res->mime, res->body, res->len, 1, head_only, res, now);
     } else if (reply(app, c, res->status, res->mime, NULL, res->len, 0, 1, res, now) == 0 &&
                !head_only) {
-        c->heap = res->heap;
-        c->body = (const unsigned char *)res->heap;
-        c->body_len = res->len;
-        res->heap = NULL; /* budget moves with it */
-        res->len = 0;
+        if (res->heap) {
+            c->heap = res->heap;
+            c->body = (const unsigned char *)res->heap;
+            c->body_len = res->len;
+            res->heap = NULL; /* budget moves with it */
+            res->len = 0;
+        } else if (res->kind == OK_RK_FILE && res->file_len > 0) {
+            c->ffd = res->fd;
+            c->foff = res->file_off;
+            c->fleft = res->file_len;
+            c->stream = 1;
+            c->win = 0;
+            c->sent = c->mark = 0;
+            res->kind = OK_RK_BODY; /* fd moved */
+            res->fd = -1;
+        } else if (res->kind == OK_RK_SSE) {
+            c->sfd = res->fd;
+            app->nsse++;
+            c->state = C_SSE; /* the head is pending in out[]; deadline from reply() */
+            c->stream = 1;
+            c->win = 0;
+            c->sent = c->mark = 0;
+            res->kind = OK_RK_BODY;
+            res->fd = -1;
+        }
     }
 }
 
@@ -394,32 +488,47 @@ static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int h
 static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_request *req,
                       long long now)
 {
-    size_t pl = strlen(req->path), ql = strlen(req->query), hl = req->headers_len;
+    size_t ml = strlen(req->method), pl = strlen(req->path), ql = strlen(req->query);
+    size_t hl = req->headers_len;
     job *j = NULL;
+    char *d;
     int full;
 
     pthread_mutex_lock(&app->qmu);
     full = app->q_len >= QUEUE_MAX;
     pthread_mutex_unlock(&app->qmu);
-    if (full || !(j = malloc(sizeof *j + pl + ql + 2 + hl))) {
-        reply_error(app, c, 503, req->is_head, now);
+    if (full || !(j = malloc(sizeof *j + ml + pl + ql + 3 + hl))) {
+        reply_error(app, c, 503, req->is_head, now); /* also drops a body spool */
         return;
     }
     j->next = NULL;
     j->slot = slot;
     j->handler = h;
     j->rc = 0;
+    memset(&j->req, 0, sizeof j->req);
     memset(&j->res, 0, offsetof(ok_response, body));
     j->res.budget = &app->budget;
-    memcpy(j->data, req->path, pl + 1);
-    memcpy(j->data + pl + 1, req->query, ql + 1);
-    if (hl) memcpy(j->data + pl + ql + 2, req->headers, hl); /* contains NULs */
-    j->req.method = req->is_head ? "HEAD" : "GET";
-    j->req.path = j->data;
-    j->req.query = j->data + pl + 1;
-    j->req.headers = j->data + pl + ql + 2;
+    d = j->data;
+    memcpy(d, req->method, ml + 1);
+    memcpy(d + ml + 1, req->path, pl + 1);
+    memcpy(d + ml + pl + 2, req->query, ql + 1);
+    if (hl) memcpy(d + ml + pl + ql + 3, req->headers, hl); /* contains NULs */
+    j->req.method = d;
+    j->req.path = d + ml + 1;
+    j->req.query = d + ml + pl + 2;
+    j->req.headers = d + ml + pl + ql + 3;
     j->req.headers_len = hl;
     j->req.is_head = req->is_head;
+    j->req.is_write = req->is_write;
+    /* The body spool moves to the job: it must outlive this connection if
+     * the client goes away while the handler runs. */
+    j->body_fd = -1;
+    j->req.body_fd = -1;
+    if (req->body_size) {
+        j->body_fd = j->req.body_fd = c->spool;
+        j->req.body_size = req->body_size;
+        c->spool = -1;
+    }
     c->job = j;
     c->state = C_WORK;
     c->deadline = LLONG_MAX; /* handlers bound their own time; see docs/host.md */
@@ -432,35 +541,332 @@ static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_
     pthread_mutex_unlock(&app->qmu);
 }
 
+/* ---- request bodies (write_handler) ---- */
+
+/* Receiving: grant a fresh deadline window once MIN_PROGRESS body bytes
+ * arrived in this one. */
+static void progress(const ok_app *app, conn *c, size_t n, long long now)
+{
+    c->win += n;
+    if (c->win >= MIN_PROGRESS) {
+        c->win = 0;
+        c->deadline = now + app->cfg.timeout_ms;
+    }
+}
+
+/* Stream bytes the client has acknowledged: sent minus what the kernel still
+ * queues (unsent + unacked). -1 where the platform cannot tell. */
+static int acked(const conn *c, unsigned long long *out)
+{
+#ifdef SIOCOUTQ
+    int q;
+    if (ioctl(c->fd, SIOCOUTQ, &q) != 0 || q < 0) return -1;
+    *out = (unsigned long long)q >= c->sent ? 0 : c->sent - (unsigned long long)q;
+    return 0;
+#else
+    (void)c, (void)out;
+    return -1;
+#endif
+}
+
+/* Start a send window: deadline in timeout_ms, judged from what is acked now. */
+static void stream_window(const ok_app *app, conn *c, long long now)
+{
+    unsigned long long a;
+    c->win = 0;
+    c->deadline = now + app->cfg.timeout_ms;
+    c->mark = acked(c, &a) == 0 ? a : c->sent;
+}
+
+/* Sending: n more bytes went into the socket buffer. That is only a hint
+ * (the buffer may hold megabytes), but it keeps a fast stream from ever
+ * reaching stream_moving(). */
+static void sent_progress(const ok_app *app, conn *c, size_t n, long long now)
+{
+    c->sent += n;
+    c->win += n;
+    if (c->win >= MIN_PROGRESS) stream_window(app, c, now);
+}
+
+/* A stream's deadline has passed. With a large send buffer, POLLOUT can stay
+ * off for longer than timeout_ms while a steady client drains it, so judge
+ * by acknowledged bytes: if the client took MIN_PROGRESS since the window
+ * began (or everything), start a new window; else it is stalled. */
+static int stream_moving(const ok_app *app, conn *c, long long now)
+{
+    unsigned long long a;
+    if (!c->stream || acked(c, &a) != 0) return 0;
+    if (a < c->sent && (a <= c->mark || a - c->mark < MIN_PROGRESS)) return 0;
+    stream_window(app, c, now);
+    return 1;
+}
+
+/* An anonymous regular file for a request body: O_TMPFILE (never linked)
+ * in $TMPDIR, /var/tmp or /tmp, else a mkstemp file unlinked at once. */
+static int spool_open(const ok_app *app)
+{
+    const char *dirs[3] = { app->spool_dir, "/var/tmp", "/tmp" };
+    char path[sizeof app->spool_dir + 32];
+    for (int k = 0; k < 3; k++) {
+        int fd;
+        if (!dirs[k][0]) continue;
+#ifdef O_TMPFILE
+        if ((fd = open(dirs[k], O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)) >= 0) return fd;
+        if (errno == EMFILE || errno == ENFILE) return -1;
+#endif
+        if (snprintf(path, sizeof path, "%s/.okcore-body-XXXXXX", dirs[k]) >= (int)sizeof path) continue;
+#if defined(__linux__)
+        fd = mkostemp(path, O_CLOEXEC);
+#else
+        if ((fd = mkstemp(path)) >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+            unlink(path);
+            close(fd);
+            fd = -1;
+        }
+#endif
+        if (fd >= 0) {
+            unlink(path);
+            return fd;
+        }
+        if (errno == EMFILE || errno == ENFILE) return -1;
+    }
+    return -1;
+}
+
+/* Returns 0, or 507 (disk full / quota / too big) or 500. */
+static int spool_write(int fd, const char *p, size_t n)
+{
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return errno == ENOSPC || errno == EFBIG
+#ifdef EDQUOT
+                           || errno == EDQUOT
+#endif
+                       ? 507
+                       : 500;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int hexval(int ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+/* Feed request body bytes to the spool. Returns 0 (need more), 1 (complete;
+ * any further bytes are ignored, one request per connection) or an HTTP
+ * error status. Chunk sizes count against max_upload before their data
+ * arrives; extensions, trailer fields, bare LF and >16 hex digits are 400. */
+static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
+{
+    size_t i = 0;
+    int st;
+    if (c->bmode == OK_BODY_LENGTH) {
+        size_t k = n < c->bleft ? n : (size_t)c->bleft;
+        if ((st = spool_write(c->spool, p, k)) != 0) return st;
+        c->bleft -= k;
+        c->btotal += k;
+        return c->bleft == 0;
+    }
+    while (i < n) {
+        int ch = (unsigned char)p[i], v;
+        switch (c->cstate) {
+        case CS_SIZE:
+            if ((v = hexval(ch)) >= 0) {
+                if (++c->cdigits > 16) return 400;
+                c->bleft = c->bleft * 16 + (unsigned)v; /* <= max_upload * 16 + 15: no overflow */
+                if (c->bleft > app->max_upload - c->btotal) return 413;
+            } else if (ch == '\r' && c->cdigits) {
+                c->cstate = CS_SIZE_LF;
+            } else {
+                return 400;
+            }
+            i++;
+            break;
+        case CS_SIZE_LF:
+            if (ch != '\n') return 400;
+            c->cstate = c->bleft ? CS_DATA : CS_END_CR;
+            i++;
+            break;
+        case CS_DATA: {
+            size_t k = n - i < c->bleft ? n - i : (size_t)c->bleft;
+            if ((st = spool_write(c->spool, p + i, k)) != 0) return st;
+            c->bleft -= k;
+            c->btotal += k;
+            i += k;
+            if (!c->bleft) c->cstate = CS_DATA_CR;
+            break;
+        }
+        case CS_DATA_CR:
+        case CS_END_CR:
+            if (ch != '\r') return 400;
+            c->cstate = c->cstate == CS_DATA_CR ? CS_DATA_LF : CS_END_LF;
+            i++;
+            break;
+        case CS_DATA_LF:
+            if (ch != '\n') return 400;
+            c->cstate = CS_SIZE;
+            c->cdigits = 0;
+            c->bleft = 0;
+            i++;
+            break;
+        default: /* CS_END_LF */
+            return ch == '\n' ? 1 : 400;
+        }
+    }
+    return 0;
+}
+
+/* The body is complete (or there is none): run the write handler. Returns 1
+ * if it ran on this thread (it may have called ok_app_stop). */
+static int run_write(ok_app *app, conn *c, size_t slot, long long now)
+{
+    ok_request *req = &c->req;
+    int rc;
+    c->stream = 0;
+    req->body_size = (size_t)c->btotal;
+    req->body_fd = -1;
+    if (c->spool >= 0) {
+        if (!c->btotal) {
+            close(c->spool); /* empty chunked body: the handler sees -1 */
+            c->spool = -1;
+        } else if (lseek(c->spool, 0, SEEK_SET) != 0) {
+            reply_error(app, c, 500, 0, now);
+            return 0;
+        }
+        req->body_fd = c->spool;
+    }
+    if (app->nthreads) {
+        start_job(app, c, slot, app->cfg.write_handler, req, now);
+        return 0;
+    }
+    ok__res_reset(&app->res);
+    rc = app->cfg.write_handler(req, &app->res, app->cfg.user);
+    finish_handler(app, c, &app->res, rc, 0, now); /* closes the spool (reply -> conn_release) */
+    ok__res_reset(&app->res);
+    return 1;
+}
+
+/* A write request's head is parsed: refuse it early (413) or start reading
+ * its body; bytes that came with the head are fed at once. */
+static int start_write(ok_app *app, conn *c, size_t slot, size_t head_len, long long now)
+{
+    static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    const ok_request *req = &c->req;
+    int st;
+    c->bmode = req->body_mode;
+    c->cstate = CS_SIZE;
+    c->cdigits = 0;
+    c->bleft = 0;
+    c->btotal = 0;
+    if (req->body_mode == OK_BODY_NONE) return run_write(app, c, slot, now);
+    if (req->body_mode == OK_BODY_LENGTH) {
+        if (req->content_length > app->max_upload) {
+            reply_error(app, c, 413, 0, now); /* before reading a byte of it */
+            return 0;
+        }
+        c->bleft = req->content_length;
+    }
+    if ((c->spool = spool_open(app)) < 0) {
+        int e = errno;
+        reply_error(app, c,
+                    e == EMFILE || e == ENFILE || e == ENOMEM ? 503
+                    : e == ENOSPC
+#ifdef EDQUOT
+                            || e == EDQUOT
+#endif
+                        ? 507
+                        : 500,
+                    0, now);
+        return 0;
+    }
+    /* Interim reply on a socket that has sent nothing yet: it always fits. */
+    if (req->expect_continue &&
+        send(c->fd, cont, sizeof cont - 1, SEND_FLAGS) != (ssize_t)(sizeof cont - 1)) {
+        c->state = 0;
+        return 0;
+    }
+    c->state = C_BODY;
+    c->stream = 1;
+    c->win = 0;
+    c->deadline = now + app->cfg.timeout_ms;
+    if (c->in_len > head_len) {
+        st = body_feed(app, c, c->in + head_len, c->in_len - head_len);
+        progress(app, c, (size_t)c->btotal, now);
+        if (st == 1) return run_write(app, c, slot, now);
+        if (st) reply_error(app, c, st, 0, now);
+    }
+    return 0;
+}
+
+/* C_BODY readable. Returns 1 if the write handler ran on this thread. */
+static int on_body(ok_app *app, conn *c, size_t slot, long long now)
+{
+    size_t burst = 0;
+    while (burst < WRITE_BURST) { /* fairness: like writes, at most this per event */
+        ssize_t n = recv(c->fd, c->out, sizeof c->out, 0);
+        int st;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) c->state = 0;
+            return 0;
+        }
+        if (n == 0) { /* truncated: the handler never sees a partial body */
+            reply_error(app, c, 400, 0, now);
+            return 0;
+        }
+        unsigned long long before = c->btotal;
+        burst += (size_t)n;
+        st = body_feed(app, c, c->out, (size_t)n);
+        progress(app, c, (size_t)(c->btotal - before), now); /* body bytes, not chunk framing */
+        if (st == 1) return run_write(app, c, slot, now);
+        if (st) {
+            reply_error(app, c, st, 0, now);
+            return 0;
+        }
+    }
+    return 0;
+}
+
 /* Returns 1 if a handler ran on this thread (it may have called ok_app_stop). */
 static int dispatch(ok_app *app, conn *c, size_t slot, size_t head_len, long long now)
 {
-    ok_request req;
+    ok_request *req = &c->req;
     const char *path;
     ok_handler h = NULL;
     int st, rc;
 
-    memset(&req, 0, sizeof req);
-    st = ok__parse_request(c->in, head_len, app->port, &req);
-    if (st) { reply_error(app, c, st, req.is_head, now); return 0; }
+    memset(req, 0, sizeof *req);
+    req->body_fd = -1;
+    st = ok__parse_request_ex(c->in, head_len, app->port, app->cfg.write_handler != NULL, req);
+    if (st) { reply_error(app, c, st, req->is_head, now); return 0; }
+    if (req->is_write) return start_write(app, c, slot, head_len, now);
     for (size_t i = 0; i < app->cfg.route_count && !h; i++)
-        if (strcmp(app->cfg.routes[i].path, req.path) == 0) h = app->cfg.routes[i].handler;
+        if (strcmp(app->cfg.routes[i].path, req->path) == 0) h = app->cfg.routes[i].handler;
     if (!h) {
-        path = strcmp(req.path, "/") == 0 ? "/index.html" : req.path;
+        path = strcmp(req->path, "/") == 0 ? "/index.html" : req->path;
         for (size_t i = 0; i < app->cfg.asset_count; i++) {
             const ok_asset *a = &app->cfg.assets[i];
             if (strcmp(a->path, path) == 0) {
-                reply(app, c, 200, a->mime, a->data, a->size, 0, req.is_head, NULL, now);
+                reply(app, c, 200, a->mime, a->data, a->size, 0, req->is_head, NULL, now);
                 return 0;
             }
         }
         h = app->cfg.fallback;
     }
-    if (!h) { reply_error(app, c, 404, req.is_head, now); return 0; }
-    if (app->nthreads) { start_job(app, c, slot, h, &req, now); return 0; }
+    if (!h) { reply_error(app, c, 404, req->is_head, now); return 0; }
+    if (app->nthreads) { start_job(app, c, slot, h, req, now); return 0; }
     ok__res_reset(&app->res);
-    rc = h(&req, &app->res, app->cfg.user);
-    finish_handler(app, c, &app->res, rc, req.is_head, now);
+    rc = h(req, &app->res, app->cfg.user);
+    finish_handler(app, c, &app->res, rc, req->is_head, now);
     ok__res_reset(&app->res); /* frees a heap body kept by HEAD or a failed handler */
     return 1;
 }
@@ -492,7 +898,7 @@ static int on_read(ok_app *app, conn *c, size_t slot, long long now)
         }
         if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0) {
             int ran = dispatch(app, c, slot, i + 1, now);
-            if (ran && c->state == C_WRITE) /* the handler's time is not write time */
+            if (ran && (c->state == C_WRITE || c->state == C_SSE)) /* handler time is not write time */
                 c->deadline = now_ms() + app->cfg.timeout_ms;
             return ran;
         }
@@ -502,23 +908,50 @@ static int on_read(ok_app *app, conn *c, size_t slot, long long now)
     return 0;
 }
 
+/* The response is complete: half-close and drain so unread client bytes do
+ * not turn into an RST that could destroy the response in flight. */
+static void end_response(ok_app *app, conn *c, int stopping)
+{
+    conn_release(app, c);
+    shutdown(c->fd, SHUT_WR);
+    c->state = stopping ? 0 : C_LINGER;
+    c->deadline = now_ms() + (app->cfg.timeout_ms < LINGER_MS ? app->cfg.timeout_ms : LINGER_MS);
+}
+
 /* Sends at most WRITE_BURST bytes, and nothing at or after the connection's
  * deadline or (stopping) the drain end: the clock is read before every send,
- * so time spent elsewhere in the batch cannot stretch either bound. */
+ * so time spent elsewhere in the batch cannot stretch either bound. File
+ * replies refill out[] from their fd and earn fresh deadlines by progress. */
 static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
 {
-    long long limit = stopping && drain_until < c->deadline ? drain_until : c->deadline;
     size_t burst = 0;
     for (;;) {
         const char *p;
         size_t left;
         ssize_t n;
+        long long t;
         if (c->out_off < c->out_len) p = c->out + c->out_off, left = c->out_len - c->out_off;
         else if (c->body_off < c->body_len)
             p = (const char *)c->body + c->body_off, left = c->body_len - c->body_off;
-        else break;
+        else if (c->ffd >= 0 && c->fleft > 0) {
+            /* Next file chunk into out[] (the head is gone by now). pread:
+             * the app's own offset on its fd is never touched. */
+            size_t want = c->fleft < (long long)sizeof c->out ? (size_t)c->fleft : sizeof c->out;
+            ssize_t r = pread(c->ffd, c->out, want, (off_t)c->foff);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { /* shrunk or I/O error: Content-Length cannot be kept */
+                c->state = 0;
+                return;
+            }
+            c->out_len = (size_t)r;
+            c->out_off = 0;
+            c->foff += r;
+            c->fleft -= r;
+            continue;
+        } else break;
         if (burst >= WRITE_BURST) return; /* rest on the next POLLOUT */
-        if (now_ms() >= limit) {
+        t = now_ms();
+        if ((t >= c->deadline && !stream_moving(app, c, t)) || (stopping && t >= drain_until)) {
             c->state = 0; /* too late: cut off */
             return;
         }
@@ -530,15 +963,80 @@ static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
             return;
         }
         burst += (size_t)n;
+        if (c->stream) sent_progress(app, c, (size_t)n, t);
         if (c->out_off < c->out_len) c->out_off += (size_t)n;
         else c->body_off += (size_t)n;
     }
-    /* Half-close and drain so unread client bytes do not turn into an RST
-     * that could destroy the response in flight. */
-    conn_free_heap(app, c);
-    shutdown(c->fd, SHUT_WR);
-    c->state = stopping ? 0 : C_LINGER;
-    c->deadline = now_ms() + (app->cfg.timeout_ms < LINGER_MS ? app->cfg.timeout_ms : LINGER_MS);
+    end_response(app, c, stopping);
+}
+
+/* C_SSE: flush out[], then refill it from the event source, until the
+ * socket or the source would block. The source is read only while out[] is
+ * empty, so a slow client throttles the producer through the full pipe.
+ * Idle (source empty, nothing pending): no deadline. Backlogged: a progress
+ * window like file replies, so a client that stops reading is cut. EOF
+ * from the producer ends the response. */
+static void sse_pump(ok_app *app, conn *c)
+{
+    size_t burst = 0;
+    long long t = now_ms();
+    while (c->state == C_SSE) {
+        ssize_t n;
+        if (c->out_off < c->out_len) {
+            n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off, SEND_FLAGS);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) c->state = 0;
+                return; /* EAGAIN: wait for POLLOUT, the window runs */
+            }
+            c->out_off += (size_t)n;
+            sent_progress(app, c, (size_t)n, t);
+            continue;
+        }
+        c->out_off = c->out_len = 0;
+        if (c->sfd < 0) {
+            end_response(app, c, 0);
+            return;
+        }
+        if (burst >= WRITE_BURST) { /* fairness; poll comes back for the rest */
+            c->deadline = LLONG_MAX;
+            return;
+        }
+        n = read(c->sfd, c->out, sizeof c->out);
+        if (n > 0) {
+            if (c->deadline == LLONG_MAX) stream_window(app, c, t); /* idle -> busy */
+            c->out_len = (size_t)n;
+            burst += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            c->deadline = LLONG_MAX; /* idle: a quiet stream may last forever */
+            return;
+        } else { /* EOF or error: the stream is over */
+            close(c->sfd);
+            c->sfd = -1;
+            app->nsse--;
+        }
+    }
+}
+
+/* C_SSE with nothing pending: the socket is readable. A client never sends
+ * on an event stream, so EOF/error means it left; junk is drained (bounded). */
+static void sse_peer(conn *c)
+{
+    char buf[4096];
+    ssize_t n = recv(c->fd, buf, sizeof buf, 0);
+    if (n > 0) c->drained += (size_t)n;
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+        c->drained > LINGER_MAX)
+        c->state = 0;
+}
+
+/* After a read produced a reply: try to send at once; usually completes. */
+static void kick(ok_app *app, conn *c, int stopping, long long drain_until)
+{
+    if (c->state == C_WRITE) on_write(app, c, stopping, drain_until);
+    else if (c->state == C_SSE) sse_pump(app, c);
 }
 
 static void on_linger(conn *c)
@@ -578,14 +1076,11 @@ static void accept_some(ok_app *app, long long now)
             continue;
         }
         for (i = 0; app->conns[i]; i++) {}
+        memset(c, 0, offsetof(conn, in));
         c->fd = fd;
         c->state = C_READ;
         c->deadline = now + app->cfg.timeout_ms;
-        c->in_len = c->drained = 0;
-        c->heap = NULL;
-        c->body = NULL;
-        c->body_len = c->body_off = 0;
-        c->job = NULL;
+        c->spool = c->ffd = c->sfd = -1;
         app->conns[i] = c;
         app->nconns++;
     }
@@ -677,7 +1172,8 @@ static void collect_done(ok_app *app, int stopping, long long drain_until)
                 c->state = 0;
             } else {
                 finish_handler(app, c, &d->res, d->rc, d->req.is_head, t); /* fresh window */
-                on_write(app, c, stopping, drain_until); /* try at once; usually completes */
+                if (stopping && c->state == C_SSE) c->state = 0; /* no new streams while stopping */
+                kick(app, c, stopping, drain_until);
             }
             if (!c->state) conn_close(app, d->slot);
         }
@@ -714,7 +1210,9 @@ static void begin_stop(ok_app *app)
     close(app->lfd);
     app->lfd = -1;
     if (app->nthreads) cancel_queued(app);
-    for (size_t i = 0; i < app->cfg.max_clients; i++) { /* idle/partial and lingering go now */
+    /* Idle/partial requests, uploads, lingering clients and event streams go
+     * now (their producers see EPIPE); replies being written get the drain. */
+    for (size_t i = 0; i < app->cfg.max_clients; i++) {
         conn *c = app->conns[i];
         if (c && c->state != C_WRITE && !(c->state == C_WORK && c->job)) conn_close(app, i);
     }
@@ -761,8 +1259,12 @@ int ok_app_run(ok_app *app)
         for (size_t i = 0; i < max; i++) {
             conn *c = app->conns[i];
             if (!c || c->deadline > now) continue;
+            if ((c->state == C_WRITE || c->state == C_SSE) && stream_moving(app, c, now))
+                continue; /* still draining a large socket buffer: new window */
             if (c->state == C_READ && c->in_len > 0 && !stopping)
                 reply_error(app, c, 408, head_method(c), now);
+            else if (c->state == C_BODY && !stopping)
+                reply_error(app, c, 408, 0, now); /* too slow: the handler never runs */
             else conn_close(app, i);
         }
 
@@ -782,10 +1284,17 @@ int ok_app_run(ok_app *app)
         first = n;
         for (size_t i = 0; i < max; i++) {
             conn *c = app->conns[i];
+            int pending;
             if (!c || c->state == C_WORK) continue;
-            app->pmap[n] = i;
+            pending = c->state == C_SSE && c->out_off < c->out_len;
+            app->pmap[n] = 2 * i; /* even: the client socket */
             app->pfd[n].fd = c->fd;
-            app->pfd[n++].events = c->state == C_WRITE ? POLLOUT : POLLIN;
+            app->pfd[n++].events = c->state == C_WRITE || pending ? POLLOUT : POLLIN;
+            if (c->state == C_SSE && !pending && c->sfd >= 0) {
+                app->pmap[n] = 2 * i + 1; /* odd: its event source */
+                app->pfd[n].fd = c->sfd;
+                app->pfd[n++].events = POLLIN;
+            }
             if (next < 0 || c->deadline < next) next = c->deadline;
         }
         if (stopping && (next < 0 || drain_until < next)) next = drain_until;
@@ -810,22 +1319,32 @@ int ok_app_run(ok_app *app)
         if (stopping && now >= drain_until) continue; /* the top of the loop ends it */
         if (dk >= 0 && app->pfd[dk].revents) collect_done(app, stopping, drain_until);
         for (size_t k = first; k < n; k++) {
-            size_t i = app->pmap[k];
+            size_t i = app->pmap[k] / 2;
+            int source = (int)(app->pmap[k] % 2);
             conn *c = app->conns[i];
-            if (!app->pfd[k].revents || !c) continue; /* !c: closed by begin_stop */
-            if (c->state == C_READ) {
+            if (!app->pfd[k].revents || !c) continue; /* !c: closed by begin_stop or earlier */
+            if (c->state == C_READ || c->state == C_BODY) {
                 /* A handler may have called ok_app_stop: honour it before
                  * reading any further connection of this batch. (Inline
                  * handlers only: with workers, reads never run one.) */
-                if (on_read(app, c, i, now_ms()) && !stopping && wake_drain(app)) {
+                int ran = c->state == C_READ ? on_read(app, c, i, now_ms()) : on_body(app, c, i, now_ms());
+                if (ran && c->state == C_SSE) c->deadline = now_ms() + app->cfg.timeout_ms;
+                if (ran && c->state == C_WRITE) c->deadline = now_ms() + app->cfg.timeout_ms;
+                if (ran && !stopping && wake_drain(app)) {
                     stopping = 1;
                     drain_until = now_ms() + DRAIN_MS;
-                    begin_stop(app); /* keeps c: it is now in C_WRITE */
+                    begin_stop(app); /* keeps c if it is now in C_WRITE */
+                    if (!app->conns[i]) continue;
                 }
-            } else if (c->state == C_WRITE) on_write(app, c, stopping, drain_until);
-            else on_linger(c);
-            if (c->state == C_WRITE && app->pfd[k].events == POLLIN)
-                on_write(app, c, stopping, drain_until); /* try at once; usually completes */
+                kick(app, c, stopping, drain_until);
+            } else if (c->state == C_WRITE) {
+                on_write(app, c, stopping, drain_until);
+            } else if (c->state == C_SSE) {
+                if (source || c->out_off < c->out_len) sse_pump(app, c);
+                else sse_peer(c);
+            } else if (!source) {
+                on_linger(c);
+            }
             if (!c->state) conn_close(app, i);
         }
         if (!stopping && lk >= 0 && app->pfd[lk].revents) accept_some(app, now_ms());
