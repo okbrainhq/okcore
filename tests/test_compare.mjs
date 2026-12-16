@@ -154,6 +154,7 @@ test("timing fails fast on truncated bodies, unframed responses, 500s, bad JSON,
   const cSrv = http.createServer((req, res) =>
     req.url === "/bin" ? send(res, "application/octet-stream", "0123456789") : send(res, "application/json", '{"ok":true}'));
   const goSrv = net.createServer((sock) => {
+    sock.on("error", () => {}); // the tool aborts mid-fault; client RSTs must not crash the test process
     let buf = "";
     sock.on("data", (d) => {
       buf += d.toString("latin1");
@@ -182,6 +183,35 @@ test("timing fails fast on truncated bodies, unframed responses, 500s, bad JSON,
       const j = JSON.parse(r.stdout);
       assert.deepEqual([j.ok, j.preflight.ok, j.errors[0].phase], [false, true, "timing"]);
       assert.match(j.errors[0].message, re);
+    }
+  });
+});
+
+test("--disk-admin sends fixed X-OKDisk-Admin: 1 on every request to both servers; never by default", () => {
+  const seen = { c: [], go: [] };
+  const handler = (side) => (req, res) => {
+    seen[side].push(req.headers["x-okdisk-admin"]);
+    send(res, "application/json", '{"ok":true}');
+  };
+  return withEnv(http.createServer(handler("c")), http.createServer(handler("go")), async ({ write, run }) => {
+    const file = write("p.txt", "/api/a\n/api/b\n");
+    const args = ["--rounds", "2", "--requests", "3", "--concurrency", "1,2"];
+    let r = await run(file, args);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).workload.disk_admin, false);
+    assert.ok(seen.c.length > 0 && seen.go.length > 0);
+    assert.ok([...seen.c, ...seen.go].every((h) => h === undefined), "header must not be sent by default");
+    seen.c = []; seen.go = [];
+    r = await run(file, [...args, "--disk-admin"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).workload.disk_admin, true);
+    // preflight 2 + warmup 3 + timed 2 rounds * 3 requests * 2 levels = 17 per server
+    assert.deepEqual([seen.c.length, seen.go.length], [17, 17]);
+    assert.ok([...seen.c, ...seen.go].every((h) => h === "1"));
+    for (const bad of [["--disk-admin=1"], ["--disk-admin=0"], ["--disk-admin", "--header", "X-A: 1"]]) {
+      const b = await run(file, [...args, ...bad]);
+      assert.equal(b.code, 2, `expected exit 2 for ${bad.join(" ")}`);
+      assert.equal(b.stdout, "");
     }
   });
 });

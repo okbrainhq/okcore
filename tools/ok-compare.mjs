@@ -14,7 +14,7 @@ const LIMITATIONS = [
   "New TCP/HTTP connection per request (agent: false, Connection: close) for both servers; does not measure Go keep-alive or pooling.",
   "Preflight checks only listed 127.0.0.1 GET paths (allowing named volatile non-negative integer JSON fields to differ); never claims general parity.",
 ];
-const USAGE = "Usage: node ok-compare.mjs --c PORT --go PORT --paths FILE [--rounds 6] [--requests 100] [--concurrency 1,4] [--ignore-keys used_bytes,free_bytes,available_bytes]\n";
+const USAGE = "Usage: node ok-compare.mjs --c PORT --go PORT --paths FILE [--rounds 6] [--requests 100] [--concurrency 1,4] [--ignore-keys used_bytes,free_bytes,available_bytes] [--disk-admin]\n";
 
 const isNonNegInt = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const r4 = (n) => (Number.isFinite(n) ? Math.round(n * 1e4) / 1e4 : null);
@@ -29,7 +29,7 @@ function intOpt(raw, name, min, max, fallback) {
 
 function readOpts(argv) {
   const keys = ["c", "go", "paths", "rounds", "requests", "concurrency", "ignore-keys", "timeout-ms", "max-bytes", "max-total-ms"];
-  const options = { ...Object.fromEntries(keys.map((k) => [k, { type: "string" }])), help: { type: "boolean", short: "h" } };
+  const options = { ...Object.fromEntries(keys.map((k) => [k, { type: "string" }])), help: { type: "boolean", short: "h" }, "disk-admin": { type: "boolean" } };
   const v = parseArgs({ args: argv, options, strict: true, allowPositionals: false }).values;
   if (v.help) return { help: true };
   if (!v.paths) throw new Error("missing required option --paths");
@@ -55,6 +55,7 @@ function readOpts(argv) {
     timeoutMs: intOpt(v["timeout-ms"], "--timeout-ms", 50, 60_000, 5000),
     maxBytes: intOpt(v["max-bytes"], "--max-bytes", 1, 64 * 1024 * 1024, 16 * 1024 * 1024),
     maxTotalMs: intOpt(v["max-total-ms"], "--max-total-ms", 500, 3_600_000, 300_000),
+    diskAdmin: v["disk-admin"] === true,
   };
 }
 
@@ -147,7 +148,8 @@ function httpGetOnce(side, port, reqPath, opts, deadlineNs, keepBody, active) {
     const t0 = process.hrtime.bigint();
     const req = http.request({
       host: HOST, family: 4, port, method: "GET", path: reqPath, agent: false,
-      headers: { Host: `${HOST}:${port}`, Connection: "close" },
+      // --disk-admin (OkDisk only): fixed X-OKDisk-Admin: 1 on every request to both servers.
+      headers: { Host: `${HOST}:${port}`, Connection: "close", ...(opts.diskAdmin ? { "X-OKDisk-Admin": "1" } : {}) },
     });
     active?.add(req);
     const finish = (err, val) => {
@@ -254,6 +256,7 @@ async function main(argv) {
     workload: {
       paths_file: opts.pathsFile, paths, rounds: opts.rounds, requests_per_round: opts.requests,
       concurrency: opts.concurrency, warmup_requests_per_server: warmSeq.length, ignore_keys: opts.ignoreKeys,
+      disk_admin: opts.diskAdmin,
     },
     preflight: { ok: false, checked_paths: 0, bytes: { c: 0, go: 0 } },
     warmup: { ok: false, requests_per_server: warmSeq.length, bytes: { c: 0, go: 0 } },
