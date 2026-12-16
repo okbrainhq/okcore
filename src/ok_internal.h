@@ -20,8 +20,17 @@ struct ok_request {
     const char *method;
     const char *path;
     const char *query;
+    const char *headers;   /* parsed header lines (see ok__parse_request) */
+    size_t headers_len;
     int is_head;
 };
+
+#define OK_RES_EXTRA_MAX 384 /* bytes of ok_res_header lines per response */
+#define OK_MIME_MAX 200      /* longest Content-Type: asset limit; ok_response.mime is shorter */
+/* Reply head buffer. ok_http.c asserts at compile time that the worst case
+ * (longest status line, OK_MIME_MAX type, 20-digit length, immutable policy,
+ * OK_MAX_ETAG tag, base headers, Allow, full extras, NUL) fits. */
+#define OK_HEAD_MAX 1280
 
 struct ok_response {
     int status;            /* 0 = not set */
@@ -30,7 +39,12 @@ struct ok_response {
     size_t len;
     char *heap;            /* owned body of len bytes when len > OK_MAX_BODY */
     ok_budget *budget;     /* heap is accounted here */
-    char body[OK_MAX_BODY];
+    /* Reply metadata; cleared by every successful body setter. */
+    int immutable;         /* 1 = private immutable Cache-Control, else no-store */
+    unsigned nextra;       /* lines in extra[] (<= OK_MAX_RES_HEADERS) */
+    char etag[OK_MAX_ETAG + 1];   /* unquoted opaque tag or "" */
+    char extra[OK_RES_EXTRA_MAX]; /* validated "X-Name: value\r\n" lines */
+    char body[OK_MAX_BODY]; /* must stay last: jobs clear everything before it */
 };
 
 /* Free res->heap (returning its budget) and clear the response. */
@@ -51,13 +65,19 @@ int ok__utf8_valid(const unsigned char *s, size_t n);
 int ok__status_ok(int status);
 const char *ok__reason(int status);
 int ok__header_value_ok(const char *s); /* printable, no CR/LF */
+int ok__ieq(const char *a, const char *b); /* ASCII case-insensitive equality */
 
 /* Parse a complete header block buf[0..len) that ends with CRLF CRLF.
- * Mutates buf (NUL-terminates fields). Returns 0 or an HTTP status. */
+ * Mutates buf (NUL-terminates fields). Returns 0 or an HTTP status. On 0,
+ * req->headers[0..headers_len) holds every header line as
+ * "name NUL [OWS] value NUL... LF" (trailing OWS and CR replaced by NUL);
+ * it contains NULs, so copy it with memcpy. */
 int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req);
 
-/* Serialize the status line and headers. Returns length or 0 if no fit. */
+/* Serialize the status line and headers. `meta` (NULL for host replies)
+ * adds a handler's Cache-Control policy, ETag and X- lines; 304 gets no
+ * Content-Type or Content-Length. Returns length or 0 if no fit. */
 size_t ok__head(char *dst, size_t cap, int status, const char *mime,
-                size_t body_len, const char *extra);
+                size_t body_len, const ok_response *meta);
 
 #endif

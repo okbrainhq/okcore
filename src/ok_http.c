@@ -12,7 +12,7 @@ static int is_tchar(int c)
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
-static int ieq(const char *a, const char *b)
+int ok__ieq(const char *a, const char *b)
 {
     while (*a && lower((unsigned char)*a) == lower((unsigned char)*b)) a++, b++;
     return *a == '\0' && *b == '\0';
@@ -91,10 +91,10 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
         for (char *q = eol; q > val && (q[-1] == ' ' || q[-1] == '\t');) *--q = '\0';
         for (char *q = val; *q; q++)
             if (((unsigned char)*q < 0x20 && *q != '\t') || *q == 0x7F) return 400;
-        if (ieq(name, "host")) nhost++, host = val;
-        else if (ieq(name, "origin")) norigin++, origin = val;
-        else if (ieq(name, "transfer-encoding")) return 400;
-        else if (ieq(name, "content-length") && strcmp(val, "0") != 0) return 400;
+        if (ok__ieq(name, "host")) nhost++, host = val;
+        else if (ok__ieq(name, "origin")) norigin++, origin = val;
+        else if (ok__ieq(name, "transfer-encoding")) return 400;
+        else if (ok__ieq(name, "content-length") && strcmp(val, "0") != 0) return 400;
         p = eol + 2;
     }
 
@@ -107,6 +107,8 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     }
     if (!req->is_head && strcmp(req->method, "GET") != 0) return 405;
 
+    req->headers = line + 10;
+    req->headers_len = (size_t)(p - (line + 10));
     req->path = target;
     req->query = "";
     if ((sp = strchr(target, '?')) != NULL) {
@@ -116,19 +118,71 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
     return 0;
 }
 
-size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body_len,
-                const char *extra)
+int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
 {
-    int n = snprintf(dst, cap,
-                     "HTTP/1.1 %d %s\r\n"
-                     "Content-Type: %s\r\n"
-                     "Content-Length: %zu\r\n"
-                     "Cache-Control: no-store\r\n"
-                     "X-Content-Type-Options: nosniff\r\n"
-                     "Referrer-Policy: no-referrer\r\n"
-                     "Cross-Origin-Resource-Policy: same-origin\r\n"
-                     "Connection: close\r\n"
-                     "%s\r\n",
-                     status, ok__reason(status), mime, body_len, extra ? extra : "");
-    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+    const char *p, *end, *val = NULL;
+    size_t n;
+    if (!out || cap == 0) return OK_PARAM_INVALID;
+    out[0] = '\0';
+    if (!r || !name || !*name) return OK_PARAM_INVALID;
+    for (p = name; *p; p++)
+        if (!is_tchar((unsigned char)*p)) return OK_PARAM_INVALID;
+    for (p = r->headers, end = p ? p + r->headers_len : NULL; p && p < end;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (ok__ieq(p, name)) {
+            if (val) return OK_PARAM_INVALID; /* duplicate */
+            val = p + strlen(p) + 1;
+        }
+        p = nl ? nl + 1 : end;
+    }
+    if (!val) return OK_PARAM_MISSING;
+    while (*val == ' ' || *val == '\t') val++; /* trailing OWS is already gone */
+    for (n = 0; val[n]; n++)
+        if (((unsigned char)val[n] < 0x20 && val[n] != '\t') || (unsigned char)val[n] > 0x7E)
+            return OK_PARAM_INVALID;
+    if (n >= cap) return OK_PARAM_TOO_LONG;
+    memcpy(out, val, n + 1);
+    return OK_PARAM_OK;
+}
+
+#define HEAD_IMMUTABLE "Cache-Control: private, max-age=31536000, immutable\r\n"
+#define HEAD_BASE                          \
+    "X-Content-Type-Options: nosniff\r\n"  \
+    "Referrer-Policy: no-referrer\r\n"     \
+    "Cross-Origin-Resource-Policy: same-origin\r\n" \
+    "Connection: close\r\n"
+#define HEAD_ALLOW "Allow: GET, HEAD\r\n"
+#define LIT(s) (sizeof(s) - 1)
+_Static_assert(63 /* status line: num[64] */ +
+                   LIT("Content-Type: ") + OK_MIME_MAX + LIT("\r\nContent-Length: ") + 20 + 2 +
+                   LIT(HEAD_IMMUTABLE) + LIT("ETag: \"\"\r\n") + OK_MAX_ETAG + LIT(HEAD_BASE) +
+                   LIT(HEAD_ALLOW) + (OK_RES_EXTRA_MAX - 1) + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
+               "OK_HEAD_MAX too small for the worst-case reply head");
+
+size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body_len,
+                const ok_response *meta)
+{
+    char num[64];
+    ok_buf b = { dst, cap, 0 };
+    snprintf(num, sizeof num, "HTTP/1.1 %d %s\r\n", status, ok__reason(status));
+    ok__puts(&b, num);
+    if (status != 304) { /* a 304 describes the cached body: no type, no length */
+        snprintf(num, sizeof num, "\r\nContent-Length: %zu\r\n", body_len);
+        ok__puts(&b, "Content-Type: ");
+        ok__puts(&b, mime);
+        ok__puts(&b, num);
+    }
+    ok__puts(&b, meta && meta->immutable ? HEAD_IMMUTABLE : "Cache-Control: no-store\r\n");
+    if (meta && meta->etag[0]) {
+        ok__puts(&b, "ETag: \"");
+        ok__puts(&b, meta->etag);
+        ok__puts(&b, "\"\r\n");
+    }
+    ok__puts(&b, HEAD_BASE);
+    if (status == 405) ok__puts(&b, HEAD_ALLOW);
+    if (meta) ok__puts(&b, meta->extra);
+    ok__puts(&b, "\r\n");
+    if (b.len >= cap) return 0;
+    dst[b.len] = '\0';
+    return b.len;
 }

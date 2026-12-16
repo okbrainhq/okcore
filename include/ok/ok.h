@@ -29,6 +29,8 @@ extern "C" {
 #define OK_MAX_WORKERS 16          /* ok_config.workers upper bound */
 #define OK_DEFAULT_MAX_CLIENTS 32  /* concurrent connections; more get 503 */
 #define OK_DEFAULT_TIMEOUT_MS 5000 /* per phase: read request, write reply */
+#define OK_MAX_ETAG 96             /* ok_res_cache / ok_res_not_modified tag */
+#define OK_MAX_RES_HEADERS 4       /* ok_res_header lines per response */
 
 #define OK_COUNTOF(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -87,6 +89,15 @@ int ok_query_param(const char *query, const char *key, char *out, size_t cap,
 int ok_req_param(const ok_request *req, const char *key, char *out, size_t cap,
                  size_t *out_len);
 
+/* Copy the value of request header `name` (ASCII case-insensitive; must be
+ * a valid token) into out[cap], NUL-terminated, without leading/trailing
+ * spaces and tabs. Returns OK_PARAM_OK (an empty value is OK),
+ * OK_PARAM_MISSING, OK_PARAM_INVALID (bad arguments, header sent more than
+ * once, or a byte outside visible ASCII / SP / HTAB) or OK_PARAM_TOO_LONG
+ * (value needs more than cap-1 bytes). out is "" unless OK. Works the same
+ * in inline and worker handlers (workers get their own copy). */
+int ok_req_header(const ok_request *req, const char *name, char *out, size_t cap);
+
 /* ---- JSON ---------------------------------------------------------------
  * Flat objects of typed fields. Strings must be valid UTF-8 and are escaped
  * (quotes, backslash, controls, '<', '>', '&', U+2028/9), so output is safe to
@@ -133,6 +144,30 @@ int ok_res_json(ok_response *res, int status, const ok_json_field *fields,
 int ok_res_error(ok_response *res, int status, const char *message); /* {"error":message} */
 int ok_res_bytes(ok_response *res, int status, const char *mime,
                  const void *data, size_t len);
+
+/* Reply metadata. Every successful body setter above clears it (so an error
+ * that replaces a body is never cached); a failed call changes nothing and
+ * sets errno. `etag` is the opaque tag WITHOUT quotes: 1..OK_MAX_ETAG bytes
+ * of [A-Za-z0-9._~:+/=-]; it is sent as ETag: "etag" (strong).
+ * IMMUTABLE = "Cache-Control: private, max-age=31536000, immutable". */
+
+/* After a successful 200 body setter: add ETag (etag may be NULL for none)
+ * and, if immutable == 1, the IMMUTABLE policy; immutable == 0 keeps
+ * no-store. EINVAL: no 200 body yet, bad etag, immutable not 0/1. */
+int ok_res_cache(ok_response *res, const char *etag, int immutable);
+
+/* Replace the response with 304 Not Modified: ETag "etag" + IMMUTABLE, no
+ * Content-Type, no Content-Length, no body (a heap body is freed). Clears
+ * earlier ok_res_header lines; ok_res_header may follow. EINVAL: bad etag. */
+int ok_res_not_modified(ok_response *res, const char *etag);
+
+/* After a body setter or ok_res_not_modified: add "name: value". name is
+ * "X-" + [A-Za-z0-9-]+ (<= 64 bytes, not X-Content-Type-Options); value is
+ * 1..128 printable ASCII bytes without leading/trailing space. EINVAL for
+ * those, EEXIST if the name (case-insensitive) is already set, ENOSPC past
+ * OK_MAX_RES_HEADERS lines or 384 bytes of lines. Host error replies never
+ * carry them. */
+int ok_res_header(ok_response *res, const char *name, const char *value);
 
 /* ---- App / host ------------------------------------------------------- */
 

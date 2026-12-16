@@ -21,7 +21,7 @@ build/ok-embed /index.html=examples/hello/index.html /app.js=examples/hello/app.
                /app.css=examples/hello/app.css /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js \
                > build/assets.h
 examples/hello/main.c (+ build/assets.h) + libokcore.a -> build/hello
-tests/test_host.c, tests/test_workers.c + libokcore.a -> test binaries
+tests/test_host.c, tests/test_workers.c, tests/test_http_api.c + libokcore.a -> test binaries
 sh tests/test_hello.sh build/hello      # needs curl (CURL=path overrides)
 ```
 
@@ -66,6 +66,8 @@ int main(void) {
 | `ok_app_free(app)` | Not while `run` is active. |
 | `ok_req_method/path/query(req)` | `"GET"`/`"HEAD"`; raw path; raw query or `""`. |
 | `ok_req_param(req, key, out, cap, &len)` / `ok_query_param(query, …)` | Form decoding (`+`→space, `%XX`) of keys (any length) and values, strict UTF-8, no NUL, duplicate key = invalid. Returns `OK_PARAM_OK`, `OK_PARAM_MISSING`, `OK_PARAM_INVALID`, `OK_PARAM_TOO_LONG` (more than `cap-1` bytes). |
+| `ok_req_header(req, name, out, cap)` | Request header value, see [Consumer headers and caching](#consumer-headers-and-caching). |
+| `ok_res_cache(res, etag, immutable)` / `ok_res_not_modified(res, etag)` / `ok_res_header(res, name, value)` | ETag, cache policy, 304 and `X-` reply headers, see the same section. |
 | `ok_res_json(res, status, fields, n)` | Flat object of typed fields: `OK_JSON_STR`, `OK_JSON_NUM` (long long), `OK_JSON_BOOLEAN`, `OK_JSON_NIL`. |
 | `ok_res_error(res, status, msg)` | `{"error":msg}`. |
 | `ok_res_bytes(res, status, mime, data, len)` | Copies the body (≤ `OK_MAX_BYTES` = 2 MiB, else `ENOSPC`) and the mime (printable ASCII, < 128 bytes). Bodies ≤ `OK_MAX_BODY` are stored inline as before; larger ones get a heap copy owned by the host (see below). |
@@ -147,8 +149,76 @@ another setter, dropped for HEAD (headers still carry the full `Content-Length`)
 discarded after a failed handler, or when its client disconnects, times out (the
 normal `timeout_ms` write deadline), or is closed by stop. JSON stays limited to
 `OK_MAX_BODY` (`ENOSPC`), as before. Memory per app is therefore bounded by about
-`max_clients × 43 KiB` (a connection plus at most one handler job each) + 16 MiB
-(heap bodies).
+`max_clients × 51 KiB` (a connection plus at most one handler job each, a job
+carrying its own copy of the request headers) + 16 MiB (heap bodies).
+
+## Consumer headers and caching
+
+Four small functions let an app enforce its own request headers (for example
+`X-OKDisk-Admin` or `Sec-Fetch-Site`), answer `If-None-Match` and send
+cacheable, revision-tagged replies. This is not a header proxy: requests expose
+only lookups by name, and replies only get a fixed cache policy, an ETag and a few
+validated `X-` lines.
+
+**`int ok_req_header(req, name, out, cap)`** copies one request header value into
+`out[cap]` (always NUL-terminated; `""` unless it returns OK).
+
+* `name` is matched ASCII case-insensitively and must be a valid HTTP token.
+* Leading and trailing spaces/tabs are removed; inner ones are kept. An empty value
+  is `OK_PARAM_OK` with `""`.
+* `OK_PARAM_MISSING`: not sent. `OK_PARAM_INVALID`: bad arguments (NULL, `cap` 0,
+  bad name), the header was sent **more than once** (in any case; lists split over
+  several lines count too), or the value has a byte outside visible ASCII, SP and
+  HTAB (obs-text). `OK_PARAM_TOO_LONG`: the value needs more than `cap-1` bytes.
+* The request line, Host/Origin checks and other host guards run before any
+  handler, exactly as before; `Host` and `Origin` can be read but are already valid.
+* Inline handlers read the connection buffer directly; worker jobs carry their own
+  copy of the header block, so the call is equally safe in both modes and on HEAD.
+  If-None-Match matching (lists, `W/`, `*`) is up to the app.
+
+**Reply metadata** belongs to the body it was set for: every successful
+`ok_res_json`, `ok_res_error` or `ok_res_bytes` clears it, so an error that replaces a
+cached body is sent with `no-store` and without ETag or `X-` lines. A failed call
+of any of the four functions changes nothing and sets `errno`. Metadata is stored
+inline in the response (no heap), so overwrites, failed handlers, HEAD, worker
+completion and disconnects cannot leak it. Error replies the host makes itself
+(400–505, busy, a failed handler's 500) never carry it.
+
+* ETag values are passed **without quotes**: 1..`OK_MAX_ETAG` (96) bytes of
+  `[A-Za-z0-9._~:+/=-]`, sent as a strong `ETag: "value"`. Anything else is `EINVAL`.
+  This fits OkPhotos tags `t-<64 chars>-<int64>` (at most 87 bytes). The reply head
+  buffer (1280 bytes) is checked at compile time against the worst case: longest
+  status line, a 200-byte Content-Type, 20-digit length, immutable policy, a
+  96-byte ETag, base headers, `Allow` and a full 384-byte extras block (≈1 KiB).
+* **`int ok_res_cache(res, etag, immutable)`**: only after a successful body setter
+  with status 200 (else `EINVAL`). `etag` may be NULL (no ETag). `immutable` = 1
+  sends `Cache-Control: private, max-age=31536000, immutable`; 0 keeps
+  `Cache-Control: no-store` (other values: `EINVAL`). Calling it again replaces
+  both.
+* **`int ok_res_not_modified(res, etag)`** replaces the response with
+  `304 Not Modified`, `ETag: "etag"` and the same private immutable policy. A 304 has
+  no `Content-Type`, no `Content-Length` and no body (any heap body is freed at once);
+  the connection still closes after it. It clears earlier `X-` lines and
+  `ok_res_cache` afterwards fails (not 200). `etag` is required.
+* **`int ok_res_header(res, name, value)`**: only after a body setter or
+  `ok_res_not_modified` (`EINVAL` before). `name` is `X-` followed by
+  `[A-Za-z0-9-]+`, at most 64 bytes, and not `X-Content-Type-Options` (a host
+  header); `value` is 1..128 printable ASCII bytes without leading or trailing space.
+  `EINVAL` otherwise, `EEXIST` if that name (case-insensitive) is already set,
+  `ENOSPC` beyond `OK_MAX_RES_HEADERS` (4) lines or 384 bytes of lines. Lines are
+  sent after the host headers, in call order. Host headers (`Content-Type`,
+  `Cache-Control`, `Connection`, …) can never be set or overridden.
+
+```c
+static int photo(const ok_request *req, ok_response *res, void *user) {
+    char inm[80];
+    if (ok_req_header(req, "If-None-Match", inm, sizeof inm) == OK_PARAM_OK &&
+        strcmp(inm, "\"r42\"") == 0)
+        return ok_res_not_modified(res, "r42") || ok_res_header(res, "X-OKPhotos-Rev", "42");
+    if (ok_res_bytes(res, 200, "image/jpeg", data, len) != 0) return -1;
+    return ok_res_cache(res, "r42", 1) || ok_res_header(res, "X-OKPhotos-Rev", "42");
+}
+```
 
 ## HTTP behaviour
 
@@ -163,7 +233,9 @@ normal `timeout_ms` write deadline), or is closed by stop. JSON stays limited to
 * Every response has `Content-Length`, `Connection: close`, `Cache-Control: no-store`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
   `Cross-Origin-Resource-Policy: same-origin`. JSON is `application/json`. There are
-  no CORS headers.
+  no CORS headers. The only exceptions are handler replies that use `ok_res_cache`
+  (private immutable `Cache-Control`, `ETag`) or `ok_res_not_modified` (304 without
+  `Content-Type`/`Content-Length`), see above; assets always stay `no-store`.
 * Each connection carries exactly one request. After the response the server
   half-closes and drains the client for up to 1 s or 64 KiB, so a pipelined or
   unread tail cannot RST away the response. Pipelined extra requests are ignored.
@@ -285,6 +357,23 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
     1.8 s handler outlives the 1 s drain (client closed at ~1 s, run waits for the
     handler); stop from a worker handler; 12 rounds of stop (also from several callers)
     while 6 clients hammer; stop with a stalled 2 MiB reply in flight.
+* `tests/test_http_api.c` (90 checks, under 1 s; in-process servers like
+  `test_workers.c`) covers the consumer header/caching API:
+  * White-box `ok_req_header` on parsed requests: case-insensitive names, OWS
+    trimming, empty values, missing, duplicates in any case, `cap` boundary,
+    obs-text and bad arguments.
+  * White-box setters: order rules, every rejected ETag/name/value, duplicates,
+    the 4-line and 384-byte limits, metadata kept on failed setters and cleared by
+    body setters, 304 freeing a heap body, the exact 304 head, and a worst-case
+    head (200-byte type, 96-byte ETag, full extras) fitting the head buffer.
+  * Raw HTTP, inline and with 2 workers, GET and HEAD: `X-OKDisk-Admin`,
+    `Sec-Fetch-Site` and `If-None-Match` lookups; 200 with ETag, immutable policy
+    and `X-OKPhotos-Rev` (small and 64 KiB heap bodies); a real-length 86-byte
+    OkPhotos ETag as 200 and 304; 304 without
+    Content-Type/Length or body; no-store with ETag; error overwrite, failed handler
+    and 304-then-body all back to plain `no-store`; assets unchanged; Origin 403 and
+    405 still enforced; 20 overwritten/HEAD 2 MiB cached replies without leaking
+    the reply budget.
 * `tests/test_hello.sh` (58 checks) starts its own `hello` instances and talks to them
   with `$CURL` (default `curl`, always `--noproxy '*'`):
   * The exact first stdout line and the API contract, including UTF-8, escaping, the
@@ -299,7 +388,8 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 ## Limitations (by design)
 
 * GET/HEAD only, with no request bodies, keep-alive, chunked encoding, ranges,
-  ETags, compression or TLS. IPv4 loopback only; IPv6 `[::1]` is refused.
+  compression or TLS. ETag/304 exist only for handlers that set them; the host
+  never evaluates `If-None-Match` itself and assets have no ETag. IPv4 loopback only; IPv6 `[::1]` is refused.
 * One request per connection. Without workers, handlers run on the loop thread and
   must be fast and non-blocking. With workers they may block but must bound their own
   time; the host never cancels them, and stop waits for them.
