@@ -56,9 +56,9 @@ Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 | Suite | Runs | Inputs (besides `Makefile`, `tools/check.sh`, unknown files) | Environment |
 | --- | --- | --- | --- |
 | `unit` | every `build/test_*` built from `tests/test_*.c` | `src/`, `include/`, `tests/*.c`, `tests/*.h` | build config, OS |
-| `web` | `node tests/test_web.mjs` and `node --test tests/test_compare.mjs` | `web/`, non-C files in `examples/hello/`, `tests/*.mjs`, `tests/*.js`, `tests/web/`, `tools/ok-compare.mjs` | `node --version`, OS |
-| `http` | `sh tests/test_hello.sh build/hello` | `src/`, `include/`, `web/`, `examples/hello/`, `tools/embed.c`, `tests/test_hello.sh` | build config, OS, `curl --version` |
-| `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths | as `http` plus `examples/`, `tools/ok-compare.mjs`, `tools/sdk.sh`, `LICENSE` | as `http` |
+| `web` | `node tests/test_web.mjs`, `node --test tests/test_compare.mjs` and `node --test tests/test_live.mjs` | `web/`, non-C files in `examples/hello/`, `tests/*.mjs`, `tests/*.js`, `tests/web/`, `tools/ok-compare.mjs` | `node --version`, OS |
+| `http` | `sh tests/test_hello.sh build/hello` | `src/`, `include/`, embedded `web/` files (`ok.css`, `ok.js`), `examples/hello/`, `tools/embed.c`, `tests/test_hello.sh` | build config, OS, `curl --version` |
+| `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, check every `include/ok/*.h` and `web/*` arrived byte-identical, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths | as `http` plus all of `web/`, `examples/`, `tools/ok-compare.mjs`, `tools/sdk.sh`, `LICENSE` | as `http` |
 | `selftest` | `sh tests/test_check.sh` | `tests/test_check.sh`, `tools/sdk.sh` | build config, OS |
 
 `env:curl` / `env:node` are the resolved tool path plus its `--version` line, so
@@ -70,8 +70,13 @@ Ignored (never trigger tests): `docs/`, top-level `*.md`, `.gitignore`,
 `#*#`, `.#*`, plus `build/`, `.git`.
 Any other file not matched above is **unknown** and conservatively affects every suite.
 
-So: a web-only edit runs `web`, `http`, `sdk` (not `unit`), and rebuilds
-`assets.h`/`hello` but not the library; editing `tools/ok-compare.mjs` runs only
+Which `web/` files are embedded is read from the Makefile's `ASSET_FILES`
+(read-only `make` query; if it fails, every `web/` file counts as embedded).
+
+So: an edit to an embedded web file (`web/ok.css`, `web/ok.js`) runs `web`, `http`,
+`sdk` (not `unit`), and rebuilds `assets.h`/`hello` but not the library; an edit to
+a non-embedded UI file (`web/live.js`, `web/live.css`) runs only `web` and `sdk` and
+rebuilds no C artifact; editing `tests/test_live.mjs` runs only `web`; editing `tools/ok-compare.mjs` runs only
 `web` and `sdk` (never `unit`); editing `examples/hello/main.c` runs only
 `http` and `sdk`; editing `src/` runs `unit`, `http`, `sdk`; no change runs nothing.
 
@@ -99,7 +104,7 @@ A pass is recorded only if the manifest is written and read back intact; if
 recording fails the suite is reported `FAIL`, never `PASS`.
 
 `INCOMPLETE` means a requirement is missing (`node`/`curl` not found, or a test file
-such as `tests/test_web.mjs` absent). The suite is not run and not recorded, and
+such as `tests/test_web.mjs`, `tests/test_compare.mjs` or `tests/test_live.mjs` absent). The suite is not run and not recorded, and
 `make check`/`make test` **fail** (`ok-summary: FAIL`). `STRICT=0` is the explicit
 opt-out: exit status 0, but the summary reads `ok-summary: INCOMPLETE …` and a
 warning lists the suites that did not run.
@@ -131,20 +136,25 @@ results race). File names with spaces/newlines are not supported.
 `sh tests/test_check.sh` (the `selftest` suite) copies `Makefile` and `tools/*.sh` into a
 disposable stub project in `$TMPDIR` (not a git repo; fake `node`/`curl`) and proves:
 first run runs all, re-run skips all, `check-plan` writes nothing, mtime-only touches
-skip, web edit → web+http+sdk with library untouched, `main.c` edit → http+sdk, private
+skip, web edit → web+http+sdk with library untouched, `web/live.js`/`live.css` edit →
+web+sdk with no C artifact rebuilt (and `test_live.mjs` is run), `tests/test_live.mjs`
+edit → web only, `include/ok/jobs.h` edit → unit+http+sdk, `main.c` edit → http+sdk, private
 header edit rebuilds via depfiles, a `priv.h` change that keeps its old mtime makes
 `unit` fail (and restoring it with `cp -p` passes again), old-mtime edits of web assets,
 `embed.c`, the example, a test source and the public header rebuild exactly the right
 artifacts for `make`, `make tests` and `make sdk`, source addition/deletion updates the
 archive, unknown files run everything, docs and editor metadata run nothing, failures
 are never cached, `CFLAGS` change rebuilds objects and reruns C suites only, missing
-node/test file → `INCOMPLETE` and failure (accepted and labelled with `STRICT=0`),
+node/test file (incl. `test_live.mjs`) → `INCOMPLETE` and failure (accepted and labelled with `STRICT=0`),
 tool edits rerun all, a different `curl` path reruns http+sdk and `CURL` is exported,
 `make -i/-n/-t check` and `MAKEFLAGS=i` are refused, a held lock refuses a second run,
 a stale lock is recovered, two concurrent `make test` runs → one runs, one is refused,
-an unrecordable pass is `FAIL`, `make test` runs all, `make run`, the SDK layout,
+an unrecordable pass is `FAIL`, `make test` runs all, `make run`, the SDK layout
+(including `jobs.h`, `live.js`, `live.css` in `SHA256SUMS`),
 `VERSION` from `OK_VERSION` (mismatching override rejected), `make -C build/sdk fetch`
-(relative `DEST` rejected, existing `DEST` untouched), manifest/tamper detection, a
+(relative `DEST` rejected, existing `DEST` untouched; the copy has identical
+`jobs.h`/`live.js`/`live.css`), manifest/tamper detection, an SDK lacking
+`web/live.js` rejected by verify and fetch even with a consistent manifest, a
 copied SDK builds after the source tree is moved away and rebuilds on `CFLAGS` or
 old-mtime edits, the `HOST` check, `make clean`, and `make -j8 check`. The fixture is deleted afterwards
 (`KEEP=1` keeps it).
@@ -157,6 +167,14 @@ old-mtime edits, the `HOST` check, `make clean`, and `make -j8 check`. The fixtu
 include/ok/*.h  lib/libokcore.a  bin/ok-embed  bin/ok-sdk  bin/ok-compare.mjs
 web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION  HOST  SHA256SUMS
 ```
+
+For 0.3.0 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `web/ok.css`,
+`web/ok.js`, `web/live.js` and `web/live.css`. `ok-sdk verify` (and therefore
+`make sdk`'s staging and `fetch` of the source and the copy) also requires these
+core files to be listed in `SHA256SUMS`: `VERSION HOST LICENSE Makefile README.md
+bin/ok-embed bin/ok-sdk lib/libokcore.a include/ok/ok.h include/ok/jobs.h web/ok.css
+web/ok.js web/live.js web/live.css` (reported as `required: <path>`). `live.js`/`live.css`
+are shipped for apps to embed themselves; the SDK `hello` embeds only `ok.css`/`ok.js`.
 
 `VERSION` is `OK_VERSION` from `include/ok/ok.h` (the single source of truth);
 `make sdk VERSION=x` is rejected unless it equals that value. `HOST` is `uname -sm`
@@ -183,4 +201,4 @@ files in its manifest to `DEST.partial.<pid>`, verifies the copy and renames it 
 `DEST`. It never overwrites: an existing `DEST` (or one appearing during the copy) is
 an error, as is a `DEST` inside `SRC`. Any unreadable, missing, modified, unlisted or
 non-regular file fails it and the partial copy is removed.
-`sh bin/ok-sdk verify [DIR]` reports `missing:`, `modified:` and `unlisted:` files.
+`sh bin/ok-sdk verify [DIR]` reports `required:`, `missing:`, `modified:` and `unlisted:` files.

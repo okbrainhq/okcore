@@ -26,10 +26,10 @@ The C backend is expected to serve these static assets only:
 And expose these JSON endpoints:
 
 - `GET /api/hello?name=...` (`name` UTF-8 <= 80 bytes, defaults to `World` when omitted)
-  - Success: `{"message":"Hello, NAME!","version":"0.2.0"}`
+  - Success: `{"message":"Hello, NAME!","version":"0.3.0"}`
   - Error: `{"error":"..."}`
 - `GET /api/status`
-  - Success: `{"ok":true,"version":"0.2.0"}`
+  - Success: `{"ok":true,"version":"0.3.0"}`
 
 All imports and asset references are relative (`./ok/ok.css`, `./app.css`, `./app.js`, `./ok/ok.js`, `./api/hello`, `./api/status`). All dynamic names and server messages are rendered as plain text via `textContent`.
 

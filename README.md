@@ -1,10 +1,12 @@
 # OkCore
 
-A small C11 core library (`libokcore.a`, version 0.2.0 = `OK_VERSION`) with an
+A small C11 core library (`libokcore.a`, version 0.3.0 = `OK_VERSION`) with an
 embedded web UI toolkit, an asset embedder (`ok-embed`) and a `hello` example
 server. 0.2 adds optional handler worker threads (`workers` 0..16, 64-job queue)
 and bounded large responses (inline ≤ 16 KiB, heap copy ≤ 2 MiB); see
-[docs/host.md](docs/host.md).
+[docs/host.md](docs/host.md). 0.3 adds bounded cancellable jobs (`ok/jobs.h`,
+[docs/jobs.md](docs/jobs.md)) and opt-in live web helpers (`web/live.js`,
+`web/live.css`, [docs/live.md](docs/live.md)); all three ship in the SDK.
 
 ## Quick start
 
@@ -30,10 +32,11 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 
 | Path | What |
 | --- | --- |
-| `include/ok/*.h` | public API (`ok/ok.h`) |
+| `include/ok/*.h` | public API (`ok/ok.h`, `ok/jobs.h`) |
 | `src/*.c`, `src/*.h` | library sources and private headers |
 | `tools/embed.c` | standalone asset embedder → `build/ok-embed` |
-| `web/ok.css`, `web/ok.js` | web UI toolkit |
+| `web/ok.css`, `web/ok.js` | web UI toolkit (embedded in `hello`) |
+| `web/live.js`, `web/live.css` | opt-in live events/jobs/transfer helpers (SDK only, not embedded) |
 | `examples/hello/` | example server (`main.c`) and its UI |
 | `tests/` | unit, HTTP, web and tooling tests |
 | `tools/*.sh` | test selection (`check.sh`) and SDK helper (`sdk.sh`) |
@@ -44,6 +47,8 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 - [docs/build.md](docs/build.md) — build, test selection and SDK details
 - [docs/host.md](docs/host.md) — C host API
 - [docs/web.md](docs/web.md) — web toolkit
+- [docs/jobs.md](docs/jobs.md) — jobs API (`ok/jobs.h`)
+- [docs/live.md](docs/live.md) — live web helpers
 - [docs/compare.md](docs/compare.md) — optional `ok-compare.mjs` tool
 
 License: MIT (see `LICENSE`).

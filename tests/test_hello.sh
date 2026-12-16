@@ -3,7 +3,8 @@
 #
 #   sh tests/test_hello.sh build/hello
 #
-# Needs POSIX sh + curl ($CURL, default curl). Compares embedded assets with
+# Needs POSIX sh + curl ($CURL, default curl). Expects the version from
+# include/ok/ok.h (OK_VERSION) in API replies. Compares embedded assets with
 # the source files of this checkout (examples/hello/{index.html,app.js,app.css},
 # web/{ok.css,ok.js}), found relative to this script.
 # Only talks to the hello instances it starts; kills them and removes its
@@ -90,7 +91,10 @@ else
 fi
 
 # ---------------------------------------------------------------- API
-V='"version":"0.2.0"'
+# Expected version: the single literal in include/ok/ok.h (0.3.0 at the time of writing).
+VER=$(sed -n 's/^#define OK_VERSION "\([^"]*\)".*/\1/p' "$ROOT/include/ok/ok.h")
+[ -n "$VER" ] || { echo "no OK_VERSION in $ROOT/include/ok/ok.h" >&2; exit 2; }
+V="\"version\":\"$VER\""
 expect "status" 200 "{\"ok\":true,$V}" /api/status
 has_header 'Content-Type: application/json' && ok "status content-type" || no "status content-type"
 has_header 'Connection: close' && ok "connection: close" || no "connection: close"
