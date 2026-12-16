@@ -91,7 +91,7 @@ else
 fi
 
 # ---------------------------------------------------------------- API
-# Expected version: the single literal in include/ok/ok.h (0.4.0 at the time of writing).
+# Expected version: the single literal in include/ok/ok.h (0.4.1 at the time of writing).
 VER=$(sed -n 's/^#define OK_VERSION "\([^"]*\)".*/\1/p' "$ROOT/include/ok/ok.h")
 [ -n "$VER" ] || { echo "no OK_VERSION in $ROOT/include/ok/ok.h" >&2; exit 2; }
 V="\"version\":\"$VER\""

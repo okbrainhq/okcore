@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static int is_tchar(int c)
 {
@@ -279,15 +280,26 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
     "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'; "           \
     "form-action 'self'; frame-ancestors 'self'\r\n"
 #define HEAD_COOP "Cross-Origin-Opener-Policy: same-origin\r\n"
+/* cfg.html_isolation = OK_HTML_POLICY_BLOB / OK_HTML_POLICY_FORM: strict
+ * policy on every reply (any type and status, host errors included). */
+#define CSP_STRICT(img, form)                                                                      \
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "          \
+    "font-src 'self'; connect-src 'self'; img-src " img "; form-action " form "; "              \
+    "frame-ancestors 'none'; base-uri 'none'\r\n"
+#define HEAD_CSP_BLOB CSP_STRICT("'self' blob:", "'none'")
+#define HEAD_CSP_FORM CSP_STRICT("'self'", "'self'")
+#define HEAD_DATE_MAX LIT("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
 #define HEAD_RANGES "Accept-Ranges: bytes\r\n"
 #define LIT(s) (sizeof(s) - 1)
 _Static_assert(63 /* status line: num[64] */ +
                    LIT("Content-Type: ") + OK_MIME_MAX + LIT("\r\nContent-Length: ") + 20 + 2 +
                    LIT(HEAD_RANGES) + LIT("Content-Range: bytes -/\r\n") + 3 * 20 +
                    LIT(HEAD_IMMUTABLE) + LIT("ETag: \"\"\r\n") + OK_MAX_ETAG + LIT(HEAD_BASE) +
-                   LIT(HEAD_ALLOW_W) + LIT(HEAD_CSP) + LIT(HEAD_COOP) + OK_RES_EXTRA_MAX + 2 +
+                   LIT(HEAD_ALLOW_W) + LIT(HEAD_CSP_BLOB) + LIT(HEAD_COOP) + HEAD_DATE_MAX + OK_RES_EXTRA_MAX + 2 +
                    1 /* NUL */ <= OK_HEAD_MAX,
                "OK_HEAD_MAX too small for the worst-case reply head");
+_Static_assert(LIT(HEAD_CSP_BLOB) >= LIT(HEAD_CSP) && LIT(HEAD_CSP_BLOB) >= LIT(HEAD_CSP_FORM),
+               "the worst case above uses the longest CSP");
 _Static_assert(LIT("Content-Range: bytes -/\r\n") + 3 * 20 < 96, "Content-Range fits num[96]");
 
 size_t ok__head(char *dst, size_t cap, int status, const char *mime, size_t body_len,
@@ -301,6 +313,25 @@ static int is_html(const char *mime)
 {
     const char *r = mime ? iprefix(mime, "text/html") : NULL;
     return r && (*r == '\0' || *r == ';' || *r == ' ' || *r == '\t');
+}
+
+/* RFC 9110 IMF-fixdate ("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n") from fixed
+ * English names, never the locale. "" if the clock is unusable. */
+static void http_date(char out[HEAD_DATE_MAX + 1])
+{
+    static const char wd[7][4] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char mo[12][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    struct tm tm;
+    time_t t = time(NULL);
+    out[0] = '\0';
+    if (t == (time_t)-1 || !gmtime_r(&t, &tm) || tm.tm_year < 70 || tm.tm_year > 9999 - 1900 ||
+        tm.tm_wday < 0 || tm.tm_wday > 6 || tm.tm_mon < 0 || tm.tm_mon > 11)
+        return;
+    if (snprintf(out, HEAD_DATE_MAX + 1, "Date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n", wd[tm.tm_wday],
+                 tm.tm_mday, mo[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min,
+                 tm.tm_sec) != (int)HEAD_DATE_MAX)
+        out[0] = '\0';
 }
 
 size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t body_len,
@@ -346,6 +377,15 @@ size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t b
     if ((flags & OK_HEAD_HTML_ISOLATION) && status != 304 && status != 204 && is_html(mime)) {
         if (!ok__extra_has(extra, "Content-Security-Policy")) ok__puts(&b, HEAD_CSP);
         if (!ok__extra_has(extra, "Cross-Origin-Opener-Policy")) ok__puts(&b, HEAD_COOP);
+    } else if (flags & (OK_HEAD_POLICY_BLOB | OK_HEAD_POLICY_FORM)) {
+        if (!ok__extra_has(extra, "Content-Security-Policy"))
+            ok__puts(&b, flags & OK_HEAD_POLICY_BLOB ? HEAD_CSP_BLOB : HEAD_CSP_FORM);
+        if (!ok__extra_has(extra, "Cross-Origin-Opener-Policy")) ok__puts(&b, HEAD_COOP);
+    }
+    if ((flags & OK_HEAD_DATE) && !ok__extra_has(extra, "Date")) {
+        char date[HEAD_DATE_MAX + 1];
+        http_date(date);
+        ok__puts(&b, date);
     }
     ok__puts(&b, extra);
     ok__puts(&b, "\r\n");
