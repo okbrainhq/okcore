@@ -70,6 +70,7 @@ awk -v all="$ALL" '{
   else if (p == "tests/test_hello.sh")                 s = "http sdk"
   else if (p == "tests/test_check.sh")                 s = "selftest"
   else if (p == "tools/embed.c")                       s = "http sdk"
+  else if (p == "tools/ok-compare.mjs")                s = "web sdk"
   else if (p == "tools/sdk.sh")                        s = "sdk selftest"
   else if (p == "LICENSE")                             s = "sdk"
   else                                                 s = all
@@ -93,6 +94,7 @@ missing() { # suite -> reason it cannot run here, or nothing
   case $1 in
     unit) set -- tests/test_*.c; [ -f "$1" ] || echo "no tests/test_*.c" ;;
     web) if [ ! -f tests/test_web.mjs ]; then echo "missing tests/test_web.mjs"
+         elif [ ! -f tests/test_compare.mjs ]; then echo "missing tests/test_compare.mjs"
          elif [ -z "$NODE_V" ]; then echo "node not found ($NODE)"; fi ;;
     http|sdk) if [ ! -f tests/test_hello.sh ]; then echo "missing tests/test_hello.sh"
          elif [ -z "$CURL_V" ]; then echo "curl not found ($CURL)"; fi ;;
@@ -136,7 +138,7 @@ run_suite() {
           for c in tests/test_*.c; do bins="$bins build/$(basename "$c" .c)"; done
           $MAKE --no-print-directory $bins || return 1
           for b in $bins; do echo "-- $b"; "$b" || return 1; done ;;
-    web)  "$NODE" tests/test_web.mjs ;;
+    web)  "$NODE" tests/test_web.mjs && "$NODE" --test tests/test_compare.mjs ;;
     http) $MAKE --no-print-directory build/hello && sh tests/test_hello.sh build/hello ;;
     sdk)  $MAKE --no-print-directory sdk || return 1
           for r in "$(pwd -P)" "$(pwd)"; do

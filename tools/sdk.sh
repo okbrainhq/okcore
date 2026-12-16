@@ -72,6 +72,7 @@ stage() {
   cp build/libokcore.a "$t/lib/"
   cp build/ok-embed "$t/bin/"
   cp tools/sdk.sh "$t/bin/ok-sdk"
+  cp tools/ok-compare.mjs "$t/bin/ok-compare.mjs"
   for f in web/* examples/hello/*; do [ -f "$f" ] && cp "$f" "$t/$f"; done
   cp LICENSE "$t/"
   echo "$version" > "$t/VERSION"
