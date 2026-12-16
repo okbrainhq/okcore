@@ -134,6 +134,7 @@ const char *ok__reason(int s)
     case 200: return "OK";
     case 201: return "Created";
     case 202: return "Accepted";
+    case 304: return "Not Modified";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
     case 403: return "Forbidden";
@@ -190,9 +191,19 @@ static void drop_heap(ok_response *res)
     res->heap = NULL;
 }
 
+/* Cache policy, ETag and X- lines belong to the body they were set for. */
+static void clear_meta(ok_response *res)
+{
+    res->immutable = 0;
+    res->nextra = 0;
+    res->etag[0] = '\0';
+    res->extra[0] = '\0';
+}
+
 void ok__res_reset(ok_response *res)
 {
     drop_heap(res);
+    clear_meta(res);
     res->status = 0;
     res->overload = 0;
     res->len = 0;
@@ -205,6 +216,7 @@ int ok_res_json(ok_response *res, int status, const ok_json_field *fields, size_
     if (!res || !ok__status_ok(status)) { errno = EINVAL; return -1; }
     if (ok_json_write(tmp, sizeof tmp, fields, count, &n) != 0) return -1;
     drop_heap(res);
+    clear_meta(res);
     memcpy(res->body, tmp, n);
     res->len = n;
     res->status = status;
@@ -250,8 +262,87 @@ int ok_res_bytes(ok_response *res, int status, const char *mime, const void *dat
         if (len) memmove(res->body, data, len);
         drop_heap(res);
     }
+    clear_meta(res);
     res->len = len;
     res->status = status;
     memcpy(res->mime, mime, mlen + 1);
+    return 0;
+}
+
+/* Opaque strong tag, sent inside quotes: nothing that needs escaping. */
+static int etag_ok(const char *s)
+{
+    size_t n = 0;
+    if (!s) return 0;
+    for (; s[n]; n++) {
+        int c = (unsigned char)s[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              strchr("._~:+/=-", c)))
+            return 0;
+    }
+    return n >= 1 && n <= OK_MAX_ETAG;
+}
+
+int ok_res_cache(ok_response *res, const char *etag, int immutable)
+{
+    if (!res || res->status != 200 || (immutable != 0 && immutable != 1) ||
+        (etag && !etag_ok(etag))) {
+        errno = EINVAL;
+        return -1;
+    }
+    res->immutable = immutable;
+    if (etag) memcpy(res->etag, etag, strlen(etag) + 1);
+    else res->etag[0] = '\0';
+    return 0;
+}
+
+int ok_res_not_modified(ok_response *res, const char *etag)
+{
+    if (!res || !etag_ok(etag)) { errno = EINVAL; return -1; }
+    drop_heap(res);
+    clear_meta(res);
+    res->status = 304;
+    res->len = 0;
+    res->mime[0] = '\0';
+    res->immutable = 1;
+    memcpy(res->etag, etag, strlen(etag) + 1);
+    return 0;
+}
+
+int ok_res_header(ok_response *res, const char *name, const char *value)
+{
+    size_t nl, vl, used;
+    const char *l;
+    if (!res || !res->status || !name || !value || (name[0] != 'X' && name[0] != 'x') ||
+        name[1] != '-' || !name[2] || ok__ieq(name, "X-Content-Type-Options")) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (nl = 2; name[nl]; nl++) {
+        int c = (unsigned char)name[nl];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'))
+            break;
+    }
+    vl = strlen(value);
+    if (name[nl] || nl > 64 || vl < 1 || vl > 128 || !ok__header_value_ok(value) ||
+        value[0] == ' ' || value[vl - 1] == ' ') {
+        errno = EINVAL;
+        return -1;
+    }
+    for (l = res->extra; *l; l = strstr(l, "\r\n") + 2) { /* lines we wrote ourselves */
+        size_t k = 0;
+        while (k < nl && l[k] != ':' && (l[k] | 32) == (name[k] | 32)) k++;
+        if (k == nl && l[k] == ':') { errno = EEXIST; return -1; }
+    }
+    used = (size_t)(l - res->extra);
+    if (res->nextra >= OK_MAX_RES_HEADERS || used + nl + vl + 4 >= sizeof res->extra) {
+        errno = ENOSPC;
+        return -1;
+    }
+    memcpy(res->extra + used, name, nl);
+    memcpy(res->extra + used + nl, ": ", 2);
+    memcpy(res->extra + used + nl + 2, value, vl);
+    memcpy(res->extra + used + nl + 2 + vl, "\r\n", 3);
+    res->nextra++;
     return 0;
 }

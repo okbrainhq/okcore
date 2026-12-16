@@ -35,7 +35,6 @@
 #define SEND_FLAGS 0 /* SIGPIPE is ignored in ok_app_run instead */
 #endif
 
-#define HEAD_MAX 1024
 #define LINGER_MS 1000
 #define LINGER_MAX 65536
 #define DRAIN_MS 1000
@@ -51,9 +50,9 @@ typedef struct job {
     size_t slot;                  /* conns[] index of the requesting client */
     ok_handler handler;
     int rc;
-    ok_request req;               /* points into target[] */
+    ok_request req;               /* points into data[] */
     ok_response res;
-    char target[OK_MAX_TARGET + 2]; /* path NUL query NUL */
+    char data[];                  /* path NUL query NUL header lines (ok_req_header) */
 } job;
 
 typedef struct conn {
@@ -66,7 +65,7 @@ typedef struct conn {
     char *heap;                   /* owned, budgeted body (== body) or NULL */
     job *job;                     /* C_WORK: its queued or running job */
     char in[OK_MAX_REQUEST];
-    char out[HEAD_MAX + OK_MAX_BODY];
+    char out[OK_HEAD_MAX + OK_MAX_BODY];
 } conn;
 
 struct ok_app {
@@ -134,7 +133,7 @@ static int config_ok(const ok_config *c)
     }
     for (size_t i = 0; i < c->asset_count; i++) {
         const ok_asset *a = &c->assets[i];
-        if (!path_ok(a->path) || !ok__header_value_ok(a->mime) || strlen(a->mime) > 200 ||
+        if (!path_ok(a->path) || !ok__header_value_ok(a->mime) || strlen(a->mime) > OK_MIME_MAX ||
             (a->size && !a->data))
             return 0;
         for (size_t j = 0; j < i; j++)
@@ -320,21 +319,21 @@ void ok_app_free(ok_app *app)
 
 /* ---- responses ---- */
 
-/* Returns 0, or -1 if the head did not fit and a bodyless 500 was set. */
+/* Returns 0, or -1 if the head did not fit and a bodyless 500 was set.
+ * `meta`: a handler's cache policy/ETag/X- lines, NULL for host replies. */
 static int reply(ok_app *app, conn *c, int status, const char *mime, const void *body,
-                 size_t len, int copy, int head_only, long long now)
+                 size_t len, int copy, int head_only, const ok_response *meta, long long now)
 {
-    const char *extra = status == 405 ? "Allow: GET, HEAD\r\n" : NULL;
     int rc = 0;
     conn_free_heap(app, c);
-    c->out_len = ok__head(c->out, HEAD_MAX, status, mime, len, extra);
+    c->out_len = ok__head(c->out, OK_HEAD_MAX, status, mime, len, meta);
     c->out_off = c->body_off = c->body_len = 0;
     c->body = NULL;
     if (!c->out_len) { /* cannot happen with validated mimes; fail safe */
         status = 500;
         len = 0;
         rc = -1;
-        c->out_len = ok__head(c->out, HEAD_MAX, status, "text/plain", 0, NULL);
+        c->out_len = ok__head(c->out, OK_HEAD_MAX, status, "text/plain", 0, NULL);
     }
     if (!head_only && len) {
         if (copy) {
@@ -366,7 +365,7 @@ static void reply_error(ok_app *app, conn *c, int status, int head_only, long lo
     default: msg = "bad request"; status = 400; break;
     }
     ok_res_error(&app->res, status, msg);
-    reply(app, c, status, app->res.mime, app->res.body, app->res.len, 1, head_only, now);
+    reply(app, c, status, app->res.mime, app->res.body, app->res.len, 1, head_only, NULL, now);
 }
 
 /* Send a handler's result. A heap body moves to the connection (freed when
@@ -377,8 +376,8 @@ static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int h
     if (rc != 0 || !res->status) {
         reply_error(app, c, res->overload ? 503 : 500, head_only, now);
     } else if (!res->heap) {
-        reply(app, c, res->status, res->mime, res->body, res->len, 1, head_only, now);
-    } else if (reply(app, c, res->status, res->mime, NULL, res->len, 0, 1, now) == 0 &&
+        reply(app, c, res->status, res->mime, res->body, res->len, 1, head_only, res, now);
+    } else if (reply(app, c, res->status, res->mime, NULL, res->len, 0, 1, res, now) == 0 &&
                !head_only) {
         c->heap = res->heap;
         c->body = (const unsigned char *)res->heap;
@@ -392,14 +391,14 @@ static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int h
 static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_request *req,
                       long long now)
 {
-    size_t pl = strlen(req->path), ql = strlen(req->query);
+    size_t pl = strlen(req->path), ql = strlen(req->query), hl = req->headers_len;
     job *j = NULL;
     int full;
 
     pthread_mutex_lock(&app->qmu);
     full = app->q_len >= QUEUE_MAX;
     pthread_mutex_unlock(&app->qmu);
-    if (full || !(j = malloc(sizeof *j))) {
+    if (full || !(j = malloc(sizeof *j + pl + ql + 2 + hl))) {
         reply_error(app, c, 503, req->is_head, now);
         return;
     }
@@ -409,11 +408,14 @@ static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_
     j->rc = 0;
     memset(&j->res, 0, offsetof(ok_response, body));
     j->res.budget = &app->budget;
-    memcpy(j->target, req->path, pl + 1);
-    memcpy(j->target + pl + 1, req->query, ql + 1);
+    memcpy(j->data, req->path, pl + 1);
+    memcpy(j->data + pl + 1, req->query, ql + 1);
+    if (hl) memcpy(j->data + pl + ql + 2, req->headers, hl); /* contains NULs */
     j->req.method = req->is_head ? "HEAD" : "GET";
-    j->req.path = j->target;
-    j->req.query = j->target + pl + 1;
+    j->req.path = j->data;
+    j->req.query = j->data + pl + 1;
+    j->req.headers = j->data + pl + ql + 2;
+    j->req.headers_len = hl;
     j->req.is_head = req->is_head;
     c->job = j;
     c->state = C_WORK;
@@ -445,7 +447,7 @@ static int dispatch(ok_app *app, conn *c, size_t slot, size_t head_len, long lon
         for (size_t i = 0; i < app->cfg.asset_count; i++) {
             const ok_asset *a = &app->cfg.assets[i];
             if (strcmp(a->path, path) == 0) {
-                reply(app, c, 200, a->mime, a->data, a->size, 0, req.is_head, now);
+                reply(app, c, 200, a->mime, a->data, a->size, 0, req.is_head, NULL, now);
                 return 0;
             }
         }
@@ -534,7 +536,7 @@ static void accept_some(ok_app *app, long long now)
 {
     /* Sent before the request is read, so the method is unknown: no body,
      * which is correct for GET and HEAD alike. */
-    char busy[HEAD_MAX];
+    char busy[OK_HEAD_MAX];
     size_t busy_len = ok__head(busy, sizeof busy, 503, "text/plain; charset=utf-8", 0, NULL);
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
