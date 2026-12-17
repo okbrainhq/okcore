@@ -316,22 +316,39 @@ static int is_html(const char *mime)
 }
 
 /* RFC 9110 IMF-fixdate ("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n") from fixed
- * English names, never the locale. "" if the clock is unusable. */
+ * English names, never the locale. "" if the clock is unusable. Cached per
+ * thread for the current second to avoid repeated gmtime_r/snprintf calls. */
 static void http_date(char out[HEAD_DATE_MAX + 1])
 {
     static const char wd[7][4] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     static const char mo[12][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    static _Thread_local int cached_valid;
+    static _Thread_local time_t cached_sec;
+    static _Thread_local char cached_str[HEAD_DATE_MAX + 1];
     struct tm tm;
     time_t t = time(NULL);
+    if (t == (time_t)-1) {
+        out[0] = '\0';
+        return;
+    }
+    if (cached_valid && t == cached_sec) {
+        memcpy(out, cached_str, HEAD_DATE_MAX + 1);
+        return;
+    }
     out[0] = '\0';
-    if (t == (time_t)-1 || !gmtime_r(&t, &tm) || tm.tm_year < 70 || tm.tm_year > 9999 - 1900 ||
+    if (!gmtime_r(&t, &tm) || tm.tm_year < 70 || tm.tm_year > 9999 - 1900 ||
         tm.tm_wday < 0 || tm.tm_wday > 6 || tm.tm_mon < 0 || tm.tm_mon > 11)
         return;
     if (snprintf(out, HEAD_DATE_MAX + 1, "Date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n", wd[tm.tm_wday],
                  tm.tm_mday, mo[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min,
-                 tm.tm_sec) != (int)HEAD_DATE_MAX)
+                 tm.tm_sec) != (int)HEAD_DATE_MAX) {
         out[0] = '\0';
+        return;
+    }
+    cached_sec = t;
+    memcpy(cached_str, out, HEAD_DATE_MAX + 1);
+    cached_valid = 1;
 }
 
 size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t body_len,

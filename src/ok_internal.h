@@ -64,8 +64,8 @@ struct ok_response {
     int immutable;         /* 1 = private immutable Cache-Control, else no-store */
     unsigned nextra;       /* lines in extra[] (<= OK_MAX_RES_HEADERS) */
     char etag[OK_MAX_ETAG + 1];   /* unquoted opaque tag or "" */
-    char extra[OK_RES_EXTRA_MAX + 1]; /* validated "X-Name: value\r\n" lines + NUL */
-    char body[OK_MAX_BODY]; /* must stay last: jobs clear everything before it */
+    char extra[OK_RES_EXTRA_MAX + 1]; /* validated "X-Name: value\r\n" lines + NUL; keep before body */
+    char body[OK_MAX_BODY]; /* extra and body must stay last: jobs clear everything before extra */
 };
 
 /* Free res->heap (returning its budget), close an owned fd and clear the
