@@ -43,8 +43,8 @@ struct ok_request {
  * NUL) fits. */
 #define OK_HEAD_MAX 9344
 
-/* ok_response.kind: what the body is. FILE and SSE own `fd`. */
-enum { OK_RK_BODY = 0, OK_RK_FILE, OK_RK_SSE };
+/* ok_response.kind: what the body is. FILE, SSE and STREAM own `fd`. */
+enum { OK_RK_BODY = 0, OK_RK_FILE, OK_RK_SSE, OK_RK_STREAM };
 
 struct ok_response {
     int status;            /* 0 = not set */
@@ -59,6 +59,7 @@ struct ok_response {
     long long file_off;    /* FILE: first byte to send */
     long long file_len;    /* FILE: bytes to send (Content-Length) */
     long long file_size;   /* FILE 206 / 416: complete length for Content-Range */
+    unsigned long long stream_len; /* STREAM: fixed Content-Length */
     int crange;            /* 0 none, 1 "bytes a-b/size", 2 "bytes STAR/size" (416) */
     /* Reply metadata; cleared by every successful body setter. */
     int immutable;         /* 1 = private immutable Cache-Control, else no-store */
@@ -128,10 +129,10 @@ int ok__is_write_method(const char *method);
 /* Serialize the status line and headers. `meta` (NULL for host replies)
  * adds a handler's Cache-Control policy, ETag and ok_res_header lines and its body
  * kind (file: Content-Length from the range, Accept-Ranges, Content-Range;
- * event stream: no Content-Length); 204/304 get no Content-Type or
- * Content-Length, an empty mime no Content-Type. Returns length or 0 if no
- * fit. ok__head_ex takes OK_HEAD_* flags; a handler's own Allow line replaces
- * the host's 405 Allow. */
+ * stream: fixed 64-bit Content-Length; event stream: no Content-Length); 204/304
+ * get no Content-Type or Content-Length, an empty mime no Content-Type. Returns
+ * length or 0 if no fit. ok__head_ex takes OK_HEAD_* flags; a handler's own
+ * Allow line replaces the host's 405 Allow. */
 size_t ok__head(char *dst, size_t cap, int status, const char *mime,
                 size_t body_len, const ok_response *meta);
 size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime,

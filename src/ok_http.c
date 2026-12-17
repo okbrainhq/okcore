@@ -370,6 +370,8 @@ size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t b
         if (kind != OK_RK_SSE) { /* an event stream ends with the connection */
             if (kind == OK_RK_FILE)
                 snprintf(num, sizeof num, "Content-Length: %lld\r\n", meta->file_len);
+            else if (kind == OK_RK_STREAM)
+                snprintf(num, sizeof num, "Content-Length: %llu\r\n", meta->stream_len);
             else
                 snprintf(num, sizeof num, "Content-Length: %zu\r\n", body_len);
             ok__puts(&b, num);

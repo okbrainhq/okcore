@@ -71,7 +71,8 @@
  * (SIOCOUTQ), not by what the kernel buffered (see stream_moving()). */
 #define MIN_PROGRESS 65536
 
-enum { C_READ = 1, C_WRITE, C_LINGER, C_WORK, C_BODY, C_SSE };
+enum { C_READ = 1, C_WRITE, C_LINGER, C_WORK, C_BODY, C_SSE, C_STREAM };
+enum { SW_OUT = 0, SW_IN = 1 }; /* C_STREAM: waiting on socket POLLOUT vs source POLLIN */
 
 /* Chunked request body parser states (RFC 9112 7.1, without extensions or
  * trailer fields, which are refused). */
@@ -106,10 +107,15 @@ typedef struct conn {
     long long mark_ms;            /* stream: last SIOCOUTQ sample timestamp */
     unsigned char mark_dirty;     /* stream: defer SIOCOUTQ until EAGAIN or STREAM_MARK_MS */
     unsigned char no_sendfile;    /* C_WRITE: sendfile unsupported on this fd; use pread */
+    unsigned char no_splice;      /* C_STREAM: splice unsupported on this fd; use read */
+    unsigned char stream_wait;    /* C_STREAM: SW_OUT or SW_IN */
+    unsigned char peer_eof;       /* C_STREAM: client half-closed (FIN seen) */
+    unsigned char sse_counted;    /* C_SSE: c->sfd is counted in app->nsse */
     int spool;                    /* C_BODY / inline write handler: body file, or -1 */
     int ffd;                      /* C_WRITE: file being sent from foff, or -1 */
-    int sfd;                      /* C_SSE: event source (counted in nsse), or -1 */
+    int sfd;                      /* C_SSE / C_STREAM: source fd, or -1 */
     long long foff, fleft;
+    unsigned long long sleft;     /* C_STREAM: fixed-length bytes remaining from sfd */
     int bmode, cstate;            /* C_BODY: OK_BODY_LENGTH/CHUNKED, CS_* */
     unsigned cdigits;             /* hex digits of the current chunk size */
     unsigned long long bleft;     /* bytes left in the body or the current chunk */
@@ -417,10 +423,14 @@ static void conn_release(ok_app *app, conn *c)
     if (c->ffd >= 0) close(c->ffd);
     if (c->sfd >= 0) {
         close(c->sfd);
-        app->nsse--;
+        if (c->sse_counted) {
+            app->nsse--;
+            c->sse_counted = 0;
+        }
     }
     c->spool = c->ffd = c->sfd = -1;
     c->fleft = 0;
+    c->sleft = 0;
     c->stream = 0;
 }
 
@@ -571,12 +581,26 @@ static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int h
         } else if (res->kind == OK_RK_SSE) {
             c->sfd = res->fd;
             app->nsse++;
+            c->sse_counted = 1;
             c->state = C_SSE; /* the head is pending in out[]; deadline from reply() */
             c->stream = 1;
             c->win = 0;
             c->sent = c->mark = 0;
             c->mark_ms = now;
             c->mark_dirty = 0;
+            res->kind = OK_RK_BODY;
+            res->fd = -1;
+        } else if (res->kind == OK_RK_STREAM && res->stream_len > 0) {
+            c->sfd = res->fd;
+            c->sleft = res->stream_len;
+            c->state = C_STREAM; /* the head is pending in out[]; deadline from reply() */
+            c->stream = 1;
+            c->stream_wait = SW_OUT;
+            c->win = 0;
+            c->sent = c->mark = 0;
+            c->mark_ms = now;
+            c->mark_dirty = 0;
+            c->no_splice = 0;
             res->kind = OK_RK_BODY;
             res->fd = -1;
         }
@@ -722,7 +746,12 @@ static int stream_moving(const ok_app *app, conn *c, long long now)
 {
     unsigned long long a;
     if (!c->stream || acked(c, &a) != 0) return 0;
-    if (a < c->sent && (a <= c->mark || a - c->mark < MIN_PROGRESS)) return 0;
+    if (c->state == C_STREAM && c->stream_wait == SW_IN && c->out_off >= c->out_len) {
+        /* Waiting on the producer: only renew if in-flight bytes actually drained. */
+        if (a <= c->mark || a - c->mark < MIN_PROGRESS) return 0;
+    } else if (a < c->sent && (a <= c->mark || a - c->mark < MIN_PROGRESS)) {
+        return 0;
+    }
     stream_window(app, c, now);
     return 1;
 }
@@ -1159,8 +1188,8 @@ static int on_read(ok_app *app, conn *c, size_t slot, long long now)
         }
         if (i >= 3 && memcmp(c->in + i - 3, "\r\n\r\n", 4) == 0) {
             int ran = dispatch(app, c, slot, i + 1, now);
-            if (ran && (c->state == C_WRITE || c->state == C_SSE)) /* handler time is not write time */
-                c->deadline = now_ms() + app->cfg.timeout_ms;
+            if (ran && (c->state == C_WRITE || c->state == C_SSE || c->state == C_STREAM))
+                c->deadline = now_ms() + app->cfg.timeout_ms; /* handler time is not write time */
             return ran;
         }
     }
@@ -1233,6 +1262,42 @@ static ssize_t sendfile_nosigpipe(int out_fd, int in_fd, off_t *off, size_t coun
     errno = saved_errno;
     return n;
 }
+
+#if defined(SPLICE_F_NONBLOCK) && defined(FIONREAD)
+/* Zero-copy splice(2) from a pipe to a socket with the same per-call SIGPIPE
+ * containment as sendfile_nosigpipe(). */
+static ssize_t splice_nosigpipe(int in_fd, int out_fd, size_t count)
+{
+    sigset_t pipe_set, old, pend;
+    int already, was_pending = 0, saved_errno;
+    ssize_t n;
+    if (sigemptyset(&pipe_set) != 0 || sigaddset(&pipe_set, SIGPIPE) != 0 ||
+        pthread_sigmask(SIG_BLOCK, &pipe_set, &old) != 0) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    already = sigismember(&old, SIGPIPE) == 1;
+    if (already) {
+        sigemptyset(&pend);
+        if (sigpending(&pend) != 0) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        was_pending = sigismember(&pend, SIGPIPE) == 1;
+    }
+    n = splice(in_fd, NULL, out_fd, NULL, count, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    saved_errno = errno;
+    if (!was_pending &&
+        ((n < 0 && saved_errno != EAGAIN && saved_errno != EWOULDBLOCK) ||
+         (n >= 0 && (size_t)n < count))) {
+        struct timespec zero = { 0, 0 };
+        while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR) {}
+    }
+    if (!already) (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = saved_errno;
+    return n;
+}
+#endif
 #endif
 
 /* Sends at most WRITE_BURST bytes, and neither sends nor reads file data at
@@ -1533,13 +1598,137 @@ static void sse_pump(ok_app *app, conn *c)
         } else { /* EOF or error: the stream is over */
             close(c->sfd);
             c->sfd = -1;
-            app->nsse--;
+            if (c->sse_counted) {
+                app->nsse--;
+                c->sse_counted = 0;
+            }
         }
     }
 }
 
-/* C_SSE with nothing pending: the socket is readable. A client never sends
- * on an event stream, so EOF/error means it left; junk is drained (bounded). */
+/* C_STREAM: fixed-length async stream from pipe or AF_UNIX socketpair.
+ * Sends the head (and any buffered chunk) from out[], then transfers at most
+ * c->sleft bytes using zero-copy splice(2) on Linux pipes or bounded read()
+ * into out[] elsewhere. Never buffers more than sizeof c->out per conn, never
+ * reads past c->sleft (closing c->sfd once satisfied so excess producer writes
+ * get EPIPE), and aborts cleanly on premature EOF, error or progress timeout. */
+static void stream_pump(ok_app *app, conn *c, int stopping, long long drain_until)
+{
+    size_t burst = 0;
+    while (c->state == C_STREAM) {
+        long long t;
+        if (c->out_off >= c->out_len && (c->sfd < 0 || c->sleft == 0)) {
+            end_response(app, c, stopping);
+            return;
+        }
+        if (burst >= WRITE_BURST) {
+            c->stream_wait = SW_OUT;
+            stream_flush_mark(app, c, now_ms());
+            return; /* fairness: rest on the next poll turn */
+        }
+        if (write_late(app, c, stopping, drain_until, &t)) {
+            c->state = 0;
+            return;
+        }
+        if (c->out_off < c->out_len) {
+            size_t left = c->out_len - c->out_off;
+            ssize_t n;
+            if (left > WRITE_BURST - burst) left = WRITE_BURST - burst;
+            n = send(c->fd, c->out + c->out_off, left, SEND_FLAGS);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    c->stream_wait = SW_OUT;
+                    stream_flush_mark(app, c, t);
+                    return;
+                }
+                c->state = 0;
+                return;
+            }
+            c->out_off += (size_t)n;
+            burst += (size_t)n;
+            sent_progress(app, c, (size_t)n, t);
+            if (c->out_off >= c->out_len) c->out_off = c->out_len = 0;
+            continue;
+        }
+        c->out_off = c->out_len = 0;
+#if defined(__linux__) && defined(SPLICE_F_NONBLOCK) && defined(FIONREAD)
+        if (!c->no_splice) {
+            size_t want = WRITE_BURST - burst;
+            ssize_t n;
+            if (c->sleft < (unsigned long long)want) want = (size_t)c->sleft;
+            n = splice_nosigpipe(c->sfd, c->fd, want);
+            if (n > 0) {
+                c->sleft -= (unsigned long long)n;
+                burst += (size_t)n;
+                sent_progress(app, c, (size_t)n, t);
+                if (c->sleft == 0) {
+                    close(c->sfd);
+                    c->sfd = -1;
+                }
+                continue;
+            }
+            if (n == 0) { /* short stream: EOF before Content-Length bytes */
+                c->state = 0;
+                return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int avail = 0;
+                if (ioctl(c->sfd, FIONREAD, &avail) != 0) {
+                    c->no_splice = 1;
+                    continue;
+                }
+                c->stream_wait = avail > 0 ? SW_OUT : SW_IN;
+                stream_flush_mark(app, c, t);
+                return;
+            }
+            if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+                || errno == ENOTSUP
+#endif
+            ) {
+                c->no_splice = 1;
+                continue;
+            }
+            c->state = 0;
+            return;
+        }
+#endif
+        {
+            size_t want = sizeof c->out;
+            ssize_t n;
+            if (want > WRITE_BURST - burst) want = WRITE_BURST - burst;
+            if (c->sleft < (unsigned long long)want) want = (size_t)c->sleft;
+            n = read(c->sfd, c->out, want);
+            if (n > 0) {
+                c->out_len = (size_t)n;
+                c->out_off = 0;
+                c->sleft -= (unsigned long long)n;
+                if (c->sleft == 0) {
+                    close(c->sfd);
+                    c->sfd = -1;
+                }
+                continue;
+            }
+            if (n == 0) { /* short stream: EOF before Content-Length bytes */
+                c->state = 0;
+                return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                c->stream_wait = SW_IN;
+                stream_flush_mark(app, c, t);
+                return;
+            }
+            c->state = 0;
+            return;
+        }
+    }
+}
+
+/* C_SSE waiting on source: the socket is readable. A client never sends
+ * during the reply, so EOF/error means it left; junk is drained (bounded). */
 static void sse_peer(conn *c)
 {
     char buf[4096];
@@ -1550,11 +1739,35 @@ static void sse_peer(conn *c)
         c->state = 0;
 }
 
+/* C_STREAM waiting on source: a client may legitimately shutdown(SHUT_WR)
+ * after sending its request and still read the fixed-length reply. Drain
+ * bounded junk, stop polling POLLIN after peer FIN to avoid a busy loop,
+ * and close on socket error, hangup or excess junk. */
+static void stream_peer(conn *c, short revents)
+{
+    if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        c->state = 0;
+        return;
+    }
+    if (c->peer_eof) return;
+    char buf[4096];
+    ssize_t n = recv(c->fd, buf, sizeof buf, 0);
+    if (n > 0) {
+        c->drained += (size_t)n;
+        if (c->drained > LINGER_MAX) c->state = 0;
+    } else if (n == 0) {
+        c->peer_eof = 1;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        c->state = 0;
+    }
+}
+
 /* After a read produced a reply: try to send at once; usually completes. */
 static void kick(ok_app *app, conn *c, int stopping, long long drain_until)
 {
     if (c->state == C_WRITE) on_write(app, c, stopping, drain_until);
     else if (c->state == C_SSE) sse_pump(app, c);
+    else if (c->state == C_STREAM) stream_pump(app, c, stopping, drain_until);
 }
 
 static void on_linger(conn *c)
@@ -1747,10 +1960,11 @@ static void begin_stop(ok_app *app)
     app->lfd = -1;
     if (app->nthreads) cancel_queued(app);
     /* Idle/partial requests, uploads, lingering clients and event streams go
-     * now (their producers see EPIPE); replies being written get the drain. */
+     * now (their producers see EPIPE); finite replies being written get the drain. */
     for (size_t i = 0; i < app->cfg.max_clients; i++) {
         conn *c = app->conns[i];
-        if (c && c->state != C_WRITE && !(c->state == C_WORK && c->job)) conn_close(app, i);
+        if (c && c->state != C_WRITE && c->state != C_STREAM && !(c->state == C_WORK && c->job))
+            conn_close(app, i);
     }
 }
 
@@ -1795,7 +2009,8 @@ int ok_app_run(ok_app *app)
         for (size_t i = 0; i < hi; i++) {
             conn *c = app->conns[i];
             if (!c || c->deadline > now) continue;
-            if ((c->state == C_WRITE || c->state == C_SSE) && stream_moving(app, c, now))
+            if ((c->state == C_WRITE || c->state == C_SSE || c->state == C_STREAM) &&
+                stream_moving(app, c, now))
                 continue; /* still draining a large socket buffer: new window */
             if (c->state == C_READ && c->in_len > 0 && !stopping)
                 reply_error(app, c, 408, head_method(c), now);
@@ -1823,12 +2038,14 @@ int ok_app_run(ok_app *app)
             conn *c = app->conns[i];
             int pending;
             if (!c || c->state == C_WORK) continue;
-            pending = c->state == C_SSE && c->out_off < c->out_len;
+            pending = (c->state == C_SSE && c->out_off < c->out_len) ||
+                      (c->state == C_STREAM && (c->out_off < c->out_len || c->stream_wait == SW_OUT));
             app->pmap[n] = 2 * i; /* even: the client socket */
             app->pfd[n].fd = c->fd;
-            app->pfd[n++].events = c->state == C_WRITE || pending ? POLLOUT : POLLIN;
-            if (c->state == C_SSE && !pending && c->sfd >= 0) {
-                app->pmap[n] = 2 * i + 1; /* odd: its event source */
+            app->pfd[n++].events = c->state == C_WRITE || pending ? POLLOUT
+                                 : c->state == C_STREAM && c->peer_eof ? 0 : POLLIN;
+            if ((c->state == C_SSE || c->state == C_STREAM) && !pending && c->sfd >= 0) {
+                app->pmap[n] = 2 * i + 1; /* odd: its event/body source */
                 app->pfd[n].fd = c->sfd;
                 app->pfd[n++].events = POLLIN;
             }
@@ -1865,12 +2082,12 @@ int ok_app_run(ok_app *app)
                  * reading any further connection of this batch. (Inline
                  * handlers only: with workers, reads never run one.) */
                 int ran = c->state == C_READ ? on_read(app, c, i, now_ms()) : on_body(app, c, i);
-                if (ran && c->state == C_SSE) c->deadline = now_ms() + app->cfg.timeout_ms;
-                if (ran && c->state == C_WRITE) c->deadline = now_ms() + app->cfg.timeout_ms;
+                if (ran && (c->state == C_SSE || c->state == C_WRITE || c->state == C_STREAM))
+                    c->deadline = now_ms() + app->cfg.timeout_ms;
                 if (ran && !stopping && wake_drain(app)) {
                     stopping = 1;
                     drain_until = now_ms() + DRAIN_MS;
-                    begin_stop(app); /* keeps c if it is now in C_WRITE */
+                    begin_stop(app); /* keeps c if it is now in C_WRITE or C_STREAM */
                     if (!app->conns[i]) continue;
                 }
                 kick(app, c, stopping, drain_until);
@@ -1879,6 +2096,10 @@ int ok_app_run(ok_app *app)
             } else if (c->state == C_SSE) {
                 if (source || c->out_off < c->out_len) sse_pump(app, c);
                 else sse_peer(c);
+            } else if (c->state == C_STREAM) {
+                if (source || c->out_off < c->out_len || c->stream_wait == SW_OUT)
+                    stream_pump(app, c, stopping, drain_until);
+                else stream_peer(c, app->pfd[k].revents);
             } else if (!source) {
                 on_linger(c);
             }
