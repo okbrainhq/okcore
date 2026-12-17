@@ -169,7 +169,8 @@ discarded after a failed handler, or when its client disconnects, times out (the
 normal `timeout_ms` write deadline), or is closed by stop. JSON stays limited to
 `OK_MAX_BODY` (`ENOSPC`), as before. Memory per app is therefore bounded by about
 `max_clients × 67 KiB` (a connection plus at most one handler job each, a job
-carrying its own copy of the request headers) + 16 MiB (heap bodies).
+carrying its own copy of the request headers) + 256 KiB (one shared streaming
+buffer on the poll thread) + 16 MiB (heap bodies).
 
 ## Transport: uploads, downloads and event streams (opt-in)
 
@@ -217,8 +218,9 @@ Before the handler runs, the host checks, in order:
    others are `417`) gets an interim `HTTP/1.1 100 Continue` before the body is
    read.
 
-The poll thread reads the body (never more than one 17 KiB buffer per connection
-in memory) and appends it to a **spool file**: an anonymous `O_TMPFILE` (mode
+The poll thread reads the body through one shared 256 KiB buffer (bounded O(1)
+memory regardless of `max_clients`, coalescing `Content-Length` and chunked
+writes) and appends it to a **spool file**: an anonymous `O_TMPFILE` (mode
 0600, never linked) in `$TMPDIR` (read once in `ok_app_open`; must be absolute),
 else `/var/tmp`, else `/tmp`; where `O_TMPFILE` is not supported, a `mkostemp` file
 that is unlinked at once. No directory usable → `500` (`503` when out of fds,
@@ -274,13 +276,18 @@ no `Content-Type` (for example `201` after a `PUT`). Other statuses: `EINVAL`.
   `If-Range` (the host has no validator to compare), other methods or `req == NULL`
   → the full `200`. HEAD answers with the same headers and no body.
 * `ok_res_cache` works on file replies (200 and 206), e.g. for an ETag.
-* The poll thread sends it in 17 KiB chunks from the connection's own buffer (no
-  extra memory, no worker held). Like uploads, the client must take ≥ 64 KiB per
-  `timeout_ms` window, otherwise it is cut and the file closed. Progress is judged
-  by what the client's TCP stack acknowledged (`SIOCOUTQ`), not by `POLLOUT`, so a
-  multi-megabyte kernel send buffer can neither cut a steady reader nor hide a
-  stalled one for more than a window or two. A client that disconnects releases the
-  file at once; on stop it gets the normal 1 s drain.
+* The poll thread streams it without holding a worker: small files are coalesced
+  into the reply buffer with the headers; larger files use zero-copy `sendfile(2)`
+  on Linux (with per-call `SIGPIPE` suppression and transparent fallback) and
+  256 KiB `pread` + `sendmsg`/`send` chunks from the shared poll-thread
+  buffer elsewhere. Accepted sockets enable `TCP_NODELAY` where supported, and
+  headers + static/heap bodies are coalesced via `sendmsg(2)`. Like uploads, the
+  client must take ≥ 64 KiB per `timeout_ms` window, otherwise it is cut and the
+  file closed. Progress is judged by what the client's TCP stack acknowledged
+  (`SIOCOUTQ`), not by `POLLOUT`, so a multi-megabyte kernel send buffer can
+  neither cut a steady reader nor hide a stalled one for more than a window or
+  two. A client that disconnects releases the file at once; on stop it gets the
+  normal 1 s drain.
 
 **`int ok_res_sse(res, read_fd)`** turns the reply into an event stream:
 

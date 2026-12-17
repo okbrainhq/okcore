@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -33,6 +34,9 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/sendfile.h>
+#endif
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,12 +81,20 @@ static atomic_int g_fi_slept;   /* that stall is over */
 static atomic_int g_fi_late;    /* preads by the server thread after the stall */
 static atomic_int g_fi_write_err; /* errno for failing server spool write (ENOSPC/EFBIG) */
 static atomic_size_t g_fi_write_allow; /* bytes allowed before failing server spool write */
+static atomic_int g_fi_sendfile_err; /* errno to fail server sendfile with (EINVAL/ENOSYS/EOPNOTSUPP) */
+static atomic_int g_fi_sendfile_partial_pipe; /* simulate partial sendfile + queued SIGPIPE */
+static atomic_int g_fi_sendfile_calls; /* server sendfile calls observed */
+static atomic_int g_fi_nodelay_calls;  /* server TCP_NODELAY setsockopt calls observed */
 static _Thread_local int t_server; /* this thread runs ok_app_run */
 static int (*real_open)(const char *, int, ...);
 static int (*real_unlink)(const char *);
 static ssize_t (*real_send)(int, const void *, size_t, int);
 static ssize_t (*real_pread)(int, void *, size_t, off_t);
 static ssize_t (*real_write)(int, const void *, size_t);
+static int (*real_setsockopt)(int, int, int, const void *, socklen_t);
+#if defined(__linux__)
+static ssize_t (*real_sendfile)(int, int, off_t *, size_t);
+#endif
 
 /* dlsym through a void * object (POSIX), so -Wpedantic stays quiet. */
 static void next_sym(void *fp, const char *name)
@@ -100,6 +112,10 @@ static void fi_init(void)
     next_sym(&real_send, "send");
     next_sym(&real_pread, "pread");
     next_sym(&real_write, "write");
+    next_sym(&real_setsockopt, "setsockopt");
+#if defined(__linux__)
+    next_sym(&real_sendfile, "sendfile");
+#endif
 }
 
 static int in_spool(const char *path)
@@ -153,6 +169,45 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off)
     if (!real_pread) fi_init();
     return real_pread(fd, buf, n, off);
 }
+
+int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen)
+{
+    if (!real_setsockopt) fi_init();
+#ifdef TCP_NODELAY
+    if (t_server && level == IPPROTO_TCP && optname == TCP_NODELAY && optval && optlen >= (socklen_t)sizeof(int) &&
+        *(const int *)optval != 0)
+        atomic_fetch_add(&g_fi_nodelay_calls, 1);
+#endif
+    return real_setsockopt(sockfd, level, optname, optval, optlen);
+}
+
+#if defined(__linux__)
+ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count)
+{
+    ssize_t r;
+    int err;
+    if (!real_sendfile) fi_init();
+    if (t_server) {
+        if (atomic_load(&g_fi_slept)) atomic_fetch_add(&g_fi_late, 1);
+        atomic_fetch_add(&g_fi_sendfile_calls, 1);
+        if ((err = atomic_load(&g_fi_sendfile_err)) != 0) {
+            errno = err;
+            return -1;
+        }
+        if (count > 4096 && atomic_exchange(&g_fi_sendfile_partial_pipe, 0)) {
+            r = real_sendfile(out_fd, in_fd, offset, 4096);
+            if (r > 0) (void)pthread_kill(pthread_self(), SIGPIPE);
+            return r;
+        }
+    }
+    r = real_sendfile(out_fd, in_fd, offset, count);
+    if (t_server && r > 0 && atomic_exchange(&g_fi_slow, 0)) {
+        msleep(1300); /* past the 1 s stop drain */
+        atomic_store(&g_fi_slept, 1);
+    }
+    return r;
+}
+#endif
 
 ssize_t write(int fd, const void *buf, size_t n)
 {
@@ -222,7 +277,7 @@ static unsigned long long fnv(const unsigned char *p, size_t n, unsigned long lo
 #define BIG_SIZE (16 * 1024 * 1024)
 #define UP_BIG (3 * 1024 * 1024 + 17)
 static unsigned char *g_data; /* BIG_SIZE pattern bytes */
-static char g_dir[64], g_main_path[128], g_big_path[128], g_empty_path[128];
+static char g_dir[64], g_main_path[128], g_big_path[128], g_empty_path[128], g_sparse_path[128];
 
 static void make_data(void)
 {
@@ -509,7 +564,56 @@ static void join_producers(void)
     pthread_mutex_unlock(&g_mu);
 }
 
-static const ok_route routes[] = { { "/ping", h_ping }, { "/file", h_file }, { "/sse", h_sse }, { "/nap", h_nap } };
+/* /file-var?sz=N[&shrink=M]: unlinked temp file of N bytes from g_data,
+ * optionally truncated to M bytes after ok_res_file to exercise shrink handling. */
+static int h_file_var(const ok_request *req, ok_response *res, void *user)
+{
+    char v[32], path[160];
+    size_t sz = 4096, left;
+    long long shrink = -1;
+    const unsigned char *p = g_data;
+    int fd, rc;
+    (void)user;
+    if (ok_req_param(req, "sz", v, sizeof v, NULL) == OK_PARAM_OK) sz = (size_t)strtoull(v, NULL, 10);
+    if (sz > BIG_SIZE) return ok_res_error(res, 400, "too big");
+    if (ok_req_param(req, "shrink", v, sizeof v, NULL) == OK_PARAM_OK) shrink = strtoll(v, NULL, 10);
+    snprintf(path, sizeof path, "%s/var-XXXXXX", g_dir);
+    if ((fd = mkstemp(path)) < 0) return -1;
+    unlink(path);
+    left = sz;
+    while (left) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); return -1; }
+        p += w, left -= (size_t)w;
+    }
+    lseek(fd, 5, SEEK_SET);
+    rc = ok_res_file(res, req, fd, "application/octet-stream");
+    if (rc == 0 && lseek(fd, 0, SEEK_CUR) != 5) rc = -1;
+    if (rc == 0 && shrink >= 0 && ftruncate(fd, (off_t)shrink) != 0) rc = -1;
+    close(fd);
+    return rc;
+}
+
+/* /file-sparse: serves the sparse >4 GiB test file without modifying caller offset. */
+static int h_file_sparse(const ok_request *req, ok_response *res, void *user)
+{
+    int fd, rc;
+    (void)user;
+    if (!g_sparse_path[0] || (fd = open(g_sparse_path, O_RDONLY)) < 0) return -1;
+    lseek(fd, 7, SEEK_SET);
+    rc = ok_res_file(res, req, fd, "application/octet-stream");
+    if (rc == 0 && lseek(fd, 0, SEEK_CUR) != 7) rc = -1;
+    close(fd);
+    return rc;
+}
+
+static const ok_route routes[] = { { "/ping", h_ping },
+                                   { "/file", h_file },
+                                   { "/file-var", h_file_var },
+                                   { "/file-sparse", h_file_sparse },
+                                   { "/sse", h_sse },
+                                   { "/nap", h_nap } };
 
 /* ------------------------------------------------------------ server */
 
@@ -2187,6 +2291,384 @@ static void test_large_upload_limits(unsigned workers)
 #undef T
 }
 
+/* Transport optimization regression tests:
+ * - TCP_NODELAY set on accepted sockets;
+ * - small/boundary file coalescing around c->out capacity + Range;
+ * - file shrink mid-download (small coalesced, sendfile, and pread fallback);
+ * - sendfile EINVAL/ENOSYS fallback + no-read-after-drain on fallback;
+ * - SIGPIPE (with SIG_DFL) suppressed on client RST mid-sendfile;
+ * - tiny-chunk coalescing across OK_IO_BUF, pipelined tail bytes, ENOSPC mid-coalesce;
+ * - concurrent upload + download + /ping fairness. */
+typedef struct fair_dl_arg {
+    unsigned port;
+    int ok;
+} fair_dl_arg;
+
+static void *fair_dl_thread(void *arg)
+{
+    fair_dl_arg *a = arg;
+    hres r;
+    fetch(a->port, "GET", "/file", NULL, NULL, 0, &r);
+    a->ok = r.status == 200 && r.body_len == MAIN_SIZE && memcmp(r.body, g_data, MAIN_SIZE) == 0;
+    free(r.buf);
+    return NULL;
+}
+
+#if defined(__linux__)
+typedef struct sigpipe_srv_arg {
+    ok_app *app;
+    int pre_pending;
+    int post_pending;
+    int rc;
+} sigpipe_srv_arg;
+
+static void *sigpipe_srv_main(void *arg)
+{
+    sigpipe_srv_arg *a = arg;
+    sigset_t pipe_set, old, pend;
+    struct timespec zero = { 0, 0 };
+    t_server = 1;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+    if (a->pre_pending) (void)pthread_kill(pthread_self(), SIGPIPE);
+    a->rc = ok_app_run(a->app);
+    sigemptyset(&pend);
+    sigpending(&pend);
+    a->post_pending = sigismember(&pend, SIGPIPE) == 1;
+    if (a->post_pending)
+        while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR) {}
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return NULL;
+}
+#endif
+
+static void test_transport_optimizations(void)
+{
+    server s;
+    hres r;
+    int base;
+
+    atomic_store(&g_fi_nodelay_calls, 0);
+    atomic_store(&g_fi_sendfile_calls, 0);
+    atomic_store(&g_fi_sendfile_err, 0);
+    atomic_store(&g_fi_sendfile_partial_pipe, 0);
+
+    if (srv_start(&s, 2, 1, 0, 2000, 32) != 0) {
+        CHECK("opt: server start", 0);
+        return;
+    }
+    base = count_fds();
+
+    /* 1. TCP_NODELAY enabled on accepted sockets. */
+    fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+    {
+        int nodelay_ok = 1;
+#ifdef TCP_NODELAY
+        nodelay_ok = atomic_load(&g_fi_nodelay_calls) > 0;
+#endif
+        CHECK("opt: ping ok + TCP_NODELAY set on accepted socket", r.status == 200 && nodelay_ok);
+    }
+    free(r.buf);
+
+    /* 2. Small and boundary files around c->out coalescing threshold (~25 KiB). */
+    {
+        static const size_t sizes[] = { 1, 13, 4096, 16384, 24000, 25000, 25400, 25728, 26000, 32768, 300000 };
+        int all = 1;
+        for (size_t i = 0; i < OK_COUNTOF(sizes); i++) {
+            char target[64];
+            snprintf(target, sizeof target, "/file-var?sz=%zu", sizes[i]);
+            fetch(s.port, "GET", target, NULL, NULL, 0, &r);
+            if (r.status != 200 || r.body_len != sizes[i] || memcmp(r.body, g_data, sizes[i]) != 0) {
+                all = 0;
+                printf("# file-var sz=%zu -> status=%d len=%zu\n", sizes[i], r.status, r.body_len);
+            }
+            free(r.buf);
+        }
+        CHECK("opt: small & boundary file sizes (1B..300KiB) byte-exact", all);
+#if defined(__linux__)
+        CHECK("opt: Linux sendfile used for large file replies", atomic_load(&g_fi_sendfile_calls) > 0);
+#endif
+    }
+
+    /* 3. File shrinks before/during send (small coalesced + large sendfile). */
+    fetch(s.port, "GET", "/file-var?sz=8192&shrink=1024", NULL, NULL, 0, &r);
+    CHECK("opt: shrunk small coalesced file closes early (short body)", r.body_len < 8192);
+    free(r.buf);
+    fetch(s.port, "GET", "/file-var?sz=300000&shrink=4096", NULL, NULL, 0, &r);
+    CHECK("opt: shrunk large file closes early (short body)", r.body_len < 300000);
+    free(r.buf);
+
+    /* 4. sendfile fallback (EINVAL and ENOSYS) -> portable pread+send path byte-exact + shrink. */
+#if defined(__linux__)
+    {
+        int fb_ok = 1;
+        atomic_store(&g_fi_sendfile_err, EINVAL);
+        fetch(s.port, "GET", "/file", NULL, NULL, 0, &r);
+        if (r.status != 200 || r.body_len != MAIN_SIZE || memcmp(r.body, g_data, MAIN_SIZE) != 0) fb_ok = 0;
+        free(r.buf);
+        fetch(s.port, "GET", "/file", "Range: bytes=1000-200999\r\n", NULL, 0, &r);
+        if (r.status != 206 || r.body_len != 200000 || memcmp(r.body, g_data + 1000, 200000) != 0) fb_ok = 0;
+        free(r.buf);
+        atomic_store(&g_fi_sendfile_err, ENOSYS);
+        fetch(s.port, "GET", "/file-var?sz=300000", NULL, NULL, 0, &r);
+        if (r.status != 200 || r.body_len != 300000 || memcmp(r.body, g_data, 300000) != 0) fb_ok = 0;
+        free(r.buf);
+        fetch(s.port, "GET", "/file-var?sz=300000&shrink=4096", NULL, NULL, 0, &r);
+        if (r.body_len >= 300000) fb_ok = 0;
+        free(r.buf);
+        atomic_store(&g_fi_sendfile_err, EOPNOTSUPP);
+        fetch(s.port, "GET", "/file-var?sz=300000", NULL, NULL, 0, &r);
+        if (r.status != 200 || r.body_len != 300000 || memcmp(r.body, g_data, 300000) != 0) fb_ok = 0;
+        free(r.buf);
+        atomic_store(&g_fi_sendfile_err, 0);
+        CHECK("opt: sendfile EINVAL/ENOSYS/EOPNOTSUPP fallback byte-exact + shrink", fb_ok);
+    }
+#endif
+
+    /* 5. Chunked coalescing stress: thousands of tiny/mixed chunks crossing OK_IO_BUF
+     *    multiple times, plus pipelined trailing bytes and ENOSPC mid-coalesce. */
+    {
+        static const size_t tiny[] = { 1, 3, 7, 13, 64, 257, 1024, 4096, 65537 };
+        size_t total = 1200000, clen = 0;
+        char *enc = chunked(g_data, total, tiny, OK_COUNTOF(tiny), &clen);
+        char *with_trail = malloc(clen + 32);
+        memcpy(with_trail, enc, clen);
+        memcpy(with_trail + clen, "GET /ignored HTTP/1.1\r\n\r\n", 25);
+        fetch(s.port, "PUT", "/tiny-chk", "Transfer-Encoding: chunked\r\n", with_trail, clen + 25, &r);
+        CHECK("opt: tiny-chunk coalescing (>1 MiB, pipelined tail) byte-exact",
+              echo_ok(&r, "PUT", "/tiny-chk", g_data, total));
+        free(r.buf);
+        free(with_trail);
+        free(enc);
+
+        /* Content-Length upload with pipelined trailing bytes (head+body+tail coalesced). */
+        {
+            char *clbuf = malloc(10000 + 32);
+            memcpy(clbuf, g_data, 10000);
+            memcpy(clbuf + 10000, "GET /ignored HTTP/1.1\r\n\r\n", 25);
+            fetch(s.port, "PUT", "/cl-trail", "Content-Length: 10000\r\n", clbuf, 10025, &r);
+            CHECK("opt: Content-Length upload with pipelined tail byte-exact",
+                  echo_ok(&r, "PUT", "/cl-trail", g_data, 10000));
+            free(r.buf);
+            free(clbuf);
+        }
+
+        /* ENOSPC mid-coalesced tiny-chunk upload -> 507 + clean spool. */
+        {
+            static const size_t s128[] = { 128 };
+            size_t elen = 0;
+            char *e2 = chunked(g_data, 200000, s128, 1, &elen);
+            atomic_store(&g_fi_write_allow, 32768);
+            atomic_store(&g_fi_write_err, ENOSPC);
+            fetch(s.port, "PUT", "/tiny-enospc", "Transfer-Encoding: chunked\r\n", e2, elen, &r);
+            atomic_store(&g_fi_write_err, 0);
+            CHECK("opt: ENOSPC mid-coalesced tiny-chunk upload -> 507", r.status == 507);
+            free(r.buf);
+            free(e2);
+        }
+    }
+
+    /* 6. SIGPIPE with SIG_DFL: abrupt client disconnect mid-sendfile must not kill
+     *    the process or leave SIGPIPE pending on the loop thread. */
+    {
+        char hdr[256], buf[16384];
+        int fd;
+        struct linger lg = { 1, 0 };
+        signal(SIGPIPE, SIG_DFL);
+        fd = lo_connect(s.port, 0);
+        snprintf(hdr, sizeof hdr, "GET /file?w=big HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", s.port);
+        send_str(fd, hdr);
+        (void)recv(fd, buf, sizeof buf, 0);
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+        close(fd);
+        msleep(50);
+        fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+        signal(SIGPIPE, SIG_IGN);
+        CHECK("opt: client RST mid-sendfile with SIGPIPE=SIG_DFL survives cleanly", r.status == 200);
+        free(r.buf);
+
+#if defined(__linux__)
+        /* Partial positive sendfile queueing SIGPIPE must also be consumed with SIG_DFL. */
+        signal(SIGPIPE, SIG_DFL);
+        atomic_store(&g_fi_sendfile_partial_pipe, 1);
+        fetch(s.port, "GET", "/file", NULL, NULL, 0, &r);
+        signal(SIGPIPE, SIG_IGN);
+        CHECK("opt: partial positive sendfile queueing SIGPIPE with SIG_DFL survives & completes",
+              r.status == 200 && r.body_len == MAIN_SIZE && memcmp(r.body, g_data, MAIN_SIZE) == 0);
+        free(r.buf);
+
+        /* With SIGPIPE already blocked on the loop thread, consume newly generated
+         * SIGPIPE (pre_pending=0) while preserving any prior pending SIGPIPE (pre_pending=1). */
+        for (int pre = 0; pre <= 1; pre++) {
+            ok_config cfg;
+            sigpipe_srv_arg sa;
+            pthread_t th;
+            int ok_dl;
+            memset(&cfg, 0, sizeof cfg);
+            cfg.routes = routes;
+            cfg.route_count = OK_COUNTOF(routes);
+            cfg.timeout_ms = 2000;
+            sa.app = ok_app_open(&cfg);
+            sa.pre_pending = pre;
+            sa.post_pending = -1;
+            sa.rc = -1;
+            if (!sa.app || pthread_create(&th, NULL, sigpipe_srv_main, &sa) != 0) {
+                if (sa.app) ok_app_free(sa.app);
+                CHECK(pre ? "opt: prior pending SIGPIPE preserved" : "opt: new SIGPIPE consumed when blocked", 0);
+                continue;
+            }
+            atomic_store(&g_fi_sendfile_partial_pipe, 1);
+            fetch(ok_app_port(sa.app), "GET", "/file", NULL, NULL, 0, &r);
+            ok_dl = r.status == 200 && r.body_len == MAIN_SIZE && memcmp(r.body, g_data, MAIN_SIZE) == 0;
+            free(r.buf);
+            ok_app_stop(sa.app);
+            pthread_join(th, NULL);
+            ok_app_free(sa.app);
+            CHECK(pre ? "opt: prior pending SIGPIPE preserved across partial sendfile"
+                      : "opt: newly generated SIGPIPE consumed when already blocked",
+                  ok_dl && sa.rc == 0 && sa.post_pending == pre);
+        }
+#endif
+    }
+
+    /* 6b. Sparse >4 GiB file tail ranges across the exact 4 GiB boundary (without full transfer). */
+    if (sizeof(off_t) >= 8) {
+        const long long four_gib = 4294967296LL; /* exact 1ULL << 32 */
+        const size_t pre_len = 4096, post_len = 40960;
+        const long long total_sz = four_gib + (long long)post_len;
+        const size_t span_len = pre_len + post_len;
+        struct stat st;
+        int fd, made = 0;
+        snprintf(g_sparse_path, sizeof g_sparse_path, "%s/sparse4g.bin", g_dir);
+        fd = open(g_sparse_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            size_t off = 0;
+            while (off < span_len) {
+                ssize_t w = pwrite(fd, g_data + off, span_len - off,
+                                   (off_t)(four_gib - (long long)pre_len + (long long)off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+            if (off == span_len && fstat(fd, &st) == 0 && (long long)st.st_size == total_sz) made = 1;
+            close(fd);
+        }
+        CHECK("opt: sparse >4 GiB file created", made);
+        if (made) {
+            char rhdr[128], cr[128], cl[64];
+
+            /* HEAD without Range reports exact >4 GiB Content-Length, no body transferred. */
+            snprintf(cl, sizeof cl, "\r\nContent-Length: %lld\r\n", total_sz);
+            fetch(s.port, "HEAD", "/file-sparse", NULL, NULL, 0, &r);
+            CHECK("opt: HEAD sparse >4 GiB reports exact Content-Length",
+                  r.status == 200 && has(&r, cl) && r.body_len == 0);
+            free(r.buf);
+
+            /* Small coalesced range straddling exact 4 GiB boundary (4GiB-6 .. 4GiB+9). */
+            snprintf(rhdr, sizeof rhdr, "Range: bytes=%lld-%lld\r\n", four_gib - 6, four_gib + 9);
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes %lld-%lld/%lld\r\n",
+                     four_gib - 6, four_gib + 9, total_sz);
+            fetch(s.port, "GET", "/file-sparse", rhdr, NULL, 0, &r);
+            CHECK("opt: sparse >4 GiB small coalesced range across exact 4 GiB boundary",
+                  r.status == 206 && has(&r, cr) && r.body_len == 16 &&
+                      memcmp(r.body, g_data + pre_len - 6, 16) == 0);
+            free(r.buf);
+
+            /* Large (> c->out) range starting at exact 4 GiB boundary (exercises sendfile on Linux). */
+            snprintf(rhdr, sizeof rhdr, "Range: bytes=%lld-\r\n", four_gib);
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes %lld-%lld/%lld\r\n",
+                     four_gib, total_sz - 1, total_sz);
+            fetch(s.port, "GET", "/file-sparse", rhdr, NULL, 0, &r);
+            CHECK("opt: sparse >4 GiB tail range starting at exact 4 GiB boundary",
+                  r.status == 206 && has(&r, cr) && r.body_len == post_len &&
+                      memcmp(r.body, g_data + pre_len, post_len) == 0);
+            free(r.buf);
+
+            /* Large range straddling exact 4 GiB boundary (4GiB-4096 .. EOF). */
+            snprintf(rhdr, sizeof rhdr, "Range: bytes=%lld-%lld\r\n",
+                     four_gib - (long long)pre_len, total_sz - 1);
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes %lld-%lld/%lld\r\n",
+                     four_gib - (long long)pre_len, total_sz - 1, total_sz);
+            fetch(s.port, "GET", "/file-sparse", rhdr, NULL, 0, &r);
+            CHECK("opt: sparse >4 GiB large range straddling exact 4 GiB boundary",
+                  r.status == 206 && has(&r, cr) && r.body_len == span_len &&
+                      memcmp(r.body, g_data, span_len) == 0);
+            free(r.buf);
+
+            /* Suffix range strictly above 4 GiB boundary (-32768). */
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes %lld-%lld/%lld\r\n",
+                     total_sz - 32768, total_sz - 1, total_sz);
+            fetch(s.port, "GET", "/file-sparse", "Range: bytes=-32768\r\n", NULL, 0, &r);
+            CHECK("opt: sparse >4 GiB suffix range above 4 GiB boundary",
+                  r.status == 206 && has(&r, cr) && r.body_len == 32768 &&
+                      memcmp(r.body, g_data + span_len - 32768, 32768) == 0);
+            free(r.buf);
+
+#if defined(__linux__)
+            /* Portable pread+send fallback (EOPNOTSUPP) at exact 4 GiB boundary. */
+            atomic_store(&g_fi_sendfile_err, EOPNOTSUPP);
+            snprintf(rhdr, sizeof rhdr, "Range: bytes=%lld-\r\n", four_gib);
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes %lld-%lld/%lld\r\n",
+                     four_gib, total_sz - 1, total_sz);
+            fetch(s.port, "GET", "/file-sparse", rhdr, NULL, 0, &r);
+            atomic_store(&g_fi_sendfile_err, 0);
+            CHECK("opt: sparse >4 GiB tail range at exact 4 GiB via EOPNOTSUPP pread fallback",
+                  r.status == 206 && has(&r, cr) && r.body_len == post_len &&
+                      memcmp(r.body, g_data + pre_len, post_len) == 0);
+            free(r.buf);
+#endif
+
+            /* 416 at exact EOF > 4 GiB. */
+            snprintf(rhdr, sizeof rhdr, "Range: bytes=%lld-\r\n", total_sz);
+            snprintf(cr, sizeof cr, "\r\nContent-Range: bytes */%lld\r\n", total_sz);
+            fetch(s.port, "GET", "/file-sparse", rhdr, NULL, 0, &r);
+            CHECK("opt: sparse >4 GiB exact EOF range -> 416",
+                  r.status == 416 && has(&r, cr));
+            free(r.buf);
+        }
+        unlink(g_sparse_path);
+        g_sparse_path[0] = '\0';
+    }
+
+    /* 7. Concurrent uploads + downloads + /ping fairness. */
+    {
+        pthread_t up_th[4], dl_th[4];
+        up_arg ua[4];
+        fair_dl_arg da[4];
+        int all_up = 1, all_dl = 1, pings_ok = 1;
+        for (int i = 0; i < 4; i++) {
+            ua[i].port = s.port, ua[i].idx = i, ua[i].ok = 0;
+            da[i].port = s.port, da[i].ok = 0;
+            pthread_create(&up_th[i], NULL, upload_thread, &ua[i]);
+            pthread_create(&dl_th[i], NULL, fair_dl_thread, &da[i]);
+        }
+        for (int i = 0; i < 12; i++) {
+            long long t0 = now_ms();
+            fetch(s.port, "GET", "/ping", NULL, NULL, 0, &r);
+            if (r.status != 200 || now_ms() - t0 > 500) pings_ok = 0;
+            free(r.buf);
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(up_th[i], NULL);
+            pthread_join(dl_th[i], NULL);
+            all_up &= ua[i].ok;
+            all_dl &= da[i].ok;
+        }
+        CHECK("opt: concurrent 4 uploads + 4 downloads byte-exact & /ping fair", all_up && all_dl && pings_ok);
+    }
+
+    CHECK("opt: no fd or spool leak", fds_settle(base, 2000) == base && dir_entries(g_spool) == 0);
+    CHECK("opt: clean stop", srv_stop(&s) == 0);
+
+    /* 8. Verify no-read-after-drain also holds on the portable pread+send fallback path. */
+#if defined(__linux__)
+    atomic_store(&g_fi_sendfile_err, EINVAL);
+    test_download_no_read_after_drain();
+    atomic_store(&g_fi_sendfile_err, 0);
+#endif
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/oktransfer.XXXXXX";
@@ -2228,6 +2710,7 @@ int main(void)
     test_download_cancel();
     test_download_no_read_after_drain();
     test_steady_readers();
+    test_transport_optimizations();
     test_sse(0);
     test_sse(2);
     test_sse_idle_cap_stop();

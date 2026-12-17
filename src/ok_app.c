@@ -31,14 +31,20 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#if defined(__linux__)
+#include <sys/sendfile.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -52,7 +58,11 @@
 #define LINGER_MAX 65536
 #define DRAIN_MS 1000
 #define ACCEPT_BURST 64
-#define WRITE_BURST 262144 /* bytes per on_write call; the rest waits for POLLOUT */
+#define OK_IO_BUF (256 * 1024)       /* shared loop I/O buffer (one per app) */
+#define WRITE_BURST (2 * 1024 * 1024) /* non-blocking reply bytes per on_write call */
+#define BODY_BURST (1024 * 1024)      /* request body bytes per on_body call */
+#define SSE_BURST (256 * 1024)        /* event stream bytes per sse_pump call */
+#define STREAM_MARK_MS 50             /* min interval between SIOCOUTQ polls while streaming */
 #define QUEUE_MAX 64 /* jobs waiting for a free worker; more -> 503 busy */
 /* Uploads, file downloads and backlogged event streams must move this many
  * bytes per timeout_ms (a fresh window starts each time they do), so a
@@ -93,6 +103,9 @@ typedef struct conn {
     size_t win;                   /* bytes moved in the current window */
     unsigned long long sent;      /* stream: reply bytes handed to the kernel */
     unsigned long long mark;      /* stream: bytes acknowledged when the window began */
+    long long mark_ms;            /* stream: last SIOCOUTQ sample timestamp */
+    unsigned char mark_dirty;     /* stream: defer SIOCOUTQ until EAGAIN or STREAM_MARK_MS */
+    unsigned char no_sendfile;    /* C_WRITE: sendfile unsupported on this fd; use pread */
     int spool;                    /* C_BODY / inline write handler: body file, or -1 */
     int ffd;                      /* C_WRITE: file being sent from foff, or -1 */
     int sfd;                      /* C_SSE: event source (counted in nsse), or -1 */
@@ -113,10 +126,11 @@ struct ok_app {
     int lfd;
     int wake[2];           /* self-pipe; any byte in wake[0] means "stop" */
     long long accept_pause; /* after EMFILE etc.: stop polling the listener */
-    size_t nconns;
+    size_t nconns, hi;     /* active connections; exclusive upper bound in conns[] */
     conn **conns;          /* cfg.max_clients slots */
     struct pollfd *pfd;    /* max_clients + 2 */
     size_t *pmap;          /* pfd index -> conn slot */
+    char *io_buf;          /* OK_IO_BUF shared loop-thread streaming buffer */
     ok_response res;       /* loop-thread scratch: inline handlers, errors */
     ok_budget budget;      /* heap bodies of all responses */
     size_t max_upload;     /* effective body cap (write_handler only) */
@@ -191,6 +205,13 @@ _Static_assert(OK_DEFAULT_MAX_UPLOAD <= OK_MAX_UPLOAD, "OK_DEFAULT_MAX_UPLOAD ex
 _Static_assert(OK_MAX_UPLOAD <= SIZE_MAX, "OK_MAX_UPLOAD must fit in size_t");
 _Static_assert(OK_MAX_UPLOAD <= (unsigned long long)LLONG_MAX, "OK_MAX_UPLOAD must fit in long long");
 _Static_assert(OK_MAX_UPLOAD <= (~0ULL - 15ULL) / 16ULL, "chunk size accumulation must not overflow");
+_Static_assert(OK_MAX_REQUEST < OK_IO_BUF, "OK_IO_BUF must hold a full request tail");
+_Static_assert(offsetof(ok_response, body) ==
+                   offsetof(ok_response, extra) + sizeof ((ok_response *)0)->extra &&
+                   sizeof(ok_response) -
+                       (offsetof(ok_response, body) + sizeof ((ok_response *)0)->body) <
+                       _Alignof(ok_response),
+               "ok_response.extra and body must stay last so start_job clears all other fields");
 
 /* Largest positive value of off_t (signed integer type per POSIX). */
 static unsigned long long ok_off_max(void)
@@ -268,8 +289,9 @@ ok_app *ok_app_open(const ok_config *cfg)
     /* wake, done, listener + up to two per connection (event stream: socket and pipe) */
     app->pfd = calloc(2 * (size_t)app->cfg.max_clients + 3, sizeof *app->pfd);
     app->pmap = calloc(2 * (size_t)app->cfg.max_clients + 3, sizeof *app->pmap);
+    app->io_buf = malloc(OK_IO_BUF);
     if (app->cfg.workers) app->threads = calloc(app->cfg.workers, sizeof *app->threads);
-    if (!app->conns || !app->pfd || !app->pmap || (app->cfg.workers && !app->threads)) goto fail;
+    if (!app->conns || !app->pfd || !app->pmap || !app->io_buf || (app->cfg.workers && !app->threads)) goto fail;
     if ((e = pthread_mutex_init(&app->budget.mu, NULL)) != 0) { errno = e; goto fail; }
     if ((e = pthread_mutex_init(&app->qmu, NULL)) != 0) {
         pthread_mutex_destroy(&app->budget.mu);
@@ -284,6 +306,7 @@ ok_app *ok_app_open(const ok_config *cfg)
     }
     app->sync_init = 1;
     app->budget.cap = OK_MAX_REPLY_MEMORY;
+    app->res.fd = -1;
     app->res.budget = &app->budget;
     if (pipe(app->wake) < 0 || set_flags(app->wake[0]) < 0 || set_flags(app->wake[1]) < 0)
         goto fail;
@@ -297,9 +320,10 @@ ok_app *ok_app_open(const ok_config *cfg)
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (cfg->bind_ipv4 && parse_ipv4(cfg->bind_ipv4, &sa.sin_addr) != 0) { errno = EINVAL; goto fail; }
     app->cfg.bind_ipv4 = NULL; /* borrowed; not needed after bind */
+    int backlog = app->cfg.max_clients > 128 ? (int)app->cfg.max_clients : 128;
     if ((app->lfd = socket(AF_INET, SOCK_STREAM, 0)) < 0 || set_flags(app->lfd) < 0 ||
         setsockopt(app->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
-        bind(app->lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(app->lfd, 64) < 0 ||
+        bind(app->lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(app->lfd, backlog) < 0 ||
         getsockname(app->lfd, (struct sockaddr *)&sa, &slen) < 0)
         goto fail;
     app->port = ntohs(sa.sin_port);
@@ -409,6 +433,7 @@ static void conn_close(ok_app *app, size_t i)
     free(app->conns[i]);
     app->conns[i] = NULL;
     app->nconns--;
+    while (app->hi > 0 && !app->conns[app->hi - 1]) app->hi--;
 }
 
 static void job_free(job *j)
@@ -443,6 +468,7 @@ void ok_app_free(ok_app *app)
     free(app->conns);
     free(app->pfd);
     free(app->pmap);
+    free(app->io_buf);
     free(app->threads);
     free(app);
 }
@@ -537,6 +563,9 @@ static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int h
             c->stream = 1;
             c->win = 0;
             c->sent = c->mark = 0;
+            c->mark_ms = now;
+            c->mark_dirty = 0;
+            c->no_sendfile = 0;
             res->kind = OK_RK_BODY; /* fd moved */
             res->fd = -1;
         } else if (res->kind == OK_RK_SSE) {
@@ -546,6 +575,8 @@ static void finish_handler(ok_app *app, conn *c, ok_response *res, int rc, int h
             c->stream = 1;
             c->win = 0;
             c->sent = c->mark = 0;
+            c->mark_ms = now;
+            c->mark_dirty = 0;
             res->kind = OK_RK_BODY;
             res->fd = -1;
         }
@@ -574,7 +605,9 @@ static void start_job(ok_app *app, conn *c, size_t slot, ok_handler h, const ok_
     j->handler = h;
     j->rc = 0;
     memset(&j->req, 0, sizeof j->req);
-    memset(&j->res, 0, offsetof(ok_response, body));
+    memset(&j->res, 0, offsetof(ok_response, extra));
+    j->res.fd = -1;
+    j->res.extra[0] = '\0';
     j->res.budget = &app->budget;
     d = j->data;
     memcpy(d, req->method, ml + 1);
@@ -638,23 +671,47 @@ static int acked(const conn *c, unsigned long long *out)
 #endif
 }
 
+static void stream_sample_mark(conn *c, long long now)
+{
+    unsigned long long a;
+    c->mark = acked(c, &a) == 0 ? a : c->sent;
+    c->mark_ms = now;
+    c->mark_dirty = 0;
+}
+
 /* Start a send window: deadline in timeout_ms, judged from what is acked now. */
 static void stream_window(const ok_app *app, conn *c, long long now)
 {
-    unsigned long long a;
     c->win = 0;
     c->deadline = now + app->cfg.timeout_ms;
-    c->mark = acked(c, &a) == 0 ? a : c->sent;
+    stream_sample_mark(c, now);
+}
+
+/* Commit a deferred SIOCOUTQ sample before returning from on_write/sse_pump:
+ * starts a fresh window at `now` so c->mark and c->deadline are always paired
+ * at the same instant (never shrinking a window or cutting a steady reader). */
+static void stream_flush_mark(const ok_app *app, conn *c, long long now)
+{
+    if (c->stream && c->mark_dirty) stream_window(app, c, now);
 }
 
 /* Sending: n more bytes went into the socket buffer. That is only a hint
  * (the buffer may hold megabytes), but it keeps a fast stream from ever
- * reaching stream_moving(). */
+ * reaching stream_moving(). Defer SIOCOUTQ while streaming rapidly; it is
+ * sampled at most every STREAM_MARK_MS (capped by timeout_ms / 4) and
+ * committed via stream_flush_mark() before yielding back to poll(). */
 static void sent_progress(const ok_app *app, conn *c, size_t n, long long now)
 {
     c->sent += n;
     c->win += n;
-    if (c->win >= MIN_PROGRESS) stream_window(app, c, now);
+    if (c->win >= MIN_PROGRESS) {
+        long long span = app->cfg.timeout_ms / 4;
+        if (span > STREAM_MARK_MS) span = STREAM_MARK_MS;
+        c->win = 0;
+        c->deadline = now + app->cfg.timeout_ms;
+        if (now - c->mark_ms >= span) stream_sample_mark(c, now);
+        else c->mark_dirty = 1;
+    }
 }
 
 /* A stream's deadline has passed. With a large send buffer, POLLOUT can stay
@@ -739,26 +796,29 @@ static int hexval(int ch)
     return -1;
 }
 
-/* Feed request body bytes to the spool. Returns 0 (need more), 1 (complete;
- * any further bytes are ignored, one request per connection) or an HTTP
- * error status. Chunk sizes count against max_upload before their data
+/* Parse request body bytes in buf[src .. src + n), coalescing decoded body
+ * bytes into buf[dst .. *new_dst) with dst <= src. Returns 0 (need more),
+ * 1 (complete; any further bytes are ignored, one request per connection) or
+ * an HTTP error status. Chunk sizes count against max_upload before their data
  * arrives; extensions, trailer fields, bare LF and >16 hex digits are 400. */
-static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
+static int body_parse_inplace(const ok_app *app, conn *c, char *buf, size_t dst, size_t src,
+                              size_t n, size_t *new_dst)
 {
-    size_t i = 0;
-    int st;
+    size_t r = src, end = src + n;
     if (c->bmode == OK_BODY_LENGTH) {
         size_t k = n < c->bleft ? n : (size_t)c->bleft;
         if (c->btotal > (unsigned long long)app->max_upload ||
             k > (unsigned long long)app->max_upload - c->btotal)
             return 413;
-        if ((st = spool_write(c->spool, p, k)) != 0) return st;
+        if (k && dst != src) memmove(buf + dst, buf + src, k);
+        dst += k;
         c->bleft -= k;
         c->btotal += k;
+        *new_dst = dst;
         return c->bleft == 0;
     }
-    while (i < n) {
-        int ch = (unsigned char)p[i], v;
+    while (r < end) {
+        int ch = (unsigned char)buf[r], v;
         switch (c->cstate) {
         case CS_SIZE:
             if ((v = hexval(ch)) >= 0) {
@@ -773,22 +833,23 @@ static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
             } else {
                 return 400;
             }
-            i++;
+            r++;
             break;
         case CS_SIZE_LF:
             if (ch != '\n') return 400;
             c->cstate = c->bleft ? CS_DATA : CS_END_CR;
-            i++;
+            r++;
             break;
         case CS_DATA: {
-            size_t k = n - i < c->bleft ? n - i : (size_t)c->bleft;
+            size_t k = end - r < c->bleft ? end - r : (size_t)c->bleft;
             if (c->btotal > (unsigned long long)app->max_upload ||
                 k > (unsigned long long)app->max_upload - c->btotal)
                 return 413;
-            if ((st = spool_write(c->spool, p + i, k)) != 0) return st;
+            if (k && dst != r) memmove(buf + dst, buf + r, k);
+            dst += k;
+            r += k;
             c->bleft -= k;
             c->btotal += k;
-            i += k;
             if (!c->bleft) c->cstate = CS_DATA_CR;
             break;
         }
@@ -796,20 +857,115 @@ static int body_feed(const ok_app *app, conn *c, const char *p, size_t n)
         case CS_END_CR:
             if (ch != '\r') return 400;
             c->cstate = c->cstate == CS_DATA_CR ? CS_DATA_LF : CS_END_LF;
-            i++;
+            r++;
             break;
         case CS_DATA_LF:
             if (ch != '\n') return 400;
             c->cstate = CS_SIZE;
             c->cdigits = 0;
             c->bleft = 0;
-            i++;
+            r++;
             break;
         default: /* CS_END_LF */
+            *new_dst = dst;
             return ch == '\n' ? 1 : 400;
         }
     }
+    *new_dst = dst;
     return 0;
+}
+
+static int run_write(ok_app *app, conn *c, size_t slot, long long now);
+
+/* Drain C_BODY into app->io_buf (starting with `pending` decoded body bytes
+ * already buffered there and `burst` body bytes already consumed in this
+ * event) and flush in OK_IO_BUF chunks to c->spool.
+ * Returns 1 if the write handler ran inline on this thread.
+ * The clock is read before every recv so an inline handler earlier in the
+ * batch (or a slow spool flush) cannot let a past-deadline upload advance or
+ * reach the handler (408). */
+static int on_body_drain(ok_app *app, conn *c, size_t slot, size_t pending, size_t burst)
+{
+    char *buf = app->io_buf;
+    while (burst < BODY_BURST) {
+        long long now = now_ms();
+        size_t want;
+        ssize_t n;
+        unsigned long long before;
+        int st;
+        if (now >= c->deadline) {
+            reply_error(app, c, 408, 0, now); /* too slow: the handler never runs */
+            return 0;
+        }
+        if (pending >= OK_IO_BUF) {
+            int wst = spool_write(c->spool, buf, pending);
+            if (wst != 0) {
+                reply_error(app, c, wst, 0, now_ms());
+                return 0;
+            }
+            pending = 0;
+            now = now_ms();
+            if (now >= c->deadline) {
+                reply_error(app, c, 408, 0, now);
+                return 0;
+            }
+        }
+        want = OK_IO_BUF - pending;
+        if (c->bmode == OK_BODY_LENGTH && c->bleft < (unsigned long long)want)
+            want = (size_t)c->bleft;
+        if (want > BODY_BURST - burst) want = BODY_BURST - burst;
+        if (!want) break;
+        n = recv(c->fd, buf + pending, want, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                c->state = 0;
+                return 0;
+            }
+            break;
+        }
+        if (n == 0) { /* truncated: the handler never sees a partial body */
+            reply_error(app, c, 400, 0, now);
+            return 0;
+        }
+        burst += (size_t)n;
+        before = c->btotal;
+        st = body_parse_inplace(app, c, buf, pending, pending, (size_t)n, &pending);
+        progress(app, c, (size_t)(c->btotal - before), now); /* body bytes, not chunk framing */
+        if (st == 1) {
+            if (pending > 0) {
+                int wst = spool_write(c->spool, buf, pending);
+                if (wst != 0) {
+                    reply_error(app, c, wst, 0, now_ms());
+                    return 0;
+                }
+            }
+            return run_write(app, c, slot, now_ms());
+        }
+        if (st) {
+            reply_error(app, c, st, 0, now);
+            return 0;
+        }
+        /* Flush full OK_IO_BUF buffers (or when chunked headroom shrinks). */
+        if (pending == OK_IO_BUF || (c->bmode == OK_BODY_CHUNKED && OK_IO_BUF - pending < 32768)) {
+            int wst = spool_write(c->spool, buf, pending);
+            if (wst != 0) {
+                reply_error(app, c, wst, 0, now_ms());
+                return 0;
+            }
+            pending = 0;
+        }
+    }
+    if (pending > 0) {
+        int wst = spool_write(c->spool, buf, pending);
+        if (wst != 0) reply_error(app, c, wst, 0, now_ms());
+    }
+    return 0;
+}
+
+static int on_body(ok_app *app, conn *c, size_t slot)
+{
+    return on_body_drain(app, c, slot, 0, 0);
 }
 
 /* The body is complete (or there is none): run the write handler. Returns 1
@@ -820,9 +976,13 @@ static int run_write(ok_app *app, conn *c, size_t slot, long long now)
     int rc;
     /* Last bound before dispatch: a body that completed at or after its
      * upload deadline (fresh clock, not the batch's) is 408, never run. */
-    if (c->state == C_BODY && now_ms() >= c->deadline) {
-        reply_error(app, c, 408, 0, now);
-        return 0;
+    if (c->state == C_BODY) {
+        long long t = now_ms();
+        if (t >= c->deadline) {
+            reply_error(app, c, 408, 0, t);
+            return 0;
+        }
+        now = t;
     }
     if (c->btotal > (unsigned long long)app->max_upload ||
         c->btotal > (unsigned long long)SIZE_MAX ||
@@ -893,54 +1053,37 @@ static int start_write(ok_app *app, conn *c, size_t slot, size_t head_len, long 
         c->state = 0;
         return 0;
     }
+    now = now_ms();
     c->state = C_BODY;
     c->stream = 1;
     c->win = 0;
     c->deadline = now + app->cfg.timeout_ms;
-    if (c->in_len > head_len) {
-        st = body_feed(app, c, c->in + head_len, c->in_len - head_len);
-        progress(app, c, (size_t)c->btotal, now);
-        if (st == 1) return run_write(app, c, slot, now);
-        if (st) reply_error(app, c, st, 0, now);
-    }
-    return 0;
-}
-
-/* C_BODY readable. Returns 1 if the write handler ran on this thread.
- * The clock is read before every recv: an inline handler earlier in the
- * batch may have run past this upload's deadline, and bytes read after it
- * must neither extend the window nor reach the handler (408). Progress is
- * credited at that same reading, so a slow client that is on time keeps its
- * window. */
-static int on_body(ok_app *app, conn *c, size_t slot)
-{
-    size_t burst = 0;
-    while (burst < WRITE_BURST) { /* fairness: like writes, at most this per event */
-        long long now = now_ms();
-        ssize_t n;
-        int st;
-        if (now >= c->deadline) {
-            reply_error(app, c, 408, 0, now); /* too slow: the handler never runs */
-            return 0;
+    {
+        size_t pending = 0, tail = 0;
+        if (c->in_len > head_len) {
+            tail = c->in_len - head_len;
+            memcpy(app->io_buf, c->in + head_len, tail);
+            st = body_parse_inplace(app, c, app->io_buf, 0, 0, tail, &pending);
+            progress(app, c, (size_t)c->btotal, now);
+            if (st == 1) {
+                if (pending > 0) {
+                    int wst = spool_write(c->spool, app->io_buf, pending);
+                    if (wst != 0) {
+                        reply_error(app, c, wst, 0, now_ms());
+                        return 0;
+                    }
+                }
+                return run_write(app, c, slot, now_ms());
+            }
+            if (st) {
+                reply_error(app, c, st, 0, now);
+                return 0;
+            }
         }
-        n = recv(c->fd, c->out, sizeof c->out, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) c->state = 0;
-            return 0;
-        }
-        if (n == 0) { /* truncated: the handler never sees a partial body */
-            reply_error(app, c, 400, 0, now);
-            return 0;
-        }
-        unsigned long long before = c->btotal;
-        burst += (size_t)n;
-        st = body_feed(app, c, c->out, (size_t)n);
-        progress(app, c, (size_t)(c->btotal - before), now); /* body bytes, not chunk framing */
-        if (st == 1) return run_write(app, c, slot, now);
-        if (st) {
-            reply_error(app, c, st, 0, now);
-            return 0;
+        if (!req->expect_continue) return on_body_drain(app, c, slot, pending, tail);
+        if (pending > 0) {
+            int wst = spool_write(c->spool, app->io_buf, pending);
+            if (wst != 0) reply_error(app, c, wst, 0, now_ms());
         }
     }
     return 0;
@@ -1045,58 +1188,299 @@ static int write_late(const ok_app *app, conn *c, int stopping, long long drain_
     return (t >= c->deadline && !stream_moving(app, c, t)) || (stopping && t >= drain_until);
 }
 
+#if defined(__linux__)
+#define USE_SENDFILE(c) (!(c)->no_sendfile)
+#else
+#define USE_SENDFILE(c) 0
+#endif
+
+#if defined(__linux__)
+/* sendfile(2) raises SIGPIPE when the peer closed the socket (it has no
+ * MSG_NOSIGNAL flag), including on a partial positive return if the peer
+ * disconnects mid-call. Block SIGPIPE on the loop thread for this call and
+ * consume any SIGPIPE we caused while preserving any prior pending SIGPIPE,
+ * leaving the process disposition and caller's thread mask untouched. On
+ * signal-mask failure, decline sendfile with EOPNOTSUPP so the caller falls
+ * back to pread + send(MSG_NOSIGNAL). */
+static ssize_t sendfile_nosigpipe(int out_fd, int in_fd, off_t *off, size_t count)
+{
+    sigset_t pipe_set, old, pend;
+    int already, was_pending = 0, saved_errno;
+    ssize_t n;
+    if (sigemptyset(&pipe_set) != 0 || sigaddset(&pipe_set, SIGPIPE) != 0 ||
+        pthread_sigmask(SIG_BLOCK, &pipe_set, &old) != 0) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    already = sigismember(&old, SIGPIPE) == 1;
+    if (already) {
+        sigemptyset(&pend);
+        if (sigpending(&pend) != 0) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        was_pending = sigismember(&pend, SIGPIPE) == 1;
+    }
+    n = sendfile(out_fd, in_fd, off, count);
+    saved_errno = errno;
+    if (!was_pending &&
+        ((n < 0 && saved_errno != EAGAIN && saved_errno != EWOULDBLOCK) ||
+         (n >= 0 && (size_t)n < count))) {
+        struct timespec zero = { 0, 0 };
+        while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR) {}
+    }
+    if (!already) (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = saved_errno;
+    return n;
+}
+#endif
+
 /* Sends at most WRITE_BURST bytes, and neither sends nor reads file data at
  * or after the connection's deadline or (stopping) the drain end: the clock
- * is read right before every send and every pread, so time spent elsewhere
- * in the batch cannot stretch either bound. File replies refill out[] from
- * their fd only when a send may follow, and earn fresh deadlines by progress. */
+ * is read right before every send, sendfile and pread, so time spent elsewhere
+ * in the batch cannot stretch either bound. Small files are coalesced after
+ * the reply head in out[]; larger files stream with sendfile(2) on Linux (zero
+ * copy, caller's fd offset untouched) and OK_IO_BUF pread/send elsewhere.
+ * Static/heap bodies coalesce with the head via sendmsg(2). */
 static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
 {
     size_t burst = 0;
     for (;;) {
-        const char *p;
-        size_t left;
-        ssize_t n;
         long long t;
-        int file = 0;
-        if (c->out_off < c->out_len) p = c->out + c->out_off, left = c->out_len - c->out_off;
-        else if (c->body_off < c->body_len)
-            p = (const char *)c->body + c->body_off, left = c->body_len - c->body_off;
-        else if (c->ffd >= 0 && c->fleft > 0) p = NULL, left = 0, file = 1;
-        else break;
-        if (burst >= WRITE_BURST) return; /* rest on the next POLLOUT */
+        if (c->out_off >= c->out_len && c->body_off >= c->body_len &&
+            (c->ffd < 0 || c->fleft <= 0))
+            break;
+        if (burst >= WRITE_BURST) {
+            stream_flush_mark(app, c, now_ms());
+            return; /* rest on the next POLLOUT */
+        }
         if (write_late(app, c, stopping, drain_until, &t)) {
             c->state = 0; /* too late: cut off, nothing more read or sent */
             return;
         }
-        if (file) {
-            /* Next file chunk into out[] (the head is gone by now). pread:
-             * the app's own offset on its fd is never touched. The loop
-             * comes back here and re-checks the clock before sending it. */
-            size_t want = c->fleft < (long long)sizeof c->out ? (size_t)c->fleft : sizeof c->out;
-            ssize_t r = pread(c->ffd, c->out, want, (off_t)c->foff);
+        /* Coalesce a small file directly after the head in out[] (single send). */
+        if (c->out_off == 0 && c->out_len > 0 && c->ffd >= 0 && c->fleft > 0 &&
+            c->fleft <= (long long)(sizeof c->out - c->out_len)) {
+            size_t want = (size_t)c->fleft;
+            ssize_t r;
+            do r = pread(c->ffd, c->out + c->out_len, want, (off_t)c->foff);
+            while (r < 0 && errno == EINTR);
+            if (r <= 0) {
+                c->state = 0;
+                return;
+            }
+            c->out_len += (size_t)r;
+            c->foff += r;
+            c->fleft -= r;
+            if (c->fleft == 0) {
+                close(c->ffd);
+                c->ffd = -1;
+            }
+            continue; /* re-check write_late() before sending */
+        }
+        /* Scatter-gather head (out[]) + static/heap body (body[]) in one call. */
+        if (c->out_off < c->out_len && c->body_off < c->body_len) {
+            size_t oleft = c->out_len - c->out_off;
+            size_t bleft = c->body_len - c->body_off;
+            size_t budget = WRITE_BURST - burst;
+            struct iovec iov[2];
+            struct msghdr msg;
+            ssize_t n;
+            if (oleft > budget) oleft = budget;
+            budget -= oleft;
+            if (bleft > budget) bleft = budget;
+            iov[0].iov_base = c->out + c->out_off;
+            iov[0].iov_len = oleft;
+            iov[1].iov_base = (void *)(uintptr_t)(c->body + c->body_off);
+            iov[1].iov_len = bleft;
+            memset(&msg, 0, sizeof msg);
+            msg.msg_iov = iov;
+            msg.msg_iovlen = bleft ? 2 : 1;
+            n = sendmsg(c->fd, &msg, SEND_FLAGS);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    stream_flush_mark(app, c, t);
+                    return;
+                }
+                c->state = 0;
+                return;
+            }
+            burst += (size_t)n;
+            if (c->stream) sent_progress(app, c, (size_t)n, t);
+            if ((size_t)n <= oleft) {
+                c->out_off += (size_t)n;
+            } else {
+                c->out_off += oleft;
+                c->body_off += (size_t)n - oleft;
+            }
+            continue;
+        }
+        /* Portable path (non-Linux or sendfile fallback): coalesce the reply
+         * head in out[] with the first file chunk via sendmsg(2), so the head
+         * never leaves as a standalone small TCP packet. */
+        if (c->out_off < c->out_len && c->body_off >= c->body_len &&
+            c->ffd >= 0 && c->fleft > 0 && !USE_SENDFILE(c)) {
+            size_t oleft = c->out_len - c->out_off;
+            size_t want = WRITE_BURST - burst;
+            ssize_t r, n;
+            struct iovec iov[2];
+            struct msghdr msg;
+            if (want > oleft) want -= oleft;
+            else want = 0;
+            if (want > OK_IO_BUF) want = OK_IO_BUF;
+            if ((unsigned long long)c->fleft < (unsigned long long)want)
+                want = (size_t)c->fleft;
+            if (want > 0) {
+                r = pread(c->ffd, app->io_buf, want, (off_t)c->foff);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) {
+                    c->state = 0;
+                    return;
+                }
+                if (write_late(app, c, stopping, drain_until, &t)) {
+                    c->state = 0;
+                    return;
+                }
+                iov[0].iov_base = c->out + c->out_off;
+                iov[0].iov_len = oleft;
+                iov[1].iov_base = app->io_buf;
+                iov[1].iov_len = (size_t)r;
+                memset(&msg, 0, sizeof msg);
+                msg.msg_iov = iov;
+                msg.msg_iovlen = 2;
+                n = sendmsg(c->fd, &msg, SEND_FLAGS);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        stream_flush_mark(app, c, t);
+                        return;
+                    }
+                    c->state = 0;
+                    return;
+                }
+                burst += (size_t)n;
+                if (c->stream) sent_progress(app, c, (size_t)n, t);
+                if ((size_t)n <= oleft) {
+                    c->out_off += (size_t)n;
+                } else {
+                    size_t fsent = (size_t)n - oleft;
+                    c->out_off += oleft;
+                    c->foff += (long long)fsent;
+                    c->fleft -= (long long)fsent;
+                }
+                continue;
+            }
+        }
+        /* Send remaining out[] or body[]. */
+        if (c->out_off < c->out_len || c->body_off < c->body_len) {
+            const char *p;
+            size_t left;
+            int sflags = SEND_FLAGS;
+            ssize_t n;
+            if (c->out_off < c->out_len) {
+                p = c->out + c->out_off;
+                left = c->out_len - c->out_off;
+            } else {
+                p = (const char *)c->body + c->body_off;
+                left = c->body_len - c->body_off;
+            }
+            if (left > WRITE_BURST - burst) left = WRITE_BURST - burst;
+#if defined(__linux__) && defined(MSG_MORE)
+            if (c->out_off < c->out_len && c->ffd >= 0 && c->fleft > 0 &&
+                !c->no_sendfile && left == c->out_len - c->out_off)
+                sflags |= MSG_MORE;
+#endif
+            n = send(c->fd, p, left, sflags);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    stream_flush_mark(app, c, t);
+                    return;
+                }
+                c->state = 0;
+                return;
+            }
+            burst += (size_t)n;
+            if (c->stream) sent_progress(app, c, (size_t)n, t);
+            if (c->out_off < c->out_len) c->out_off += (size_t)n;
+            else c->body_off += (size_t)n;
+            continue;
+        }
+        /* Stream file data from c->ffd at c->foff (caller's fd offset untouched). */
+#if defined(__linux__)
+        if (!c->no_sendfile) {
+            size_t want = WRITE_BURST - burst;
+            off_t off = (off_t)c->foff;
+            ssize_t n;
+            if ((unsigned long long)c->fleft < (unsigned long long)want)
+                want = (size_t)c->fleft;
+            n = sendfile_nosigpipe(c->fd, c->ffd, &off, want);
+            if (n > 0) {
+                c->foff += n;
+                c->fleft -= n;
+                burst += (size_t)n;
+                if (c->stream) sent_progress(app, c, (size_t)n, t);
+                continue;
+            }
+            if (n == 0) { /* shrunk before Content-Length bytes */
+                c->state = 0;
+                return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                stream_flush_mark(app, c, t);
+                return;
+            }
+            if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+                || errno == ENOTSUP
+#endif
+            ) {
+                c->no_sendfile = 1;
+                continue;
+            } else {
+                c->state = 0;
+                return;
+            }
+        }
+#endif
+        /* Portable pread + send via shared OK_IO_BUF. */
+        {
+            size_t want = WRITE_BURST - burst, off = 0;
+            ssize_t r;
+            if (want > OK_IO_BUF) want = OK_IO_BUF;
+            if ((unsigned long long)c->fleft < (unsigned long long)want)
+                want = (size_t)c->fleft;
+            r = pread(c->ffd, app->io_buf, want, (off_t)c->foff);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) { /* shrunk or I/O error: Content-Length cannot be kept */
                 c->state = 0;
                 return;
             }
-            c->out_len = (size_t)r;
-            c->out_off = 0;
-            c->foff += r;
-            c->fleft -= r;
-            continue;
+            while (off < (size_t)r) {
+                ssize_t n;
+                if (write_late(app, c, stopping, drain_until, &t)) {
+                    c->state = 0;
+                    return;
+                }
+                n = send(c->fd, app->io_buf + off, (size_t)r - off, SEND_FLAGS);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        stream_flush_mark(app, c, t);
+                        return;
+                    }
+                    c->state = 0;
+                    return;
+                }
+                off += (size_t)n;
+                c->foff += n;
+                c->fleft -= n;
+                burst += (size_t)n;
+                if (c->stream) sent_progress(app, c, (size_t)n, t);
+            }
         }
-        if (left > WRITE_BURST - burst) left = WRITE_BURST - burst;
-        n = send(c->fd, p, left, SEND_FLAGS);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
-            c->state = 0;
-            return;
-        }
-        burst += (size_t)n;
-        if (c->stream) sent_progress(app, c, (size_t)n, t);
-        if (c->out_off < c->out_len) c->out_off += (size_t)n;
-        else c->body_off += (size_t)n;
     }
     end_response(app, c, stopping);
 }
@@ -1110,14 +1494,15 @@ static void on_write(ok_app *app, conn *c, int stopping, long long drain_until)
 static void sse_pump(ok_app *app, conn *c)
 {
     size_t burst = 0;
-    long long t = now_ms();
     while (c->state == C_SSE) {
+        long long t = now_ms();
         ssize_t n;
         if (c->out_off < c->out_len) {
             n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off, SEND_FLAGS);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) c->state = 0;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) stream_flush_mark(app, c, t);
+                else c->state = 0;
                 return; /* EAGAIN: wait for POLLOUT, the window runs */
             }
             c->out_off += (size_t)n;
@@ -1129,8 +1514,9 @@ static void sse_pump(ok_app *app, conn *c)
             end_response(app, c, 0);
             return;
         }
-        if (burst >= WRITE_BURST) { /* fairness; poll comes back for the rest */
+        if (burst >= SSE_BURST) { /* fairness; poll comes back for the rest */
             c->deadline = LLONG_MAX;
+            c->mark_dirty = 0;
             return;
         }
         n = read(c->sfd, c->out, sizeof c->out);
@@ -1142,6 +1528,7 @@ static void sse_pump(ok_app *app, conn *c)
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             c->deadline = LLONG_MAX; /* idle: a quiet stream may last forever */
+            c->mark_dirty = 0;
             return;
         } else { /* EOF or error: the stream is over */
             close(c->sfd);
@@ -1182,28 +1569,37 @@ static void on_linger(conn *c)
 
 static void accept_some(ok_app *app, long long now)
 {
-    /* Sent before the request is read, so the method is unknown: no body,
-     * which is correct for GET and HEAD alike. */
+    /* Formatted lazily on first rejection (method unknown: bodyless 503). */
     char busy[OK_HEAD_MAX];
-    size_t busy_len = ok__head_ex(busy, sizeof busy, 503, "text/plain; charset=utf-8", 0, NULL,
-                                  head_flags(&app->cfg));
+    size_t busy_len = 0;
     for (int k = 0; k < ACCEPT_BURST; k++) {
         size_t i;
         conn *c;
         struct sockaddr_in sa;
         socklen_t sl = sizeof sa;
-#if defined(__linux__) && defined(SOCK_CLOEXEC)
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
         int fd = accept4(app->lfd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC | SOCK_NONBLOCK);
 #else
-        int fd = accept(app->lfd, (struct sockaddr *)&sa, &sl); /* FD_CLOEXEC set just below */
+        int fd = accept(app->lfd, (struct sockaddr *)&sa, &sl); /* flags set just below */
 #endif
         if (fd < 0) {
             if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
                 app->accept_pause = now + 100; /* avoid spinning on a readable listener */
             return;
         }
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK))
         if (set_flags(fd) < 0) { close(fd); continue; }
+#endif
+#ifdef TCP_NODELAY
+        {
+            int one = 1;
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        }
+#endif
         if (app->nconns >= app->cfg.max_clients || !(c = malloc(sizeof *c))) {
+            if (!busy_len)
+                busy_len = ok__head_ex(busy, sizeof busy, 503, "text/plain; charset=utf-8", 0, NULL,
+                                       head_flags(&app->cfg));
             ssize_t r = send(fd, busy, busy_len, SEND_FLAGS);
             (void)r;
             close(fd);
@@ -1222,6 +1618,7 @@ static void accept_some(ok_app *app, long long now)
             c->peer[0] = '\0';
         app->conns[i] = c;
         app->nconns++;
+        if (i + 1 > app->hi) app->hi = i + 1;
     }
 }
 
@@ -1388,14 +1785,14 @@ int ok_app_run(ok_app *app)
         app->nthreads++;
     }
     for (;;) {
-        size_t n = 0, first, max = app->cfg.max_clients;
+        size_t n = 0, first, hi = app->hi;
         long long now = now_ms(), next = -1;
         int rc, timeout, lk = -1, dk = -1;
 
         if (stopping && (app->nconns == 0 || now >= drain_until)) break;
 
         /* Expire deadlines (C_WORK has none: handlers bound their own time). */
-        for (size_t i = 0; i < max; i++) {
+        for (size_t i = 0; i < hi; i++) {
             conn *c = app->conns[i];
             if (!c || c->deadline > now) continue;
             if ((c->state == C_WRITE || c->state == C_SSE) && stream_moving(app, c, now))
@@ -1406,6 +1803,7 @@ int ok_app_run(ok_app *app)
                 reply_error(app, c, 408, 0, now); /* too slow: the handler never runs */
             else conn_close(app, i);
         }
+        hi = app->hi;
 
         app->pfd[n].fd = app->wake[0];
         app->pfd[n++].events = POLLIN;
@@ -1421,7 +1819,7 @@ int ok_app_run(ok_app *app)
             if (now < app->accept_pause) next = app->accept_pause;
         }
         first = n;
-        for (size_t i = 0; i < max; i++) {
+        for (size_t i = 0; i < hi; i++) {
             conn *c = app->conns[i];
             int pending;
             if (!c || c->state == C_WORK) continue;
