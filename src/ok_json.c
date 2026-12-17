@@ -313,7 +313,8 @@ int ok_res_cache(ok_response *res, const char *etag, int immutable)
 {
     if (!res || (immutable != 0 && immutable != 1) || (etag && !etag_ok(etag)) ||
         !((res->kind == OK_RK_BODY && res->status == 200) ||
-          (res->kind == OK_RK_FILE && (res->status == 200 || res->status == 206)))) {
+          ((res->kind == OK_RK_FILE || res->kind == OK_RK_STREAM) &&
+           (res->status == 200 || res->status == 206)))) {
         errno = EINVAL;
         return -1;
     }
@@ -339,10 +340,11 @@ int ok_res_not_modified(ok_response *res, const char *etag)
 
 /* Standard reply headers an app may add besides X-*, sent in this canonical
  * spelling. None of them frames the body, sets the cache policy or is a host
- * header (ETag is checked against ok_res_cache / ok_res_not_modified). */
+ * header (ETag is checked against ok_res_cache / ok_res_not_modified;
+ * Content-Range and Accept-Ranges are validated and refused on ok_res_file). */
 static const char *const std_headers[] = { "DAV", "Allow", "Last-Modified", "Content-Location",
                                            "Location", "Lock-Token", "Retry-After", "ETag",
-                                           "Content-Disposition" };
+                                           "Content-Disposition", "Content-Range", "Accept-Ranges" };
 
 /* entity-tag = [ "W/" ] DQUOTE *etagc DQUOTE, etagc = %x21 / %x23-7E */
 static int entity_tag_ok(const char *v)
@@ -354,6 +356,50 @@ static int entity_tag_ok(const char *v)
     for (size_t i = 1; i + 1 < n; i++)
         if (v[i] == '"' || (unsigned char)v[i] < 0x21 || (unsigned char)v[i] > 0x7E) return 0;
     return 1;
+}
+
+/* Parse 1..20 ASCII digits into *out without overflow; 0 on bad input/overflow. */
+static size_t parse_u64(const char *s, unsigned long long *out)
+{
+    unsigned long long n = 0;
+    size_t i = 0;
+    while (s[i] >= '0' && s[i] <= '9') {
+        unsigned d = (unsigned)(s[i] - '0');
+        if (n > (~0ULL - d) / 10ULL) return 0;
+        n = n * 10ULL + d;
+        i++;
+    }
+    if (i == 0) return 0;
+    *out = n;
+    return i;
+}
+
+/* Validate RFC 9110 §14.4 Content-Range on non-file 206 / 416 replies. */
+static int content_range_ok(const ok_response *res, const char *v)
+{
+    unsigned long long first = 0, last = 0, total = 0, blen;
+    size_t n;
+    if (strncmp(v, "bytes ", 6) != 0) return 0;
+    v += 6;
+    if (res->status == 416) {
+        if (v[0] != '*' || v[1] != '/') return 0;
+        v += 2;
+        n = parse_u64(v, &total);
+        return n > 0 && v[n] == '\0';
+    }
+    if (res->status != 206) return 0;
+    n = parse_u64(v, &first);
+    if (!n || v[n] != '-') return 0;
+    v += n + 1;
+    n = parse_u64(v, &last);
+    if (!n || v[n] != '/' || first > last) return 0;
+    v += n + 1;
+    if (!(v[0] == '*' && v[1] == '\0')) {
+        n = parse_u64(v, &total);
+        if (!n || v[n] != '\0' || last >= total) return 0;
+    }
+    blen = res->kind == OK_RK_STREAM ? res->stream_len : (unsigned long long)res->len;
+    return blen > 0 && (last - first) == blen - 1ULL;
 }
 
 int ok__extra_has(const char *extra, const char *name)
@@ -394,6 +440,13 @@ int ok_res_header(ok_response *res, const char *name, const char *value)
         value[0] == ' ' || value[vl - 1] == ' ' || (std && strcmp(std, "ETag") == 0 && !entity_tag_ok(value))) {
         errno = EINVAL;
         return -1;
+    }
+    if (std && strcmp(std, "Content-Range") == 0) {
+        if (res->crange) { errno = EEXIST; return -1; }
+        if (res->kind == OK_RK_FILE || !content_range_ok(res, value)) { errno = EINVAL; return -1; }
+    } else if (std && strcmp(std, "Accept-Ranges") == 0) {
+        if (res->kind == OK_RK_FILE) { errno = EEXIST; return -1; }
+        if (strcmp(value, "bytes") != 0 && strcmp(value, "none") != 0) { errno = EINVAL; return -1; }
     }
     /* One line per name; an ETag line never joins ok_res_cache's tag. */
     if (ok__extra_has(res->extra, name) || (std && strcmp(std, "ETag") == 0 && res->etag[0])) {
@@ -519,34 +572,47 @@ int ok_res_file(ok_response *res, const ok_request *req, int fd, const char *mim
     return 0;
 }
 
-int ok_res_sse(ok_response *res, int read_fd)
+/* Readable pipe or AF_UNIX stream socket; a 0-byte read never blocks and
+ * refuses fds that cannot be read (e.g. O_PATH or write-only). */
+static int stream_fd_ok(int fd)
 {
-    static const char mime[] = "text/event-stream";
     struct stat st;
-    int fl, d, ok = 0;
+    int fl;
     char probe;
-    /* A 0-byte read never blocks and refuses fds that cannot be read. */
-    if (res && read_fd >= 0 && fstat(read_fd, &st) == 0 && (fl = fcntl(read_fd, F_GETFL)) >= 0 &&
-        (fl & O_ACCMODE) != O_WRONLY && read(read_fd, &probe, 0) >= 0) {
-        if (S_ISFIFO(st.st_mode)) {
-            ok = 1;
-        } else if (S_ISSOCK(st.st_mode)) {
-            struct sockaddr_storage sa;
-            socklen_t sl = sizeof sa;
-            int type = 0;
-            socklen_t tl = sizeof type;
-            ok = getsockopt(read_fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM &&
-                 getsockname(read_fd, (struct sockaddr *)&sa, &sl) == 0 && sa.ss_family == AF_UNIX;
-        }
+    if (fd < 0 || fstat(fd, &st) != 0 || (fl = fcntl(fd, F_GETFL)) < 0 ||
+        (fl & O_ACCMODE) == O_WRONLY || read(fd, &probe, 0) < 0)
+        return 0;
+    if (S_ISFIFO(st.st_mode)) return 1;
+    if (S_ISSOCK(st.st_mode)) {
+        struct sockaddr_storage sa;
+        socklen_t sl = sizeof sa;
+        int type = 0;
+        socklen_t tl = sizeof type;
+        return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM &&
+               getsockname(fd, (struct sockaddr *)&sa, &sl) == 0 && sa.ss_family == AF_UNIX;
     }
-    if (!ok) { errno = EINVAL; return -1; }
-    if ((d = dup_owned(res, read_fd)) < 0) return -1;
+    return 0;
+}
+
+static int dup_nonblock(ok_response *res, int fd)
+{
+    int fl, d = dup_owned(res, fd);
+    if (d < 0) return -1;
     if ((fl = fcntl(d, F_GETFL)) < 0 || fcntl(d, F_SETFL, fl | O_NONBLOCK) < 0) {
         int e = errno;
         close(d);
         errno = e;
         return -1;
     }
+    return d;
+}
+
+int ok_res_sse(ok_response *res, int read_fd)
+{
+    static const char mime[] = "text/event-stream";
+    int d;
+    if (!res || !stream_fd_ok(read_fd)) { errno = EINVAL; return -1; }
+    if ((d = dup_nonblock(res, read_fd)) < 0) return -1;
     drop_body(res);
     clear_meta(res);
     res->kind = OK_RK_SSE;
@@ -554,5 +620,27 @@ int ok_res_sse(ok_response *res, int read_fd)
     res->status = 200;
     res->len = 0;
     memcpy(res->mime, mime, sizeof mime);
+    return 0;
+}
+
+int ok_res_stream(ok_response *res, int status, int read_fd, unsigned long long length,
+                  const char *mime)
+{
+    size_t mlen = 0;
+    int d;
+    if (!res || (status != 200 && status != 206) || (status == 206 && length == 0) ||
+        !mime_ok(mime, &mlen) || !stream_fd_ok(read_fd)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((d = dup_nonblock(res, read_fd)) < 0) return -1;
+    drop_body(res);
+    clear_meta(res);
+    res->kind = OK_RK_STREAM;
+    res->fd = d;
+    res->status = status;
+    res->stream_len = length;
+    res->len = 0;
+    memcpy(res->mime, mime, mlen + 1);
     return 0;
 }

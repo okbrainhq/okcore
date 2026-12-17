@@ -83,6 +83,7 @@ int main(void) {
 | `ok_res_empty(res, status)` | Empty body: 204 (no `Content-Type`/`Content-Length`) or any status allowed above (`Content-Length: 0`). |
 | `ok_res_file(res, req, fd, mime)` | Streams a regular file of any size from a duplicate of `fd`; single `Range` → 206/416. |
 | `ok_res_sse(res, read_fd)` | `text/event-stream` relayed from a pipe read end that another thread writes to. |
+| `ok_res_stream(res, status, read_fd, length, mime)` | Fixed-length (`Content-Length`) async stream (200 or 206) from a pipe or `AF_UNIX` stream socket; guarded by `#define OK_HAS_RES_STREAM 1`. |
 | `ok_json_escape(dst, cap, src, len)` | snprintf-style; `(size_t)-1` on invalid UTF-8. |
 | `ok_json_write(dst, cap, fields, n, &len)` | 0, or -1 with `EINVAL`/`ENOSPC`. |
 
@@ -247,9 +248,9 @@ client that leaves while the handler runs cannot invalidate it. Inline write
 handlers (`workers = 0`) run on the poll thread like any inline handler: keep them
 short, or use workers for anything that touches the disk heavily.
 
-### Responses: `ok_res_empty`, `ok_res_file`, `ok_res_sse`
+### Responses: `ok_res_empty`, `ok_res_file`, `ok_res_sse`, `ok_res_stream`
 
-All three behave like the other setters (last successful call wins, a failed call
+All four behave like the other setters (last successful call wins, a failed call
 changes nothing, `ok_res_header` may follow) and work from inline, worker, route,
 fallback and write handlers alike.
 
@@ -320,6 +321,64 @@ no `Content-Type` (for example `201` after a `PUT`). Other statuses: `EINVAL`.
 * At most `max_clients / 2` (at least 1) streams are open at once; a handler that
   returns a stream beyond that gets `503 {"error":"busy"}` (its pipe is closed), so
   long-lived streams cannot take every connection slot.
+
+**`int ok_res_stream(res, status, read_fd, length, mime)`** (`#define OK_HAS_RES_STREAM 1`)
+streams a fixed-length body asynchronously from a pipe or `AF_UNIX` `SOCK_STREAM` socketpair
+(for verified/decrypted/virtual large reads that cannot use `ok_res_file` / `sendfile` on a
+regular file):
+
+* `status` must be `200` (any `unsigned long long` `length`, including `0` and `> 4 GiB`) or
+  `206` (`length > 0`). `mime` is validated like `ok_res_file`. `read_fd` must be a readable
+  pipe or `AF_UNIX` `SOCK_STREAM` socket (else `EINVAL`). It is duplicated close-on-exec and
+  set `O_NONBLOCK` (shared with the caller's copy: **close your copy of `read_fd` right after
+  the call**). `EMFILE`/`ENFILE`/`ENOMEM` from `dup` mark the reply busy (`503` if the handler
+  then fails). Replacing the response, returning an error, `HEAD`, or `length == 0` closes the
+  duplicated fd automatically.
+* Framing and headers: emits ordinary `Content-Type: <mime>` and 64-bit
+  `Content-Length: <length>` with **no** automatic `Range` parsing, `Accept-Ranges` or
+  `Content-Range`. For `206`, add `Content-Range` via `ok_res_header` (validated against
+  `length`); `Accept-Ranges` (`bytes` or `none`), `ok_res_cache` (200 and 206), and all other
+  `ok_res_header` headers work normally. For `HEAD`, headers are sent and `read_fd` is closed
+  without reading any body bytes.
+* Pumping and backpressure: the poll thread pumps up to 2 MiB per turn without blocking a
+  handler or worker — using zero-copy `splice(2)` with per-call `SIGPIPE` suppression on
+  Linux pipes (disambiguating `EAGAIN` via `FIONREAD` so neither full socket nor empty pipe
+  busy-loops) and bounded `read`/`send` through the connection's existing `out` buffer
+  elsewhere (`AF_UNIX` socketpairs, non-Linux). No extra per-connection heap buffer is
+  allocated; a slow client exerts backpressure through the pipe/socketpair buffer.
+* Exact framing and lifecycle:
+  * **Short stream** (producer hits EOF before `length` bytes): the connection is aborted
+    immediately so the client observes a truncated response (`< Content-Length`).
+  * **Excess bytes** (producer writes past `length`): the host never reads or sends past
+    `length`, closes its duplicated `read_fd` as soon as `length` bytes have been consumed
+    (signalling `EPIPE` to a producer that writes more), and ends the HTTP response cleanly.
+  * **Cancellation, timeouts and shutdown**: both a stalled client and a stalled producer are
+    cut if fewer than 64 KiB of progress occur per `timeout_ms` window (judged via `SIOCOUTQ`
+    like `ok_res_file`). Client disconnect is detected promptly (including while waiting on
+    the producer); on `ok_app_stop` active streams get the normal 1 s drain window. In every
+    case the host closes its duplicated `read_fd`, so the producer sees `EPIPE` (ignore/block
+    `SIGPIPE` or use a `socketpair` with `MSG_NOSIGNAL`). Bounded by `max_clients`.
+
+```c
+static int verified_get(const ok_request *req, ok_response *res, void *user) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    if (ok_res_stream(res, 206, p[0], range_len, "application/octet-stream") != 0) {
+        close(p[0]); close(p[1]); return -1;
+    }
+    close(p[0]);
+    char cr[96];
+    snprintf(cr, sizeof cr, "bytes %llu-%llu/%llu", first, first + range_len - 1, total);
+    if (ok_res_header(res, "Content-Range", cr) != 0 ||
+        ok_res_header(res, "Accept-Ranges", "bytes") != 0 ||
+        ok_res_cache(res, etag, 1) != 0) {
+        close(p[1]); return -1;
+    }
+    if (strcmp(ok_req_method(req), "HEAD") == 0) { close(p[1]); return 0; }
+    start_verified_reader(p[1], first, range_len); /* writes range_len bytes, exits on EPIPE */
+    return 0;
+}
+```
 
 ```c
 static int put(const ok_request *req, ok_response *res, void *user) {  /* cfg.write_handler */
@@ -483,11 +542,16 @@ completion and disconnects cannot leak it. Error replies the host makes itself
   `[A-Za-z0-9-]+`, at most 64 bytes, and not `X-Content-Type-Options` (a host
   header), or exactly one of the standard headers `DAV`, `Allow`, `Last-Modified`,
   `Content-Location`, `Location`, `Lock-Token`, `Retry-After`, `ETag`,
-  `Content-Disposition` (matched case-insensitively, sent in that spelling).
+  `Content-Disposition`, `Content-Range`, `Accept-Ranges` (matched
+  case-insensitively, sent in that spelling).
   `value` is 1..`OK_MAX_RES_HEADER_VALUE` (1024) printable ASCII bytes (no CR,
   LF, tab, other controls or non-ASCII) without leading or trailing space; an
-  `ETag` value must be a quoted entity-tag (`"r42"` or `W/"r42"`). `EINVAL`
-  otherwise, `EEXIST` if that name (case-insensitive) is already set, `ENOSPC`
+  `ETag` value must be a quoted entity-tag (`"r42"` or `W/"r42"`);
+  `Content-Range` is allowed only on non-file `206` (`bytes first-last/total` or
+  `bytes first-last/*` matching the response length) and `416` (`bytes */total`)
+  replies; `Accept-Ranges` is allowed only on non-file replies with value `bytes`
+  or `none` (`EEXIST` on `ok_res_file` or a host-emitted `Content-Range`).
+  `EINVAL` otherwise, `EEXIST` if that name (case-insensitive) is already set, `ENOSPC`
   beyond `OK_MAX_RES_HEADERS` (16) lines or `OK_MAX_RES_HEADER_BYTES` (8192)
   bytes of `Name: value` CRLF lines (standard and `X-` lines share both limits;
   0.3.0 had 4 lines, 128-byte values and 384 bytes, enlarged for DAV metadata
@@ -495,7 +559,7 @@ completion and disconnects cannot leak it. Error replies the host makes itself
   validated when set and copied into the head verbatim, so they can never add
   or split a header line. Lines are
   sent after the host headers, in call order. Framing and host headers
-  (`Content-Length`, `Transfer-Encoding`, `Content-Type`, `Content-Range`,
+  (`Content-Length`, `Transfer-Encoding`, `Content-Type`,
   `Cache-Control`, `Connection`, `Set-Cookie`, …) can never be set or overridden.
   Conflicts are refused rather than merged: `ETag` is `EEXIST` after
   `ok_res_cache(res, tag, …)` or `ok_res_not_modified` (they already send one),

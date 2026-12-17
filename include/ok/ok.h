@@ -207,15 +207,34 @@ int ok_res_file(ok_response *res, const ok_request *req, int fd, const char *mim
  * SIGPIPE in the process or use a socketpair with MSG_NOSIGNAL). */
 int ok_res_sse(ok_response *res, int read_fd); /* EINVAL: not a readable pipe/stream */
 
+#define OK_HAS_RES_STREAM 1
+
+/* Fixed-length asynchronous body streamed from `read_fd`, the read end of a
+ * pipe or an AF_UNIX stream socket. `status` must be 200 (any `length`) or
+ * 206 (`length` > 0); the host sends an ordinary Content-Length of `length`
+ * bytes and Content-Type `mime` with no automatic Range handling (for 206,
+ * add Content-Range via ok_res_header; Accept-Ranges may also be added via
+ * ok_res_header). `read_fd` is duplicated (close-on-exec) and set
+ * O_NONBLOCK, which is shared with the caller's copy (close your copy right
+ * away). The poll loop pumps bytes without holding a handler or worker,
+ * using bounded buffering (zero-copy splice on Linux pipes). Short streams
+ * (EOF before `length`) abort the connection; excess producer bytes past
+ * `length` are never sent and closing the read end signals EPIPE. Client
+ * disconnect, progress timeout (stalled client or producer), replacement or
+ * shutdown closes the duplicated read end. Errors: EINVAL (bad arguments or
+ * fd), EMFILE/ENFILE/ENOMEM from dup (marks reply busy -> 503). */
+int ok_res_stream(ok_response *res, int status, int read_fd,
+                  unsigned long long length, const char *mime);
+
 /* Reply metadata. Every successful body setter above clears it (so an error
  * that replaces a body is never cached); a failed call changes nothing and
  * sets errno. `etag` is the opaque tag WITHOUT quotes: 1..OK_MAX_ETAG bytes
  * of [A-Za-z0-9._~:+/=-]; it is sent as ETag: "etag" (strong).
  * IMMUTABLE = "Cache-Control: private, max-age=31536000, immutable". */
 
-/* After a successful 200 body setter or a 200/206 ok_res_file: add ETag
- * (etag may be NULL for none) and, if immutable == 1, the IMMUTABLE policy;
- * immutable == 0 keeps no-store. EINVAL: no such body yet (including
+/* After a successful 200 body setter or a 200/206 ok_res_file / ok_res_stream:
+ * add ETag (etag may be NULL for none) and, if immutable == 1, the IMMUTABLE
+ * policy; immutable == 0 keeps no-store. EINVAL: no such body yet (including
  * ok_res_sse), bad etag, immutable not 0/1. EEXIST: etag given but an ETag
  * line was added with ok_res_header. */
 int ok_res_cache(ok_response *res, const char *etag, int immutable);
@@ -228,7 +247,12 @@ int ok_res_not_modified(ok_response *res, const char *etag);
 /* After a body setter or ok_res_not_modified: add "name: value". name is
  * "X-" + [A-Za-z0-9-]+ (<= 64 bytes, not X-Content-Type-Options), or one of
  * DAV, Allow, Last-Modified, Content-Location, Location, Lock-Token,
- * Retry-After, ETag, Content-Disposition (any case; sent in that spelling).
+ * Retry-After, ETag, Content-Disposition, Content-Range, Accept-Ranges
+ * (any case; sent in that spelling). Content-Range is allowed only on
+ * non-file 206 ("bytes first-last/total" or unknown-total "bytes first-last"
+ * + "/" + "*" matching the response length) and 416 ("bytes", '*', '/', total)
+ * replies; Accept-Ranges is allowed only on non-file replies with value
+ * "bytes" or "none" (EEXIST on ok_res_file / host-emitted Content-Range).
  * value is 1..OK_MAX_RES_HEADER_VALUE printable ASCII bytes without
  * leading/trailing space (an ETag value must be a quoted entity-tag,
  * optionally W/). EINVAL for those, EEXIST if the name (case-insensitive) is
