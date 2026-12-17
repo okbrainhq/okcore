@@ -17,11 +17,15 @@ CC_PATH    := $(shell command -v $(firstword $(CC)) 2>/dev/null)
 # Anything that changes this string rebuilds every object and re-runs C suites.
 BUILD_CONFIG = make=$(MAKE_VERSION) cc=$(CC) [$(CC_PATH) $(CC_VERSION)] ar=$(AR) cflags=$(ALL_CFLAGS) ldflags=$(LDFLAGS) ldlibs=$(LDLIBS)
 
-# -i/-n/-t would let check/test pass on stale or unbuilt binaries (GNU make 4+
-# keeps single-letter flags in the first word; tools/check.sh also probes).
-MF1 = $(filter-out --%,$(firstword -$(MAKEFLAGS)))
+# -i/-n/-t would let check/test pass on stale or unbuilt binaries.
+# GNU make 4+ keeps single-letter flags in the first word (overrides after "--");
+# GNU make 3.81 places "-flags" after "--long" flags. tools/check.sh also probes.
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+MF_PRE = $(filter-out .,$(subst _,$(SPACE),$(firstword $(subst _--_,$(SPACE),$(subst $(SPACE),_,$(strip . $(MAKEFLAGS) .))))))
+MF_FLAGS = $(filter-out -%,$(firstword $(MF_PRE))) $(filter -%,$(filter-out --%,$(MF_PRE)))
 ifneq ($(filter check test test-full,$(MAKECMDGOALS)),)
-ifneq ($(findstring i,$(MF1))$(findstring n,$(MF1))$(findstring t,$(MF1)),)
+ifneq ($(findstring i,$(MF_FLAGS))$(findstring n,$(MF_FLAGS))$(findstring t,$(MF_FLAGS)),)
 $(error refusing -i/-n/-t with check/test: results would not reflect a real build)
 endif
 endif
@@ -54,6 +58,10 @@ HASH_embed    = tools/embed.c
 HASH_assets   = $(ASSET_FILES)
 HASH_example  = $(call files,examples/hello -name '*.[ch]')
 HASH_tests    = $(call files,tests -name '*.[ch]')
+STAMPS        = $(B)/config.stamp $(B)/lib.stamp $(B)/hello.stamp $(B)/src.stamp \
+                $(B)/embed.stamp $(B)/assets.stamp $(B)/example.stamp $(B)/tests.stamp
+# Prevent GNU make 3.81 from removing pattern-rule stamps as intermediates.
+.SECONDARY: $(STAMPS)
 $(B)/%.stamp: FORCE
 	@mkdir -p $(@D); t=$@.tmp.$$$$; { printf '%s\n' $(call sq,$(STAMP_$*)) && \
 	$(if $(strip $(HASH_$*)),$(HASH) $(HASH_$*),:); } > $$t || { rm -f $$t; exit 1; }; \

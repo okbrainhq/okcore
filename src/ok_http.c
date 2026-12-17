@@ -86,6 +86,38 @@ static const char *const service_single[] = {
     "content-range", "authorization"
 };
 
+/* Methods eligible for opt-in service-listener HTTP/1.1 reuse (exact framing only). */
+static int keepalive_method_ok(const char *m)
+{
+    return strcmp(m, "GET") == 0 || strcmp(m, "HEAD") == 0 || strcmp(m, "PROPFIND") == 0 ||
+           strcmp(m, "POST") == 0 || strcmp(m, "PUT") == 0;
+}
+
+/* RFC 9110 §7.6.1 Connection header value: allow only explicit "keep-alive"
+ * token(s); reject "close", "upgrade", empty values, or any other token. */
+static int connection_keepalive_ok(const char *v)
+{
+    int any = 0;
+    const char *p = v;
+    for (;;) {
+        const char *tok;
+        size_t len;
+        while (*p == ' ' || *p == '\t') p++;
+        tok = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') {
+            if (!is_tchar((unsigned char)*p)) return 0;
+            p++;
+        }
+        len = (size_t)(p - tok);
+        if (len != 10 || iprefix(tok, "keep-alive") != tok + 10) return 0;
+        any = 1;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') return any;
+        if (*p != ',') return 0;
+        p++;
+    }
+}
+
 /* Content-Length = 1*DIGIT; at most 19 digits so it cannot overflow. */
 static int parse_length(const char *v, unsigned long long *out)
 {
@@ -112,12 +144,13 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
     const char *host = NULL, *origin = NULL, *te = NULL, *cl = NULL, *expect = NULL, *fetch_site = NULL;
     int nhost = 0, norigin = 0, nheaders = 0, nte = 0, ncl = 0, nexpect = 0, nsite = 0, body_ok;
     int writes = flags & OK_PARSE_WRITES, service = writes && (flags & OK_PARSE_SERVICE);
-    int browser = 0, dup = 0, crange = 0;
+    int browser = 0, dup = 0, crange = 0, ka_forbid = 0;
     unsigned nsingle[sizeof service_single / sizeof service_single[0]] = { 0 };
     size_t tlen;
 
     /* Known before any validation, so even early error replies omit the body. */
     req->is_head = len >= 5 && memcmp(buf, "HEAD ", 5) == 0;
+    req->keepalive_req = 0;
 
     /* No NUL; every CR must start CRLF and every LF must end one. */
     for (size_t i = 0; i < len; i++) {
@@ -172,8 +205,17 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
         } else if (ok__ieq(name, "content-length")) {
             if (!body_ok && strcmp(val, "0") != 0) return 400;
             ncl++, cl = val;
-        } else if (body_ok && ok__ieq(name, "expect")) nexpect++, expect = val;
-        else if (body_ok && ok__ieq(name, "sec-fetch-site")) nsite++, fetch_site = val;
+        } else if (ok__ieq(name, "expect")) {
+            ka_forbid = 1;
+            if (body_ok) nexpect++, expect = val;
+        } else if (body_ok && ok__ieq(name, "sec-fetch-site")) {
+            nsite++, fetch_site = val;
+        } else if (ok__ieq(name, "connection")) {
+            if (!connection_keepalive_ok(val)) ka_forbid = 1;
+        } else if (ok__ieq(name, "upgrade") || ok__ieq(name, "proxy-connection") ||
+                   ok__ieq(name, "trailer") || ok__ieq(name, "te")) {
+            ka_forbid = 1;
+        }
         if (service) {
             /* Fetch metadata marks a browser; Origin is counted below. */
             if (iprefix(name, "sec-fetch-")) browser = 1;
@@ -232,6 +274,8 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
         *sp = '\0';
         req->query = sp + 1;
     }
+    req->keepalive_req = service && !ka_forbid && nte == 0 && ncl <= 1 && !req->expect_continue &&
+                         req->body_mode != OK_BODY_CHUNKED && keepalive_method_ok(req->method);
     return 0;
 }
 
@@ -269,8 +313,8 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
 #define HEAD_BASE                          \
     "X-Content-Type-Options: nosniff\r\n"  \
     "Referrer-Policy: no-referrer\r\n"     \
-    "Cross-Origin-Resource-Policy: same-origin\r\n" \
-    "Connection: close\r\n"
+    "Cross-Origin-Resource-Policy: same-origin\r\n"
+#define HEAD_CLOSE "Connection: close\r\n"
 #define HEAD_ALLOW "Allow: GET, HEAD\r\n"
 #define HEAD_ALLOW_W \
     "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK, " \
@@ -295,8 +339,8 @@ _Static_assert(63 /* status line: num[64] */ +
                    LIT("Content-Type: ") + OK_MIME_MAX + LIT("\r\nContent-Length: ") + 20 + 2 +
                    LIT(HEAD_RANGES) + LIT("Content-Range: bytes -/\r\n") + 3 * 20 +
                    LIT(HEAD_IMMUTABLE) + LIT("ETag: \"\"\r\n") + OK_MAX_ETAG + LIT(HEAD_BASE) +
-                   LIT(HEAD_ALLOW_W) + LIT(HEAD_CSP_BLOB) + LIT(HEAD_COOP) + HEAD_DATE_MAX + OK_RES_EXTRA_MAX + 2 +
-                   1 /* NUL */ <= OK_HEAD_MAX,
+                   LIT(HEAD_CLOSE) + LIT(HEAD_ALLOW_W) + LIT(HEAD_CSP_BLOB) + LIT(HEAD_COOP) + HEAD_DATE_MAX +
+                   OK_RES_EXTRA_MAX + 2 + 1 /* NUL */ <= OK_HEAD_MAX,
                "OK_HEAD_MAX too small for the worst-case reply head");
 _Static_assert(LIT(HEAD_CSP_BLOB) >= LIT(HEAD_CSP) && LIT(HEAD_CSP_BLOB) >= LIT(HEAD_CSP_FORM),
                "the worst case above uses the longest CSP");
@@ -391,6 +435,7 @@ size_t ok__head_ex(char *dst, size_t cap, int status, const char *mime, size_t b
         ok__puts(&b, "\"\r\n");
     }
     ok__puts(&b, HEAD_BASE);
+    if (!(flags & OK_HEAD_KEEPALIVE)) ok__puts(&b, HEAD_CLOSE);
     if (status == 405 && !ok__extra_has(extra, "Allow"))
         ok__puts(&b, flags & OK_HEAD_WRITES ? HEAD_ALLOW_W : HEAD_ALLOW);
     if ((flags & OK_HEAD_HTML_ISOLATION) && status != 304 && status != 204 && is_html(mime)) {

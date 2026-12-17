@@ -5,6 +5,9 @@
  * strict modes 2/3). White-box setter and
  * head checks, then raw HTTP against in-process servers (inline and with
  * workers). Prints "ok N - name"; exit status 0 iff all pass. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* INADDR_LOOPBACK */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: struct ok_response, ok__head_ex */

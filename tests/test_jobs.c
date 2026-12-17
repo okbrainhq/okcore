@@ -8,6 +8,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* as src/jobs.c, which is included below */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* as src/jobs.c, which is included below */
+#endif
 #include <stdatomic.h>
 #include <stddef.h>
 #include <pthread.h>

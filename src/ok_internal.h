@@ -29,6 +29,7 @@ struct ok_request {
     int is_write;          /* a write method (only with writes enabled) */
     int body_mode;         /* OK_BODY_* */
     int expect_continue;   /* "Expect: 100-continue" */
+    int keepalive_req;     /* 1 iff service-listener request allows HTTP/1.1 reuse */
     unsigned long long content_length; /* OK_BODY_LENGTH */
     int body_fd;           /* spooled body; meaningful only if body_size > 0 */
     size_t body_size;
@@ -125,6 +126,7 @@ int ok__is_write_method(const char *method);
 #define OK_HEAD_POLICY_BLOB 4    /* every reply: strict CSP (img blob:) + COOP */
 #define OK_HEAD_POLICY_FORM 8    /* every reply: strict CSP (form-action 'self') + COOP */
 #define OK_HEAD_DATE 16          /* every reply: RFC 9110 Date (UTC, C names) */
+#define OK_HEAD_KEEPALIVE 32     /* omit Connection: close (opted-in service keep-alive) */
 
 /* Serialize the status line and headers. `meta` (NULL for host replies)
  * adds a handler's Cache-Control policy, ETag and ok_res_header lines and its body

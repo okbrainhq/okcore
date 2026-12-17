@@ -1,5 +1,6 @@
 /* OkCore jobs: a small thread-safe background job manager with bounded
- * Server-Sent-Events fan-out over pipes. libc + POSIX threads only.
+ * Server-Sent-Events fan-out over pipes (Linux) or AF_UNIX stream
+ * socketpairs (macOS). libc + POSIX threads only.
  * See docs/jobs.md for lifetime, cancellation and event-stream rules.
  */
 #ifndef OK_JOBS_H
@@ -17,7 +18,7 @@ extern "C" {
 #define OK_JOBS_MAX_SUBSCRIBERS 16    /* concurrent ok_jobs_subscribe pipes */
 #define OK_JOBS_MAX_KIND 63           /* kind/event name bytes, [A-Za-z0-9._:-] */
 #define OK_JOBS_MAX_MESSAGE 255       /* progress message bytes (truncated) */
-#define OK_JOBS_MAX_FRAME 4096        /* one SSE frame; == PIPE_BUF on Linux */
+#define OK_JOBS_MAX_FRAME 4096        /* one SSE frame (== PIPE_BUF on Linux; SO_SNDLOWAT on macOS) */
 
 typedef struct ok_jobs ok_jobs; /* manager: workers + queue + history + subscribers */
 typedef struct ok_job ok_job;   /* handle passed to a running job; valid only inside fn */
@@ -70,16 +71,19 @@ long long ok_job_id(ok_job *job);
  * (cap too small; out is set to "" when cap > 0). */
 int ok_jobs_json(ok_jobs *jobs, long long id, char *out, size_t cap);
 
-/* Open a subscriber and return the read end of a pipe, owned by the caller
- * (close it to unsubscribe). The stream is text/event-stream framing:
+/* Open a subscriber and return a readable stream fd owned by the caller
+ * (close it to unsubscribe): a pipe read end on Linux, or an AF_UNIX
+ * SOCK_STREAM socketpair end on macOS (64 KiB buffer, SO_SNDLOWAT = 4096,
+ * SO_NOSIGPIPE), accepted identically by read, poll, close and ok_res_sse.
+ * The stream uses text/event-stream framing:
  * "id: N\nevent: NAME\ndata: JSON\n\n" frames, starting with an "event: ready"
  * frame, plus ": heartbeat\n\n" comments periodically. Every job change
  * publishes an "event: job" frame whose data is the ok_jobs_json object.
  * Event ids are monotonic across the manager. Writes never block and never
- * raise SIGPIPE: a reader that closed its end, or that lets the pipe fill,
+ * raise SIGPIPE: a reader that closed its end, or that lets the buffer fill,
  * is dropped (its write end is closed, so the reader drains then sees EOF).
  * Returns -1 with errno EAGAIN (OK_JOBS_MAX_SUBSCRIBERS already open),
- * ECANCELED (stopping), EINVAL, or a pipe(2) error. */
+ * ECANCELED (stopping), EINVAL, or a pipe(2)/socketpair(2) error. */
 int ok_jobs_subscribe(ok_jobs *jobs);
 
 /* Publish a custom event to every subscriber. event: 1..OK_JOBS_MAX_KIND

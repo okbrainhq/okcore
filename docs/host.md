@@ -4,9 +4,9 @@ OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
 JSON routes and a table of embedded files, over HTTP/1.1 on `127.0.0.1`, plus
 opt-in uploads, file downloads and server-sent events.
-It needs only libc with POSIX threads (`-pthread`; on glibc ≥ 2.34 and musl
-the threads live in libc itself) and runs on Linux; the code is written to work on
-macOS too.
+It needs only libc with POSIX threads (`-pthread`; on glibc ≥ 2.34, musl and
+macOS/Darwin the threads live in libc/libSystem itself) and supports both Linux
+and macOS (Darwin).
 
 This is a local development host. It is **not** a production web server: there is
 no TLS, no auth and no keep-alive. Request bodies, write methods and `OPTIONS` are
@@ -67,6 +67,7 @@ int main(void) {
 | `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.4.2"` |
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port` (a [service listener](#service-listener-opt-in) may bind `cfg->bind_ipv4` instead). NULL + `errno` (`EINVAL`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
+| `ok_app_set_service_keepalive(app, enable)` | Opt-in bounded HTTP/1.1 connection reuse for service listeners (`#define OK_HAS_SERVICE_KEEPALIVE 1`, default off); call before `ok_app_run`. `0`, or `-1` + `EINVAL`/`EBUSY`. |
 | `ok_app_run(app)` | One poll loop thread (plus `cfg.workers` handler threads, started here and joined before it returns). 0 after a graceful stop, -1 + `errno` on a fatal error (including `pthread_create` failure). Run it once. |
 | `ok_app_stop(app)` | Async-signal-safe and thread-safe: it only writes one byte to the app's self-pipe (no shared flag). Works from a handler, a signal handler, another thread, or before `run`. `app` must not be freed while a call is in progress. |
 | `ok_app_stop_on_signals(app)` | SIGINT/SIGTERM → stop. One app per process (`EBUSY`); `ok_app_free` restores the old handlers. |
@@ -281,14 +282,14 @@ no `Content-Type` (for example `201` after a `PUT`). Other statuses: `EINVAL`.
   into the reply buffer with the headers; larger files use zero-copy `sendfile(2)`
   on Linux (with per-call `SIGPIPE` suppression and transparent fallback) and
   256 KiB `pread` + `sendmsg`/`send` chunks from the shared poll-thread
-  buffer elsewhere. Accepted sockets enable `TCP_NODELAY` where supported, and
+  buffer elsewhere (including macOS). Accepted sockets enable `TCP_NODELAY` where supported, and
   headers + static/heap bodies are coalesced via `sendmsg(2)`. Like uploads, the
   client must take ≥ 64 KiB per `timeout_ms` window, otherwise it is cut and the
   file closed. Progress is judged by what the client's TCP stack acknowledged
-  (`SIOCOUTQ`), not by `POLLOUT`, so a multi-megabyte kernel send buffer can
-  neither cut a steady reader nor hide a stalled one for more than a window or
-  two. A client that disconnects releases the file at once; on stop it gets the
-  normal 1 s drain.
+  (`SIOCOUTQ` on Linux, `SO_NWRITE` on macOS), not by `POLLOUT`, so a multi-megabyte
+  kernel send buffer can neither cut a steady reader nor hide a stalled one for more
+  than a window or two. A client that disconnects releases the file at once; on stop
+  it gets the normal 1 s drain.
 
 **`int ok_res_sse(res, read_fd)`** turns the reply into an event stream:
 
@@ -315,9 +316,11 @@ no `Content-Type` (for example `201` after a `PUT`). Other statuses: `EINVAL`.
   gone), when a stalled client is cut, or at stop (streams are closed at once, not
   drained). In every case the host closes its read end, so the producer's next
   `write` fails with **`EPIPE` — and raises `SIGPIPE`**: the app must ignore
-  `SIGPIPE` (`signal(SIGPIPE, SIG_IGN)`), block it in producer threads, or use a
-  `socketpair` and `send(…, MSG_NOSIGNAL)`. Producers must treat `EPIPE` as "client
-  gone" and exit.
+  `SIGPIPE` (`signal(SIGPIPE, SIG_IGN)`), block it in producer threads (on Linux),
+  set `fcntl(wfd, F_SETNOSIGPIPE, 1)` on the pipe write end (on macOS, where XNU
+  delivers pipe `SIGPIPE` process-wide even when blocked on the writing thread),
+  or use a `socketpair` with `MSG_NOSIGNAL` / `SO_NOSIGPIPE`. Producers must treat
+  `EPIPE` as "client gone" and exit.
 * At most `max_clients / 2` (at least 1) streams are open at once; a handler that
   returns a stream beyond that gets `503 {"error":"busy"}` (its pipe is closed), so
   long-lived streams cannot take every connection slot.
@@ -354,10 +357,12 @@ regular file):
     (signalling `EPIPE` to a producer that writes more), and ends the HTTP response cleanly.
   * **Cancellation, timeouts and shutdown**: both a stalled client and a stalled producer are
     cut if fewer than 64 KiB of progress occur per `timeout_ms` window (judged via `SIOCOUTQ`
-    like `ok_res_file`). Client disconnect is detected promptly (including while waiting on
-    the producer); on `ok_app_stop` active streams get the normal 1 s drain window. In every
-    case the host closes its duplicated `read_fd`, so the producer sees `EPIPE` (ignore/block
-    `SIGPIPE` or use a `socketpair` with `MSG_NOSIGNAL`). Bounded by `max_clients`.
+    on Linux / `SO_NWRITE` on macOS, like `ok_res_file`). Client disconnect is detected promptly
+    (including while waiting on the producer; legitimate client `shutdown(SHUT_WR)` half-closes
+    are preserved on both Linux and macOS); on `ok_app_stop` active streams get the normal 1 s
+    drain window. In every case the host closes its duplicated `read_fd`, so the producer sees
+    `EPIPE` (ignore `SIGPIPE`, set `F_SETNOSIGPIPE` on macOS pipes, or use a `socketpair` with
+    `MSG_NOSIGNAL`/`SO_NOSIGPIPE`). Bounded by `max_clients`.
 
 ```c
 static int verified_get(const ok_request *req, ok_response *res, void *user) {
@@ -488,6 +493,47 @@ timeouts, limits and shutdown, is exactly as for `write_handler` above):
   (`408`), with the spool always closed and never linked — exactly the
   transport rules above.
 * Replies carry up to 16 `ok_res_header` lines / 8192 bytes of DAV metadata.
+
+### Opt-in service keep-alive (`OK_HAS_SERVICE_KEEPALIVE`)
+
+By default, even on a service listener, OkCore sends `Connection: close` and
+closes every connection after one request. A service listener may opt in to
+bounded HTTP/1.1 connection reuse before `ok_app_run` without changing
+`ok_config` ABI:
+
+```c
+#ifdef OK_HAS_SERVICE_KEEPALIVE
+if (ok_app_set_service_keepalive(files, 1) != 0) /* EINVAL or EBUSY */ ...
+#endif
+```
+
+* Only valid on `cfg.service_listener != OK_SERVICE_OFF` before `ok_app_run`
+  starts (`EINVAL` on the default host or invalid `enable`; `EBUSY` once started
+  or stopped). Default host listeners never reuse connections.
+* Eligibility is decided **before** response head serialization (`Connection: close`
+  is omitted only when eligible) and rearms only on regular `C_WRITE` completion:
+  * **Eligible requests**: HTTP/1.1 `GET`, `HEAD`, `PROPFIND`, `POST` and `PUT`
+    with exact framing (`OK_BODY_NONE` or single `Content-Length`), no
+    `Transfer-Encoding` (never chunked), no `Expect`, no `Upgrade`, no
+    `Proxy-Connection`/`TE`/`Trailer`, no `Connection: close` or unknown
+    `Connection` tokens, no duplicate `Content-Length`, no read-ahead/pipelining
+    bytes, and no peer half-close (`SHUT_WR`).
+  * **Eligible responses**: `2xx` (e.g. `200`, `201`, `204`, `206`, `207`) and
+    `304` regular body (`ok_res_json`/`ok_res_bytes`/`ok_res_empty`/`ok_res_not_modified`)
+    or regular file (`ok_res_file`) replies. Errors (`4xx`/`5xx`, including
+    `416`), `ok_res_sse`, `ok_res_stream` and responses while stopping always
+    send `Connection: close` and never rearm.
+* On rearm, all response ownership (heap body/budget, file/spool fds) is
+  released, per-request state and fd sentinels are reset, and only the socket,
+  accepted peer IPv4 and request counter are preserved. Every subsequent request
+  is freshly parsed and authorized with a fresh `timeout_ms` header deadline.
+* **Bounds**: idle connections expire silently after at most
+  `min(timeout_ms, OK_KEEPALIVE_IDLE_MS)` (5 s), at most
+  `max(1, max_clients / 2)` connections may sit idle at once (and the oldest
+  idle connection is evicted if `max_clients` is reached by a new accept), and
+  each connection serves at most `OK_KEEPALIVE_MAX_REQUESTS` (128) requests
+  (the final request sends `Connection: close`). On `ok_app_stop`, idle
+  connections close immediately and active writes never rearm.
 
 ## Consumer headers and caching
 
@@ -727,9 +773,10 @@ cross-site use of the API.
   nothing more is read or accepted. A stop from a handler is checked right after
   that handler, so later requests in the same batch are not served; the stopping
   handler's own response is still delivered.
-* SIGPIPE is suppressed per send with `MSG_NOSIGNAL`. If a platform does not define
-  it (some macOS SDKs under strict POSIX), `ok_app_run` ignores SIGPIPE for the whole
-  process.
+* SIGPIPE is suppressed per send with `MSG_NOSIGNAL` and per accepted socket with
+  `SO_NOSIGPIPE` where available (closing the accepted socket if `SO_NOSIGPIPE`
+  fails on a platform without `MSG_NOSIGNAL`). Only if a platform defines neither
+  does `ok_app_run` ignore SIGPIPE for the whole process.
 
 ## Embedding assets (`ok-embed`)
 
@@ -957,5 +1004,14 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
   SIGINT/SIGTERM handlers afterwards takes precedence. Call it and `ok_app_free`
   while no other thread can deliver those signals to a handler mid-flight: the
   registration is a plain `sig_atomic_t` fd, not an atomic shared across threads.
-* macOS: written for it (no `accept4`/`pipe2`/`epoll`, and a SIGPIPE fallback) but
-  only tested on Linux (gcc 16, clang 23, ASan+UBSan).
+* macOS (Darwin): supported and tested with Apple clang and macOS default GNU
+  make 3.81 (`_DARWIN_C_SOURCE` is enabled internally in library/test `.c` files
+  so callers keep `-std=c11 -D_POSIX_C_SOURCE=200809L`). Uses `accept`+`fcntl`
+  (no `accept4`), `mkstemp`+`unlink` (no `O_TMPFILE`), `pread`+`sendmsg`/`send`
+  (no Linux `sendfile`/`splice`), `SO_NWRITE` (for `SIOCOUTQ`), `SO_ERROR`
+  disambiguation for half-closed TCP `POLLHUP` in `ok_res_stream`, and
+  `MSG_NOSIGNAL`/`SO_NOSIGPIPE`. Pipe producers on macOS should ignore `SIGPIPE`
+  or set `F_SETNOSIGPIPE` on the pipe write end (or use an `AF_UNIX` socketpair
+  with `MSG_NOSIGNAL`/`SO_NOSIGPIPE`), because XNU delivers pipe `SIGPIPE`
+  process-wide even when blocked on the writing thread. Linux retains `accept4`,
+  `O_TMPFILE`, `sendfile(2)`, `splice(2)` and `SIOCOUTQ` unchanged.

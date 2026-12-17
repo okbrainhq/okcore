@@ -2,6 +2,9 @@
  * ok_res_not_modified and ok_res_header. White-box setter checks, then raw
  * HTTP against in-process servers (inline and with workers), GET and HEAD.
  * Prints "ok N - name"; exit status 0 iff all pass. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* INADDR_LOOPBACK, MSG_NOSIGNAL */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: struct ok_response, ok__parse_request */
@@ -16,6 +19,10 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 static int g_run, g_fail;
 
@@ -105,8 +112,8 @@ static void test_res_unit(void)
                                   strcmp(res.etag, "v1-AZaz09._~:+/=") == 0 && b.used == BIG);
     {
         static const char *bad[] = { "", "\"v1\"", "a b", "a,b", "a\r\nX: y", "caf\xc3\xa9",
-                                     "0123456789012345678901234567890123456789012345678901234567890123"
-                                     "01234567890123456789012345678901x" };
+                                     ("0123456789012345678901234567890123456789012345678901234567890123"
+                                      "01234567890123456789012345678901x") };
         int all = 1;
         for (size_t i = 0; i < OK_COUNTOF(bad); i++) {
             errno = 0;

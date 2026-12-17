@@ -349,6 +349,34 @@ ok_app *ok_app_open(const ok_config *cfg);
 /* Bound port (useful with port 0). */
 unsigned ok_app_port(const ok_app *app);
 
+#define OK_HAS_SERVICE_KEEPALIVE 1
+
+/* Bounded limits for opt-in service-listener HTTP/1.1 connection reuse. */
+#define OK_KEEPALIVE_IDLE_MS 5000     /* max idle wait between requests (capped by timeout_ms) */
+#define OK_KEEPALIVE_MAX_REQUESTS 128 /* max requests served on one persistent connection */
+
+/* Enable (enable == 1) or disable (enable == 0, default) bounded HTTP/1.1
+ * connection reuse on an opted-in service listener before ok_app_run.
+ * Preserves the default one-request-per-connection (Connection: close)
+ * behaviour unless explicitly enabled. Only valid when
+ * cfg.service_listener != OK_SERVICE_OFF and before ok_app_run starts.
+ * Returns 0, or -1 with errno EINVAL (NULL app, non-service listener, or
+ * enable not 0/1) or EBUSY (app already started or stopped).
+ *
+ * Reuse is decided before response serialization (omitting Connection: close
+ * only when eligible) and rearms only on normal C_WRITE completion for
+ * HTTP/1.1 GET, HEAD, PROPFIND, POST and PUT requests with exact framing
+ * (no Transfer-Encoding, no Expect, no Upgrade, no Connection: close or
+ * unknown Connection tokens, no read-ahead/pipelining, no peer half-close)
+ * and 2xx/304 regular/file responses (never errors, SSE, ok_res_stream, or
+ * while stopping). Idle connections expire after at most
+ * min(timeout_ms, OK_KEEPALIVE_IDLE_MS), are bounded to
+ * max(1, max_clients / 2) (oldest idle evicted if max_clients is reached),
+ * and each connection serves at most OK_KEEPALIVE_MAX_REQUESTS requests.
+ * Every subsequent request is freshly parsed and authorized with a fresh
+ * header deadline. */
+int ok_app_set_service_keepalive(ok_app *app, int enable);
+
 /* Serve until stopped. Returns 0 after a graceful stop, -1 + errno on fatal
  * error. On stop: listener closes, clients without a complete request and
  * queued (not yet started) handler jobs are dropped at once, responses in

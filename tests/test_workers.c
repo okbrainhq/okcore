@@ -3,6 +3,9 @@
  * Servers run in-process on a thread (127.0.0.1, ephemeral ports), so ASan
  * sees every leak and TSan every race. White-box parts include the private
  * src/ok_internal.h. Prints "ok N - name"; exit status 0 iff all pass. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* INADDR_LOOPBACK, MSG_NOSIGNAL */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: struct ok_response, ok_budget */
@@ -19,6 +22,10 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 static int g_run, g_fail;
 static pthread_mutex_t g_check_mu = PTHREAD_MUTEX_INITIALIZER;

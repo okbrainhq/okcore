@@ -7,6 +7,9 @@
  * Only synthetic data and the numeric loopback address 127.0.0.1 are used:
  * nothing binds or connects anywhere else. Prints "ok N - name"; exit
  * status 0 iff all pass. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* mkdtemp, MSG_NOSIGNAL */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: ok__parse_request_ex, ok__head_ex */
@@ -26,6 +29,10 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 static int g_run, g_fail;
 
@@ -57,7 +64,11 @@ static void msleep(long ms)
 
 static int count_fds(void)
 {
+#if defined(__APPLE__)
+    DIR *d = opendir("/dev/fd");
+#else
     DIR *d = opendir("/proc/self/fd");
+#endif
     struct dirent *e;
     int n = 0;
     if (!d) return -1;

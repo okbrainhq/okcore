@@ -17,8 +17,9 @@ else echo "ok-sdk: need sha256sum, shasum or sha256" >&2; exit 2; fi
 die() { echo "ok-sdk: $*" >&2; exit 1; }
 
 # Files every SDK must contain (verify, and so stage and fetch, enforce this).
-REQUIRED="VERSION HOST LICENSE Makefile README.md bin/ok-embed bin/ok-sdk lib/libokcore.a
-  include/ok/ok.h include/ok/jobs.h web/ok.css web/ok.js web/live.js web/live.css"
+# Keep on one line: BSD awk rejects literal newlines inside -v strings.
+REQUIRED="VERSION HOST LICENSE Makefile README.md bin/ok-embed bin/ok-sdk lib/libokcore.a \
+include/ok/ok.h include/ok/jobs.h web/ok.css web/ok.js web/live.js web/live.css"
 
 sums() { # dir out -> "hash  path" for every file except SHA256SUMS and build/
   # Fails (instead of silently omitting) on unreadable or non-regular files.

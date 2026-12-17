@@ -11,6 +11,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* RTLD_NEXT, O_TMPFILE for the fault-injection wrappers */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* RTLD_NEXT, INADDR_LOOPBACK, mkdtemp, MSG_NOSIGNAL */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: ok__parse_request_ex, struct ok_response */
@@ -40,6 +43,10 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 static int g_run, g_fail;
 static pthread_mutex_t g_check_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -127,16 +134,22 @@ static int in_spool(const char *path)
 int open(const char *path, int flags, ...)
 {
     mode_t mode = 0;
-    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+    if ((flags & O_CREAT)
+#ifdef O_TMPFILE
+        || (flags & O_TMPFILE) == O_TMPFILE
+#endif
+    ) {
         va_list ap;
         va_start(ap, flags);
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+#ifdef O_TMPFILE
     if (atomic_load(&g_fi_spool) && (flags & O_TMPFILE) == O_TMPFILE && in_spool(path)) {
         errno = EOPNOTSUPP; /* as on a file system without O_TMPFILE: mkstemp path */
         return -1;
     }
+#endif
     if (!real_open) fi_init();
     return real_open(path, flags, mode);
 }
@@ -234,7 +247,11 @@ ssize_t write(int fd, const void *buf, size_t n)
 
 static int count_fds(void)
 {
+#if defined(__APPLE__)
+    DIR *d = opendir("/dev/fd");
+#else
     DIR *d = opendir("/proc/self/fd");
+#endif
     struct dirent *e;
     int n = 0;
     if (!d) return -1;
@@ -1698,14 +1715,22 @@ static size_t steady_read(int fd, size_t want, size_t chunk, long every)
 
 /* Large kernel send buffers make POLLOUT rare for a steady reader: the
  * deadline must follow bytes the client actually took, not POLLOUT. 200 ms
- * timeout -> 320 KB/s minimum; the client reads ~1.6 MB/s. */
+ * timeout -> 320 KB/s minimum; the client reads ~1.6 MB/s. On Darwin, loopback
+ * TCP auto-scaling grows SO_RCVBUF to ~1.5 MiB and batches SWS window updates
+ * in ~588 KiB quanta (~420-450 ms at 1.4 MB/s), so use a 600 ms window there
+ * (still ~7x shorter than the ~4.3 s 6 MiB transfer). */
 static void test_steady_readers(void)
 {
     server s;
     char hdr[256];
     int fd;
     size_t got;
-    if (srv_start(&s, 1, 0, 0, 200, 0) != 0) {
+#if defined(__APPLE__)
+    const unsigned steady_timeout_ms = 600;
+#else
+    const unsigned steady_timeout_ms = 200;
+#endif
+    if (srv_start(&s, 1, 0, 0, steady_timeout_ms, 0) != 0) {
         CHECK("steady: server start", 0);
         return;
     }

@@ -1,8 +1,8 @@
 # OkCore jobs (`<ok/jobs.h>`)
 
 A small, thread-safe background job manager with a bounded event fan-out for
-Server-Sent Events. It needs only libc and POSIX threads and targets Linux;
-`src/jobs.c` does not depend on the rest of OkCore.
+Server-Sent Events. It needs only libc and POSIX threads and supports Linux and
+macOS (Darwin); `src/jobs.c` does not depend on the rest of OkCore.
 
 ```
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -c src/jobs.c
@@ -72,11 +72,14 @@ winds down. A repeated cancel publishes nothing new.
   UTF-8 bytes become `?`.
 - There are at most 16 subscribers. When all 16 slots are taken,
   `ok_jobs_subscribe` first polls the write ends and frees slots whose reader
-  has closed its end (`POLLERR`), so disconnected clients never hold slots
+  has closed its end (`POLLERR`/`POLLHUP`), so disconnected clients never hold slots
   until the next write or heartbeat. Live readers, including slow ones, keep
   their slots and the call fails with `EAGAIN`. Each frame is at most 4096 bytes
-  (`PIPE_BUF`), so each pipe write is atomic and the stream never holds a torn
-  frame. Per-subscriber buffering is the kernel pipe (64 KiB by default on Linux).
+  (`OK_JOBS_MAX_FRAME`), so each write is all-or-nothing and the stream never holds
+  a torn frame: on Linux via kernel pipes (`PIPE_BUF == 4096`, 64 KiB default
+  buffer); on macOS (where `PIPE_BUF` is 512) via `AF_UNIX` `SOCK_STREAM`
+  socketpairs configured with 64 KiB buffers, `SO_SNDLOWAT = 4096` and
+  `SO_NOSIGPIPE` (accepted identically by `read`, `poll`, `close` and `ok_res_sse`).
 
 ## JSON
 
@@ -122,11 +125,14 @@ data: {"id":2,"kind":"export","state":"done",...}
 - `: heartbeat` comments are sent every 15 s. They keep proxies open and detect
   readers that have gone away.
 - Writes are non-blocking. A subscriber whose reader closed its end (`EPIPE`)
-  or whose pipe is full (`EAGAIN`, a slow consumer) is dropped. The manager
+  or whose buffer is full (`EAGAIN`, a slow consumer) is dropped. The manager
   closes the write end, so the reader drains what was buffered, then reads EOF.
-  The host should end that HTTP response, and the browser reconnects. Writes
-  block `SIGPIPE` on the writing thread and consume any `SIGPIPE` they cause,
-  so the process signal disposition is never changed.
+  The host should end that HTTP response, and the browser reconnects. On Linux,
+  writes block `SIGPIPE` on the writing thread and consume any `SIGPIPE` they
+  cause; on macOS, `SO_NOSIGPIPE` prevents `SIGPIPE` from being raised at all.
+  In both cases the process signal disposition is never changed. On macOS, the
+  heartbeat/flush timer uses `pthread_cond_timedwait_relative_np` (monotonic
+  relative waits) instead of `pthread_condattr_setclock(CLOCK_MONOTONIC)`.
 - `ok_jobs_free` closes every subscriber, and readers see EOF.
 
 ## Concurrency

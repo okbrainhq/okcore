@@ -6,6 +6,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* INADDR_LOOPBACK, F_SETNOSIGPIPE, MSG_NOSIGNAL */
+#endif
 #include <ok/ok.h>
 
 #include "../src/ok_internal.h" /* white-box: ok_response, ok__head_ex, ok__res_reset */
@@ -28,6 +31,12 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef MSG_NOSIGNAL
+#define TEST_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define TEST_SEND_FLAGS 0
+#endif
 
 #if !defined(OK_HAS_RES_STREAM) || OK_HAS_RES_STREAM != 1
 #error "OK_HAS_RES_STREAM must be defined to 1"
@@ -76,7 +85,11 @@ static void msleep(int ms)
 static int count_fds(void)
 {
     int n = 0;
+#if defined(__APPLE__)
+    DIR *d = opendir("/dev/fd");
+#else
     DIR *d = opendir("/proc/self/fd");
+#endif
     if (!d) return -1;
     struct dirent *e;
     while ((e = readdir(d)) != NULL)
@@ -103,6 +116,12 @@ static int lo_connect(unsigned port, int rcvbuf)
     struct sockaddr_in sa;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    }
+#endif
     if (rcvbuf > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     struct timeval tv = { 15, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -122,7 +141,7 @@ static int send_all(int fd, const void *p, size_t n)
 {
     const char *s = p;
     while (n) {
-        ssize_t w = send(fd, s, n, MSG_NOSIGNAL);
+        ssize_t w = send(fd, s, n, TEST_SEND_FLAGS);
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -335,6 +354,11 @@ static void test_stream_unit(void)
         close(p2[0]); /* only res.fd holds read end now */
         CHECK("replace stream with ok_res_bytes closes old dup fd",
               ok_res_bytes(&res, 200, "text/plain", "ok", 2) == 0 && res.fd == -1);
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+        (void)fcntl(p2[1], F_SETNOSIGPIPE, 1);
+        ssize_t w = write(p2[1], &b, 1);
+        int e = errno;
+#else
         sigset_t ps, old;
         sigemptyset(&ps);
         sigaddset(&ps, SIGPIPE);
@@ -344,6 +368,7 @@ static void test_stream_unit(void)
         struct timespec zero = { 0, 0 };
         sigtimedwait(&ps, NULL, &zero);
         pthread_sigmask(SIG_SETMASK, &old, NULL);
+#endif
         close(p2[1]);
         CHECK("replaced stream write end gets EPIPE", w == -1 && e == EPIPE);
     }
@@ -498,11 +523,22 @@ static void *prod_main(void *arg)
 {
     prod *p = arg;
     /* Block SIGPIPE ONLY in producer threads so the server loop thread keeps
-     * default SIGPIPE disposition (catching any uncontained SIGPIPE in splice). */
+     * default SIGPIPE disposition (catching any uncontained SIGPIPE in splice).
+     * On Darwin, pipe write(2) delivers SIGPIPE process-wide unless F_SETNOSIGPIPE
+     * is set on the write end. */
     sigset_t ps;
     sigemptyset(&ps);
     sigaddset(&ps, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &ps, NULL);
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+    if (!p->use_sock) (void)fcntl(p->fd, F_SETNOSIGPIPE, 1);
+#endif
+#ifdef SO_NOSIGPIPE
+    if (p->use_sock) {
+        int one = 1;
+        (void)setsockopt(p->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    }
+#endif
 
     unsigned char *buf = malloc(262144);
     if (!buf) {
@@ -520,7 +556,7 @@ static void *prod_main(void *arg)
         unsigned long long tot = 0, first_ea = 0;
         long long end = now_ms() + 6000;
         while (now_ms() < end) {
-            ssize_t w = p->use_sock ? send(p->fd, buf, 65536, MSG_NOSIGNAL) : write(p->fd, buf, 65536);
+            ssize_t w = p->use_sock ? send(p->fd, buf, 65536, TEST_SEND_FLAGS) : write(p->fd, buf, 65536);
             if (w > 0) {
                 tot += (unsigned long long)w;
                 atomic_store(&p->written, tot);
@@ -562,7 +598,7 @@ static void *prod_main(void *arg)
             struct pollfd pf = { p->fd, POLLOUT, 0 };
             if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLERR | POLLHUP))) {
                 char z = 0;
-                ssize_t w = p->use_sock ? send(p->fd, &z, 1, MSG_NOSIGNAL) : write(p->fd, &z, 1);
+                ssize_t w = p->use_sock ? send(p->fd, &z, 1, TEST_SEND_FLAGS) : write(p->fd, &z, 1);
                 if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) {
                     atomic_store(&p->epipe_at, now_ms());
                     atomic_store(&p->saw_epipe, 1);
@@ -582,7 +618,7 @@ static void *prod_main(void *arg)
         if (p->write_len > 0) {
             size_t n = p->write_len < 262144 ? (size_t)p->write_len : 262144;
             fill_pattern(buf, n, 0, p->seed);
-            ssize_t w = p->use_sock ? send(p->fd, buf, n, MSG_NOSIGNAL) : write(p->fd, buf, n);
+            ssize_t w = p->use_sock ? send(p->fd, buf, n, TEST_SEND_FLAGS) : write(p->fd, buf, n);
             if (w > 0) atomic_store(&p->written, (unsigned long long)w);
         }
         long long end = now_ms() + 5000;
@@ -590,7 +626,7 @@ static void *prod_main(void *arg)
             struct pollfd pf = { p->fd, POLLOUT, 0 };
             if (poll(&pf, 1, 20) > 0 && (pf.revents & (POLLERR | POLLHUP))) {
                 char z = 0;
-                ssize_t w = p->use_sock ? send(p->fd, &z, 1, MSG_NOSIGNAL) : write(p->fd, &z, 1);
+                ssize_t w = p->use_sock ? send(p->fd, &z, 1, TEST_SEND_FLAGS) : write(p->fd, &z, 1);
                 if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) {
                     atomic_store(&p->epipe_at, now_ms());
                     atomic_store(&p->saw_epipe, 1);
@@ -618,7 +654,7 @@ static void *prod_main(void *arg)
         else memset(buf, (int)((off >> 18) & 0x7F), chunk);
         size_t sent = 0;
         while (sent < chunk) {
-            ssize_t w = p->use_sock ? send(p->fd, buf + sent, chunk - sent, MSG_NOSIGNAL)
+            ssize_t w = p->use_sock ? send(p->fd, buf + sent, chunk - sent, TEST_SEND_FLAGS)
                                     : write(p->fd, buf + sent, chunk - sent);
             if (w < 0) {
                 if (errno == EINTR) continue;

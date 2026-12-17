@@ -11,6 +11,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* pipe2 */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* SO_NOSIGPIPE, SO_SNDLOWAT, pthread_cond_timedwait_relative_np */
+#endif
 #include <ok/jobs.h>
 
 #include <errno.h>
@@ -22,10 +25,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
-#if defined(PIPE_BUF) && PIPE_BUF < OK_JOBS_MAX_FRAME
+#if !defined(__APPLE__) && defined(PIPE_BUF) && PIPE_BUF < OK_JOBS_MAX_FRAME
 #error "OK_JOBS_MAX_FRAME must not exceed PIPE_BUF (atomic pipe writes)"
 #endif
 
@@ -191,6 +197,28 @@ static void put_job(wbuf *b, const ok_job *j) /* caller holds mu */
 
 static int okj_pipe(int fds[2])
 {
+#if defined(__APPLE__)
+    /* Darwin PIPE_BUF is 512 (< OK_JOBS_MAX_FRAME), so non-blocking pipe writes
+     * may split frames. An AF_UNIX stream socketpair with SO_SNDLOWAT set to
+     * OK_JOBS_MAX_FRAME and 64 KiB buffers gives atomic all-or-nothing frame
+     * writes, SO_NOSIGPIPE suppresses SIGPIPE on closed readers, and ok_res_sse
+     * accepts AF_UNIX stream sockets like pipes. */
+    int fl, one = 1, buf = 65536, lowat = OK_JOBS_MAX_FRAME;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return -1;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0 ||
+        (fl = fcntl(fds[1], F_GETFL)) < 0 || fcntl(fds[1], F_SETFL, fl | O_NONBLOCK) != 0 ||
+        setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) != 0 ||
+        setsockopt(fds[0], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf) != 0 ||
+        setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf) != 0 ||
+        setsockopt(fds[1], SOL_SOCKET, SO_SNDLOWAT, &lowat, sizeof lowat) != 0) {
+        int e = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = e;
+        return -1;
+    }
+    return 0;
+#else
 #if defined(__linux__)
     if (pipe2(fds, O_CLOEXEC) != 0) return -1;
 #else
@@ -207,13 +235,27 @@ static int okj_pipe(int fds[2])
     (void)fcntl(fds[1], F_SETNOSIGPIPE, 1);
 #endif
     return 0;
+#endif
 }
 
 /* Write one frame to every subscriber, dropping failed ones. SIGPIPE is
- * blocked on this thread for the duration; one we caused is consumed so the
- * process disposition is never touched. Caller holds smu. */
+ * suppressed per-socket on Darwin (SO_NOSIGPIPE) or blocked on this thread
+ * and consumed elsewhere so the process disposition is never touched.
+ * Caller holds smu. */
 static int fanout(ok_jobs *m, const char *frame, size_t n)
 {
+#if defined(__APPLE__)
+    int sent = 0;
+    for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS; i++) {
+        ssize_t w;
+        if (m->subs[i] < 0) continue;
+        do w = write(m->subs[i], frame, n); while (w < 0 && errno == EINTR);
+        if (w == (ssize_t)n) { sent++; continue; }
+        close(m->subs[i]); /* EPIPE: reader gone; EAGAIN: reader too slow */
+        m->subs[i] = -1;
+    }
+    return sent;
+#else
     sigset_t pipe_set, old, pend;
     int sent = 0, raised = 0, was_pending;
     sigemptyset(&pipe_set);
@@ -237,11 +279,12 @@ static int fanout(ok_jobs *m, const char *frame, size_t n)
     }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     return sent;
+#endif
 }
 
 /* Free slots whose reader has closed its end: the write end of such a pipe
- * polls POLLERR. Lets subscribe reclaim slots of disconnected clients without
- * waiting for the next write. Caller holds smu. */
+ * polls POLLERR/POLLHUP. Lets subscribe reclaim slots of disconnected clients
+ * without waiting for the next write. Caller holds smu. */
 static int reap_locked(ok_jobs *m)
 {
     struct pollfd p[OK_JOBS_MAX_SUBSCRIBERS];
@@ -249,7 +292,11 @@ static int reap_locked(ok_jobs *m)
     for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS; i++)
         if (m->subs[i] >= 0) {
             p[n].fd = m->subs[i];
+#if defined(__APPLE__)
+            p[n].events = POLLIN; /* Darwin requires an event mask to report POLLHUP */
+#else
             p[n].events = 0; /* POLLERR/POLLHUP/POLLNVAL are always reported */
+#endif
             p[n].revents = 0;
             idx[n++] = i;
         }
@@ -323,8 +370,16 @@ static void *hb_main(void *p)
         if (m->hb_stop) { pthread_mutex_unlock(&m->smu); break; }
         if (!m->kick) {
             long long wake = due >= 0 && due < next_beat ? due : next_beat;
+#if defined(__APPLE__)
+            long long wait_ms = wake - now_ms();
+            if (wait_ms > 0) {
+                struct timespec rel = { (time_t)(wait_ms / 1000), (long)(wait_ms % 1000) * 1000000L };
+                (void)pthread_cond_timedwait_relative_np(&m->hb_cv, &m->smu, &rel);
+            }
+#else
             struct timespec ts = { (time_t)(wake / 1000), (long)(wake % 1000) * 1000000L };
             (void)pthread_cond_timedwait(&m->hb_cv, &m->smu, &ts); /* any wakeup re-plans */
+#endif
         }
         m->kick = 0;
         long long now = now_ms();
@@ -459,7 +514,9 @@ static void teardown(ok_jobs *m, unsigned started, int locks)
 ok_jobs *ok_jobs_new(unsigned workers, unsigned capacity)
 {
     ok_jobs *m;
+#if !defined(__APPLE__)
     pthread_condattr_t ca;
+#endif
     int e;
     if (workers < 1 || workers > OK_JOBS_MAX_WORKERS || capacity < 1 || capacity > OK_JOBS_MAX_CAPACITY) {
         errno = EINVAL;
@@ -474,6 +531,24 @@ ok_jobs *ok_jobs_new(unsigned workers, unsigned capacity)
     m->next_id = 1;
     m->next_event = 1;
     for (int i = 0; i < OK_JOBS_MAX_SUBSCRIBERS; i++) m->subs[i] = -1;
+#if defined(__APPLE__)
+    if ((e = pthread_mutex_init(&m->mu, NULL)) != 0) goto fail_nolocks;
+    if ((e = pthread_mutex_init(&m->smu, NULL)) != 0) {
+        pthread_mutex_destroy(&m->mu);
+        goto fail_nolocks;
+    }
+    if ((e = pthread_cond_init(&m->cv, NULL)) != 0) {
+        pthread_mutex_destroy(&m->smu);
+        pthread_mutex_destroy(&m->mu);
+        goto fail_nolocks;
+    }
+    if ((e = pthread_cond_init(&m->hb_cv, NULL)) != 0) {
+        pthread_cond_destroy(&m->cv);
+        pthread_mutex_destroy(&m->smu);
+        pthread_mutex_destroy(&m->mu);
+        goto fail_nolocks;
+    }
+#else
     if ((e = pthread_condattr_init(&ca)) != 0) goto fail_nolocks;
     if ((e = pthread_condattr_setclock(&ca, CLOCK_MONOTONIC)) != 0 ||
         (e = pthread_mutex_init(&m->mu, NULL)) != 0) {
@@ -499,6 +574,7 @@ ok_jobs *ok_jobs_new(unsigned workers, unsigned capacity)
         goto fail_nolocks;
     }
     pthread_condattr_destroy(&ca);
+#endif
     for (m->nthreads = 0; m->nthreads < workers; m->nthreads++)
         if ((e = OKJ_THREAD_CREATE(&m->threads[m->nthreads], NULL, worker_main, m)) != 0) {
             teardown(m, m->nthreads, 1);

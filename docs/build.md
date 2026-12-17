@@ -4,9 +4,9 @@
 
 | Tool | Needed for | Notes |
 | --- | --- | --- |
-| GNU make 3.81+ | everything | Linux and macOS (`make` on macOS is GNU make 3.81) |
-| POSIX `sh`, `find`, `awk`, `sed`, `cmp`, `mktemp` | everything | standard base system |
-| C11 `cc` + `ar` | build | override with `CC=clang`, `AR=...` |
+| GNU make 3.81+ | everything | Linux and macOS (`make` on macOS is GNU make 3.81; `.SECONDARY` keeps stamps and `-i/-n/-t` detection handles both 3.81 and 4+) |
+| POSIX `sh`, `find`, `awk`, `sed`, `cmp`, `mktemp` | everything | standard base system (Linux GNU/musl and macOS BSD utilities) |
+| C11 `cc` + `ar` | build | GCC, Clang or Apple clang; override with `CC=clang`, `AR=...` |
 | `sha256sum`, `shasum` or `sha256` | `check`, `sdk` | whichever exists |
 | `curl` | `http`, `sdk` suites | otherwise those suites are `INCOMPLETE` (fails unless `STRICT=0`) |
 | `node` | `web` suite only | otherwise `INCOMPLETE` (fails unless `STRICT=0`); never needed to build |
@@ -25,7 +25,10 @@ need to be a git checkout.
 
 Compile flags: `-std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic`,
 plus `CPPFLAGS`, `CFLAGS` (default `-O2`) and `-ffile-prefix-map=<repo>=.` when the
-compiler supports it (keeps absolute paths out of debug info). Link uses `-pthread`
+compiler supports it (keeps absolute paths out of debug info). Source files enable
+`_GNU_SOURCE` (Linux) or `_DARWIN_C_SOURCE` (macOS) internally as needed, so
+downstream C apps and the SDK keep the same portable `-std=c11 -D_POSIX_C_SOURCE=200809L`
+flags on both platforms. Link uses `-pthread`
 (libokcore.a uses POSIX threads since 0.2) plus `LDFLAGS`/`LDLIBS`; the SDK Makefile does the same.
 
 Incremental and parallel-safe:

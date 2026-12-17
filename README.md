@@ -20,7 +20,7 @@ the 32 MiB default when `max_upload` is 0).
 
 ## Quick start
 
-Needs only a C11 compiler (`cc`), `ar`, GNU make and a POSIX shell — offline, no downloads.
+Needs only a C11 compiler (`cc`), `ar`, GNU make (3.81+) and a POSIX shell — offline, no downloads. Supports Linux and macOS (Darwin / Apple clang).
 
 ```sh
 make              # build/libokcore.a, build/ok-embed, build/hello
