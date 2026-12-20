@@ -30,6 +30,8 @@ const char *ok_version(void);
 #endif
 EOF
 printf '#ifndef OK_JOBS_H\n#define OK_JOBS_H\nint ok_jobs_stub(void);\n#endif\n' > "$P/include/ok/jobs.h"
+printf '#ifndef OK_HTTP_H\n#define OK_HTTP_H\n#define OK_HTTP_VERSION "0.1.0"\nint ok_web_stub(void);\n#endif\n' > "$P/include/ok/http.h"
+printf '#include "ok/http.h"\nint ok_web_stub(void) { return 0; }\n' > "$P/src/ok_web.c"
 printf '#define OK_PRIV_VERSION "0.1.0"\n' > "$P/src/priv.h"
 printf '#include "ok/ok.h"\n#include "priv.h"\nconst char *ok_version(void) { return OK_PRIV_VERSION; }\n' > "$P/src/core.c"
 cat > "$P/tools/embed.c" <<'EOF'
@@ -296,9 +298,9 @@ listed() { d=$1; shift; for f in "$@"; do grep -q "  $f\$" "$d/SHA256SUMS" || { 
 same() { a=$1 b=$2; shift 2; for f in "$@"; do cmp -s "$a/$f" "$b/$f" || { echo "     differs $f"; return 1; }; done; }
 [ $rc = 0 ] && [ "$(cat "$S/VERSION")" = 0.1.0 ] && has_all include/ok/ok.h lib/libokcore.a bin/ok-embed bin/ok-sdk bin/ok-compare.mjs \
   web/ok.css web/ok.js examples/hello/main.c examples/hello/index.html LICENSE SHA256SUMS Makefile README.md \
-  include/ok/jobs.h web/live.js web/live.css &&
-  listed "$S" include/ok/jobs.h web/live.js web/live.css &&
-  ok "make sdk stages the SDK layout incl. jobs.h, live.js, live.css in SHA256SUMS" || bad "sdk layout"
+  include/ok/jobs.h web/live.js web/live.css include/ok/http.h src/ok_web.c &&
+  listed "$S" include/ok/jobs.h web/live.js web/live.css include/ok/http.h src/ok_web.c &&
+  ok "make sdk stages the SDK layout incl. jobs.h, http.h, ok_web.c, live.js, live.css in SHA256SUMS" || bad "sdk layout"
 grep -rlF "$P" "$S" >/dev/null && bad "SDK embeds the absolute build path" || ok "SDK has no absolute build paths"
 mk sdk VERSION=9.9.9; [ $rc != 0 ] && grep -q 'does not match OK_VERSION 0.1.0' "$OUT" && [ "$(cat "$S/VERSION")" = 0.1.0 ] &&
   ok "VERSION override that mismatches ok.h is rejected" || bad "VERSION mismatch"
@@ -316,6 +318,64 @@ R=$work/req-sdk; cp -R "$S" "$R"; rm "$R/web/live.js"; grep -v '  web/live.js$' 
   ! sh "$R/bin/ok-sdk" fetch "$R" "$work/req-copy" >> "$OUT" 2>&1 && [ ! -e "$work/req-copy" ] &&
   ok "verify/fetch reject an SDK lacking web/live.js even with a consistent manifest" || bad "required file check"
 rm -rf "$R"
+# vendor-http: the embeddable HTTP pair + LICENSE, VERSION, SHA256SUMS; local edits are protected.
+V=$work/vendor/okcore
+mk vendor-http DEST=rel; [ $rc != 0 ] && [ ! -e "$P/rel" ] && ok "make vendor-http rejects a relative DEST" || bad "vendor relative DEST"
+mk -C "$S" vendor-http DEST="$V"
+[ $rc = 0 ] && same "$P" "$V" include/ok/http.h src/ok_web.c && [ "$(cat "$V/VERSION")" = 0.1.0 ] &&
+  [ "$(awk '{ print $2 }' "$V/SHA256SUMS" | tr '\n' ' ')" = "include/ok/http.h src/ok_web.c LICENSE VERSION " ] &&
+  sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 && ok "vendor-http from the SDK copies and records the pair" || bad "vendor-http"
+echo "/* local patch */" >> "$V/src/ok_web.c"
+! sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 && mk -C "$S" vendor-http DEST="$V" && [ $rc != 0 ] &&
+  grep -q 'local changes' "$OUT" && grep -q 'local patch' "$V/src/ok_web.c" &&
+  ok "vendor-check detects and vendor-http keeps a local edit" || bad "vendor local edit"
+MKENV="FORCE=1"; mk vendor-http DEST="$V"; MKENV=
+[ $rc = 0 ] && same "$P" "$V" src/ok_web.c && sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 &&
+  ok "FORCE=1 vendor-http from the repo refreshes the copy" || bad "vendor FORCE"
+W=$work/vendor/plain; mkdir -p "$W/src"; echo mine > "$W/src/ok_web.c"
+mk vendor-http DEST="$W"; [ $rc != 0 ] && [ "$(cat "$W/src/ok_web.c")" = mine ] &&
+  ok "vendor-http does not overwrite unrecorded files" || bad "vendor unrecorded"
+# vendor-check trusts only a complete manifest and a hasher that succeeded.
+X=$work/vendor/x; mk vendor-http DEST="$X"
+vchk() { sh "$S/bin/ok-sdk" vendor-check "$X" > "$OUT" 2>&1; }
+cp "$X/SHA256SUMS" "$work/vsums"; cp "$X/include/ok/http.h" "$work/vhttp"; cp "$X/LICENSE" "$work/vlic"
+vreset() { cp "$work/vsums" "$X/SHA256SUMS"; cp "$work/vhttp" "$X/include/ok/http.h"; cp "$work/vlic" "$X/LICENSE"; }
+: > "$X/SHA256SUMS"; rm "$X/include/ok/http.h"
+! vchk && grep -q 'not a complete vendored manifest' "$OUT" && ok "vendor-check rejects an empty SHA256SUMS with the header missing" || bad "vendor empty manifest"
+vreset; rm "$X/LICENSE"; grep -v '  LICENSE$' "$work/vsums" | grep -v '  VERSION$' > "$X/SHA256SUMS"
+! vchk && ok "vendor-check rejects a truncated manifest matching a truncated copy" || bad "vendor truncated manifest"
+vreset; rm "$X/LICENSE"
+! vchk && grep -q 'missing LICENSE' "$OUT" && ok "vendor-check reports a missing vendored file" || bad "vendor missing file"
+vreset; sed -n 1p "$work/vsums" > "$X/SHA256SUMS"; cat "$work/vsums" >> "$X/SHA256SUMS"
+! vchk && ok "vendor-check rejects duplicated manifest lines" || bad "vendor duplicate line"
+vreset; awk 'NR == 2 { l = $0; next } { print } NR == 3 { print l }' "$work/vsums" > "$X/SHA256SUMS"
+! vchk && ok "vendor-check rejects reordered manifest lines" || bad "vendor reordered"
+vreset; sed '1s/^\(.\)./\1G/' "$work/vsums" > "$X/SHA256SUMS"
+! vchk && ok "vendor-check rejects a malformed hash" || bad "vendor malformed hash"
+vreset; vchk && ok "vendor-check accepts the restored copy" || bad "vendor restored"
+# A hasher that prints a correct sum but exits non-zero (here: only on the last
+# file, so the output is complete) must fail, not pass.
+if command -v sha256sum >/dev/null 2>&1; then RH=$(command -v sha256sum)
+elif command -v shasum >/dev/null 2>&1; then RH="$(command -v shasum) -a 256"; else RH="$(command -v sha256) -r"; fi
+mkdir -p "$work/shim"; printf '#!/bin/sh\n%s "$@" || exit\n[ "$1" != VERSION ]\n' "$RH" > "$work/shim/sha256sum"
+chmod +x "$work/shim/sha256sum"
+! PATH="$work/shim:$PATH" sh "$S/bin/ok-sdk" vendor-check "$X" > "$OUT" 2>&1 && vchk &&
+  ok "vendor-check propagates a hash command failure" || bad "vendor hash failure"
+! PATH="$work/shim:$PATH" sh "$P/tools/sdk.sh" vendor-http "$P" "$work/vendor/shim" > "$OUT" 2>&1 &&
+  [ ! -f "$work/vendor/shim/SHA256SUMS" ] && ok "vendor-http writes no manifest when hashing fails" || bad "vendor-http hash failure"
+# A staged SDK that lost (or never had) its manifest is not a repo checkout.
+R=$work/nosums-sdk; cp -R "$S" "$R"; rm "$R/SHA256SUMS"
+! sh "$R/bin/ok-sdk" vendor-http "$R" "$work/vendor/nosums" > "$OUT" 2>&1 && grep -q 'SDK without SHA256SUMS' "$OUT" &&
+  [ ! -e "$work/vendor/nosums" ] && (cd "$R" && $M --no-print-directory vendor-http DEST="$work/vendor/nosums") > "$OUT" 2>&1;
+  [ $? != 0 ] && [ ! -e "$work/vendor/nosums" ] && ok "vendor-http from an SDK without SHA256SUMS fails" || bad "vendor SDK no manifest"
+cp "$S/SHA256SUMS" "$R/"; echo "/* tampered */" >> "$R/src/ok_web.c"
+! sh "$R/bin/ok-sdk" vendor-http "$R" "$work/vendor/tamper" > "$OUT" 2>&1 && [ ! -e "$work/vendor/tamper" ] &&
+  ok "vendor-http from an SDK refuses files its manifest does not vouch for" || bad "vendor SDK tampered"
+rm -rf "$R"; mkdir -p "$work/notsrc/include/ok" "$work/notsrc/src"; cp "$P/include/ok/http.h" "$work/notsrc/include/ok/"
+cp "$P/src/ok_web.c" "$work/notsrc/src/"; cp "$P/LICENSE" "$work/notsrc/"
+! sh "$P/tools/sdk.sh" vendor-http "$work/notsrc" "$work/vendor/notsrc" > "$OUT" 2>&1 && [ ! -e "$work/vendor/notsrc" ] &&
+  ok "vendor-http rejects a SRC that is neither repo nor SDK" || bad "vendor unknown SRC"
+rm -rf "$work/vendor"
 mv "$P" "$work/moved"   # the original tree is gone: SDK must stand alone
 (cd "$C" && $M --no-print-directory && build/hello) > "$OUT" 2>&1 && grep -q 'http://127.0.0.1' "$OUT" &&
   ok "copied SDK builds and runs hello with only SDK files" || bad "standalone SDK build"

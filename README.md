@@ -1,6 +1,6 @@
 # OkCore
 
-A small C11 core library (`libokcore.a`, version 0.4.2 = `OK_VERSION`) with an
+A small C11 core library (`libokcore.a`, version 0.5.0 = `OK_VERSION`) with an
 embedded web UI toolkit, an asset embedder (`ok-embed`) and a `hello` example
 server. 0.2 adds optional handler worker threads (`workers` 0..16, 64-job queue)
 and bounded large responses (inline ≤ 16 KiB, heap copy ≤ 2 MiB); see
@@ -17,6 +17,13 @@ on every reply ([docs/host.md](docs/host.md#html-isolation-opt-in)).
 0.4.2 (same ABI) lifts `OK_MAX_UPLOAD` from 1 GiB to 1 TiB on 64-bit platforms
 (keeping the 1 GiB upper bound on 32-bit, the opt-in `write_handler` gate and
 the 32 MiB default when `max_upload` is 0).
+0.5.0 (same `ok.h` ABI; additive) adds `ok/http.h`, an embeddable sans-I/O HTTP/1.x
+framework for programs that own their socket and event loop: incremental head
+parsing, GET-only/no-body rules, exact/prefix/reserved routes, safe static files
+through a caller file callback, hardened answer heads and errors with validated
+fields, and WebSocket upgrade heads. No threads, allocation or OS headers;
+`include/ok/http.h` + `src/ok_web.c` can be vendored on their own
+(`make vendor-http DEST=/abs/dir`); see [docs/http.md](docs/http.md).
 
 ## Quick start
 
@@ -29,6 +36,7 @@ make check-plan   # read-only: which test suites would run, and why
 make check        # run only suites affected since their last pass
 make test         # run every suite (alias: make test-full)
 make sdk          # stage a copyable SDK in build/sdk (version = OK_VERSION)
+make vendor-http DEST=/abs/dir  # copy the embeddable HTTP pair (ok/http.h + src/ok_web.c)
 make clean        # remove build/
 ```
 
@@ -42,7 +50,7 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 
 | Path | What |
 | --- | --- |
-| `include/ok/*.h` | public API (`ok/ok.h`, `ok/jobs.h`) |
+| `include/ok/*.h` | public API (`ok/ok.h`, `ok/jobs.h`, `ok/http.h`) |
 | `src/*.c`, `src/*.h` | library sources and private headers |
 | `tools/embed.c` | standalone asset embedder → `build/ok-embed` |
 | `web/ok.css`, `web/ok.js` | web UI toolkit (embedded in `hello`) |
@@ -57,6 +65,7 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 - [docs/build.md](docs/build.md) — build, test selection and SDK details
 - [docs/host.md](docs/host.md) — C host API
 - [docs/web.md](docs/web.md) — web toolkit
+- [docs/http.md](docs/http.md) — embeddable sans-I/O HTTP framework (`ok/http.h`)
 - [docs/jobs.md](docs/jobs.md) — jobs API (`ok/jobs.h`)
 - [docs/live.md](docs/live.md) — live web helpers
 - [docs/compare.md](docs/compare.md) — optional `ok-compare.mjs` tool
