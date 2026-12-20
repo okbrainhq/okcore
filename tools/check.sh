@@ -157,13 +157,21 @@ run_suite() {
           $MAKE --no-print-directory -C build/sdk fetch DEST="$d" || return 1
           # Every public header and web file (jobs.h, live.js, live.css, ...) must
           # arrive byte-identical in the fetched copy.
-          for f in include/ok/*.h web/*; do
+          for f in include/ok/*.h web/* src/ok_web.c; do
             [ -f "$f" ] || continue
             cmp -s "$f" "$d/$f" || { echo "sdk: fetched copy lacks or differs: $f"; return 1; }
           done
           $MAKE --no-print-directory -C "$d" &&
           sh tests/test_hello.sh "$d/build/hello" &&
           $MAKE --no-print-directory -C "$d" verify || return 1
+          # The embeddable HTTP pair, vendored from the fetched SDK, compiles on its own.
+          v="$tmp/vendor"
+          $MAKE --no-print-directory -C "$d" vendor-http DEST="$v" &&
+          sh "$d/bin/ok-sdk" vendor-check "$v" &&
+          cmp -s include/ok/http.h "$v/include/ok/http.h" && cmp -s src/ok_web.c "$v/src/ok_web.c" &&
+          ${CC:-cc} -std=c11 -Wall -Wextra -Wpedantic -Werror -I"$v/include" -c "$v/src/ok_web.c" -o "$tmp/ok_web.o" ||
+            { echo "sdk: vendor-http copy failed"; return 1; }
+          rm -rf "$v" "$tmp/ok_web.o"
           rm -rf "$tmp/copy" ;;
     selftest) sh tests/test_check.sh ;;
   esac

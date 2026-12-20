@@ -23,6 +23,14 @@ need to be a git checkout.
 - `build/assets.h` — `build/ok-embed /index.html=examples/hello/index.html /app.js=examples/hello/app.js /app.css=examples/hello/app.css /ok/ok.css=web/ok.css /ok/ok.js=web/ok.js > build/assets.h`
 - `build/hello` — `examples/hello/*.c` + `assets.h`, linked with `libokcore.a` and libc
 
+`libokcore.a` includes the embeddable HTTP framework (`include/ok/http.h`,
+`src/ok_web.c`, [http.md](http.md)). That pair is also built on its own, the way
+a vendoring project builds it, as the test `build/test_http_vendor` (strict
+`-std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Wmissing-prototypes
+-Wvla -Werror`, no `ok.h`, no `-pthread`, no POSIX feature macros).
+`make vendor-http DEST=/abs/dir` copies the pair with `LICENSE`, `VERSION` and
+`SHA256SUMS` (see [http.md](http.md#getting-the-source)).
+
 Compile flags: `-std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic`,
 plus `CPPFLAGS`, `CFLAGS` (default `-O2`) and `-ffile-prefix-map=<repo>=.` when the
 compiler supports it (keeps absolute paths out of debug info). Source files enable
@@ -58,10 +66,10 @@ Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 
 | Suite | Runs | Inputs (besides `Makefile`, `tools/check.sh`, unknown files) | Environment |
 | --- | --- | --- | --- |
-| `unit` | every `build/test_*` built from `tests/test_*.c` | `src/`, `include/`, `tests/*.c`, `tests/*.h` | build config, OS |
+| `unit` | every `build/test_*` built from `tests/test_*.c` (`test_http_vendor` from the vendored pair only, `-Werror`) | `src/`, `include/`, `tests/*.c`, `tests/*.h` | build config, OS |
 | `web` | `node tests/test_web.mjs`, `node --test tests/test_compare.mjs` and `node --test tests/test_live.mjs` | `web/`, non-C files in `examples/hello/`, `tests/*.mjs`, `tests/*.js`, `tests/web/`, `tools/ok-compare.mjs` | `node --version`, OS |
 | `http` | `sh tests/test_hello.sh build/hello` | `src/`, `include/`, embedded `web/` files (`ok.css`, `ok.js`), `examples/hello/`, `tools/embed.c`, `tests/test_hello.sh` | build config, OS, `curl --version` |
-| `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, check every `include/ok/*.h` and `web/*` arrived byte-identical, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths | as `http` plus all of `web/`, `examples/`, `tools/ok-compare.mjs`, `tools/sdk.sh`, `LICENSE` | as `http` |
+| `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, check every `include/ok/*.h` and `web/*` arrived byte-identical, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths, `vendor-http` the embeddable HTTP pair out of the fetched SDK, `vendor-check` it, compare it with the repo and compile it alone with `-Werror` | as `http` plus all of `web/`, `examples/`, `tools/ok-compare.mjs`, `tools/sdk.sh`, `LICENSE` | as `http` |
 | `selftest` | `sh tests/test_check.sh` | `tests/test_check.sh`, `tools/sdk.sh` | build config, OS |
 
 `env:curl` / `env:node` are the resolved tool path plus its `--version` line, so
@@ -153,7 +161,14 @@ tool edits rerun all, a different `curl` path reruns http+sdk and `CURL` is expo
 `make -i/-n/-t check` and `MAKEFLAGS=i` are refused, a held lock refuses a second run,
 a stale lock is recovered, two concurrent `make test` runs → one runs, one is refused,
 an unrecordable pass is `FAIL`, `make test` runs all, `make run`, the SDK layout
-(including `jobs.h`, `live.js`, `live.css` in `SHA256SUMS`),
+(including `jobs.h`, `http.h`, `src/ok_web.c`, `live.js`, `live.css` in `SHA256SUMS`),
+`vendor-http` (relative `DEST` rejected; from the SDK the copy is identical and
+recorded; `vendor-check` catches a local edit, which a refresh then keeps unless
+`FORCE=1`; unrecorded files are never overwritten; `vendor-check` rejects an
+empty, truncated, duplicated, reordered or malformed manifest, a missing file and
+a hash command that exits non-zero; `vendor-http` writes no manifest when hashing
+fails and refuses an SDK without `SHA256SUMS`, an SDK whose files differ from its
+manifest, and a `SRC` that is neither repo nor SDK),
 `VERSION` from `OK_VERSION` (mismatching override rejected), `make -C build/sdk fetch`
 (relative `DEST` rejected, existing `DEST` untouched; the copy has identical
 `jobs.h`/`live.js`/`live.css`), manifest/tamper detection, an SDK lacking
@@ -167,16 +182,18 @@ old-mtime edits, the `HOST` check, `make clean`, and `make -j8 check`. The fixtu
 `make sdk` builds the library, `ok-embed` and `assets.h`, then stages `build/sdk/`:
 
 ```
-include/ok/*.h  lib/libokcore.a  bin/ok-embed  bin/ok-sdk  bin/ok-compare.mjs
+include/ok/*.h  src/ok_web.c  lib/libokcore.a  bin/ok-embed  bin/ok-sdk  bin/ok-compare.mjs
 web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION  HOST  SHA256SUMS
 ```
 
-For 0.4.2 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `web/ok.css`,
+For 0.5.0 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `include/ok/http.h`,
+`src/ok_web.c` (the embeddable HTTP source, for `vendor-http`), `web/ok.css`,
 `web/ok.js`, `web/live.js` and `web/live.css`. `ok-sdk verify` (and therefore
 `make sdk`'s staging and `fetch` of the source and the copy) also requires these
 core files to be listed in `SHA256SUMS`: `VERSION HOST LICENSE Makefile README.md
-bin/ok-embed bin/ok-sdk lib/libokcore.a include/ok/ok.h include/ok/jobs.h web/ok.css
-web/ok.js web/live.js web/live.css` (reported as `required: <path>`). `live.js`/`live.css`
+bin/ok-embed bin/ok-sdk lib/libokcore.a include/ok/ok.h include/ok/jobs.h
+include/ok/http.h src/ok_web.c web/ok.css web/ok.js web/live.js web/live.css`
+(reported as `required: <path>`). `live.js`/`live.css`
 are shipped for apps to embed themselves; the SDK `hello` embeds only `ok.css`/`ok.js`.
 
 `VERSION` is `OK_VERSION` from `include/ok/ok.h` (the single source of truth);
@@ -205,3 +222,13 @@ files in its manifest to `DEST.partial.<pid>`, verifies the copy and renames it 
 an error, as is a `DEST` inside `SRC`. Any unreadable, missing, modified, unlisted or
 non-regular file fails it and the partial copy is removed.
 `sh bin/ok-sdk verify [DIR]` reports `required:`, `missing:`, `modified:` and `unlisted:` files.
+
+`make vendor-http DEST=/abs/dir` (in the repo or the SDK; `sh bin/ok-sdk vendor-http
+SRC DEST`) copies `include/ok/http.h`, `src/ok_web.c` and `LICENSE` into `DEST` and
+writes `DEST/VERSION` (`OK_HTTP_VERSION`) and `DEST/SHA256SUMS` for those four
+files; other files in `DEST` are untouched. It refuses to overwrite vendored files
+that no longer match `DEST/SHA256SUMS`, or such files without a `SHA256SUMS`, unless
+`FORCE=1`. From an SDK, a missing or non-verifying SDK `SHA256SUMS` is an error
+(never treated as a repo checkout). `sh bin/ok-sdk vendor-check DIR` checks a
+vendored copy: its manifest must list exactly those four files in order with
+well-formed hashes, every file must exist and every hash command must succeed.

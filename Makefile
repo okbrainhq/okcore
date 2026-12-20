@@ -96,6 +96,16 @@ $(B)/hello: $(EX_OBJS) $(B)/libokcore.a $(B)/hello.stamp
 $(B)/test_%: tests/test_%.c $(B)/libokcore.a $(B)/src.stamp $(B)/tests.stamp $(B)/config.stamp
 	$(CC) $(ALL_CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) -o $@ $< $(B)/libokcore.a $(LDLIBS)
 
+# The embeddable HTTP pair built as a vendoring project builds it (docs/http.md):
+# only include/ok/http.h + src/ok_web.c, strict warnings as errors, no ok.h, no
+# libokcore.a, no -pthread, no POSIX feature macros. Overrides the rule above.
+VENDOR_CFLAGS = -std=c11 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes \
+                -Wmissing-prototypes -Wvla -Werror
+$(B)/test_http_vendor: tests/test_http_vendor.c tests/test_http_embed.c src/ok_web.c include/ok/http.h \
+                       $(B)/src.stamp $(B)/tests.stamp $(B)/config.stamp
+	$(CC) $(VENDOR_CFLAGS) $(PREFIX_MAP) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) \
+	  -o $@ tests/test_http_vendor.c src/ok_web.c $(LDLIBS)
+
 tests: $(TEST_BINS)
 
 run: $(B)/hello
@@ -113,6 +123,11 @@ test test-full:
 sdk: $(B)/libokcore.a $(B)/ok-embed $(B)/assets.h
 	@sh tools/sdk.sh stage $(B)/sdk $(VERSION)
 
+# Copy the embeddable HTTP pair (+ LICENSE, VERSION, SHA256SUMS) into DEST.
+vendor-http:
+	@case $(call sq,$(DEST)) in /*) ;; *) echo "usage: make vendor-http DEST=/absolute/dir" >&2; exit 2;; esac
+	@sh tools/sdk.sh vendor-http . $(call sq,$(DEST))
+
 clean:
 	rm -rf $(B)
 
@@ -124,11 +139,12 @@ help:
 	@echo 'make check      run only suites whose inputs changed since last pass'
 	@echo 'make test       run all suites unconditionally (alias: test-full)'
 	@echo 'make sdk        stage build/sdk (version $(VERSION) = OK_VERSION in include/ok/ok.h)'
+	@echo 'make vendor-http DEST=/abs/dir  copy ok/http.h + src/ok_web.c + LICENSE (docs/http.md)'
 	@echo 'make clean      remove build/'
 
 -include $(wildcard $(B)/*.d $(B)/obj/*/*.d)
 
 FORCE:
-.PHONY: all tests run check-plan check test test-full sdk clean help FORCE
+.PHONY: all tests run check-plan check test test-full sdk vendor-http clean help FORCE
 .SUFFIXES:
 .DELETE_ON_ERROR:
