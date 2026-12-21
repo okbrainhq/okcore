@@ -3,9 +3,10 @@
  * upstream (e.g. a Next.js server on 127.0.0.1).
  *
  * Separate from the local-only host in ok/ok.h (unchanged) and from the
- * sans-I/O framework in ok/http.h. Self-contained: this header plus
- * src/ok_front.c need only C11, POSIX.1-2008 and pthreads (compile and link
- * with -pthread); no other OkCore source and no third-party code.
+ * sans-I/O framework in ok/http.h. Self-contained: this header,
+ * src/ok_front.c and the private header-only parser src/ok_http_head.h need
+ * only C11, POSIX.1-2008 and pthreads (compile and link ok_front.c with
+ * -pthread); no other OkCore .c source and no third-party code.
  *
  * Deployment: plain HTTP/1.1 only. Public TLS, HTTP/2 and HTTP/3 are
  * terminated by a reverse proxy or load balancer in front; ok_front never

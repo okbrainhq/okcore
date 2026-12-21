@@ -11,10 +11,10 @@ by it.
 
 | | |
 | --- | --- |
-| Files | `include/ok/front.h`, `src/ok_front.c` (in `libokcore.a`; self-contained) |
+| Files | `include/ok/front.h`, `src/ok_front.c`, `src/ok_http_head.h` (private request-head parser header; in `libokcore.a`, compiled as one `.c` file) |
 | Needs | C11, POSIX.1-2008, POSIX threads (`-pthread`), `MSG_NOSIGNAL` or `SO_NOSIGPIPE`; Linux and macOS |
 | Contract revision | `OK_FRONT_API` = 1 |
-| Tests | `tests/test_front.c` (loopback only), `tests/test_front_vendor.c` (the pair built alone, `-Werror`) |
+| Tests | `tests/test_front.c` (loopback only), `tests/test_front_vendor.c` (`src/ok_front.c` built alone with `ok_http_head.h`, `-Werror`), `tests/test_http_head.c` (shared request-head parser and preserved differences) |
 
 ## Deployment
 
@@ -308,10 +308,12 @@ wait itself (poll `ok_front_req_cancelled`).
 
 ## Vendoring
 
-`include/ok/front.h` and `src/ok_front.c` need no other OkCore file: copy the
-two (with `LICENSE`) and compile `ok_front.c` with `-std=c11 -pthread`; no
+`include/ok/front.h`, `src/ok_front.c` and the private header-only request-head
+parser `src/ok_http_head.h` (shared with `src/ok_http.c` and `src/ok_web.c`)
+need no other OkCore file: copy them (with `LICENSE`, keeping `ok_http_head.h`
+beside `ok_front.c`) and compile `ok_front.c` with `-std=c11 -pthread`; no
 feature-test macro is needed on the command line. `build/test_front_vendor`
-builds exactly that pair with `-Wall -Wextra -Wpedantic -Wshadow
+builds `src/ok_front.c` alone that way with `-Wall -Wextra -Wpedantic -Wshadow
 -Wstrict-prototypes -Wmissing-prototypes -Wvla -Werror`.
 
 ## Tests

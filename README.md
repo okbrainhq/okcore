@@ -22,7 +22,8 @@ framework for programs that own their socket and event loop: incremental head
 parsing, GET-only/no-body rules, exact/prefix/reserved routes, safe static files
 through a caller file callback, hardened answer heads and errors with validated
 fields, and WebSocket upgrade heads. No threads, allocation or OS headers;
-`include/ok/http.h` + `src/ok_web.c` can be vendored on their own
+`include/ok/http.h` + `src/ok_web.c` (with its private request-head parser
+header `src/ok_http_head.h`) can be vendored on their own
 (`make vendor-http DEST=/abs/dir`); see [docs/http.md](docs/http.md).
 0.6.0 (same `ok.h` and `ok/http.h` API; additive) adds `ok/front.h`, a separate
 bounded HTTP/1.1 server for the request path of a production web app behind a
@@ -31,7 +32,8 @@ parsing and framing, bounded bodies, complete/file/streamed responses,
 `Set-Cookie`, graceful stop, and a streaming relay (bodies and SSE, both
 framings, backpressure, cancellation, header stripping and injection, never
 replayed) to one loopback upstream. The local-only host is unchanged.
-`include/ok/front.h` + `src/ok_front.c` are self-contained; see
+`include/ok/front.h` + `src/ok_front.c` (with `src/ok_http_head.h`) are
+self-contained; see
 [docs/front.md](docs/front.md).
 
 ## Quick start
@@ -45,7 +47,7 @@ make check-plan   # read-only: which test suites would run, and why
 make check        # run only suites affected since their last pass
 make test         # run every suite (alias: make test-full)
 make sdk          # stage a copyable SDK in build/sdk (version = OK_VERSION)
-make vendor-http DEST=/abs/dir  # copy the embeddable HTTP pair (ok/http.h + src/ok_web.c)
+make vendor-http DEST=/abs/dir  # copy ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE
 make clean        # remove build/
 ```
 
