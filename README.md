@@ -1,6 +1,6 @@
 # OkCore
 
-A small C11 core library (`libokcore.a`, version 0.5.0 = `OK_VERSION`) with an
+A small C11 core library (`libokcore.a`, version 0.6.0 = `OK_VERSION`) with an
 embedded web UI toolkit, an asset embedder (`ok-embed`) and a `hello` example
 server. 0.2 adds optional handler worker threads (`workers` 0..16, 64-job queue)
 and bounded large responses (inline ≤ 16 KiB, heap copy ≤ 2 MiB); see
@@ -24,6 +24,15 @@ through a caller file callback, hardened answer heads and errors with validated
 fields, and WebSocket upgrade heads. No threads, allocation or OS headers;
 `include/ok/http.h` + `src/ok_web.c` can be vendored on their own
 (`make vendor-http DEST=/abs/dir`); see [docs/http.md](docs/http.md).
+0.6.0 (same `ok.h` and `ok/http.h` API; additive) adds `ok/front.h`, a separate
+bounded HTTP/1.1 server for the request path of a production web app behind a
+TLS-terminating proxy: blocking handlers on a fixed worker pool, strict request
+parsing and framing, bounded bodies, complete/file/streamed responses,
+`Set-Cookie`, graceful stop, and a streaming relay (bodies and SSE, both
+framings, backpressure, cancellation, header stripping and injection, never
+replayed) to one loopback upstream. The local-only host is unchanged.
+`include/ok/front.h` + `src/ok_front.c` are self-contained; see
+[docs/front.md](docs/front.md).
 
 ## Quick start
 
@@ -50,7 +59,7 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 
 | Path | What |
 | --- | --- |
-| `include/ok/*.h` | public API (`ok/ok.h`, `ok/jobs.h`, `ok/http.h`) |
+| `include/ok/*.h` | public API (`ok/ok.h`, `ok/jobs.h`, `ok/http.h`, `ok/front.h`) |
 | `src/*.c`, `src/*.h` | library sources and private headers |
 | `tools/embed.c` | standalone asset embedder → `build/ok-embed` |
 | `web/ok.css`, `web/ok.js` | web UI toolkit (embedded in `hello`) |
@@ -66,6 +75,7 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 - [docs/host.md](docs/host.md) — C host API
 - [docs/web.md](docs/web.md) — web toolkit
 - [docs/http.md](docs/http.md) — embeddable sans-I/O HTTP framework (`ok/http.h`)
+- [docs/front.md](docs/front.md) — production HTTP/1.1 front and loopback relay (`ok/front.h`)
 - [docs/jobs.md](docs/jobs.md) — jobs API (`ok/jobs.h`)
 - [docs/live.md](docs/live.md) — live web helpers
 - [docs/compare.md](docs/compare.md) — optional `ok-compare.mjs` tool

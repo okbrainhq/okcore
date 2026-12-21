@@ -1,4 +1,4 @@
-# OkCore host (v0.5.0)
+# OkCore host (v0.6.0)
 
 OkCore is a small C11/POSIX static library (`libokcore.a`, public header
 `<ok/ok.h>`) that lets a C program serve a local web UI: a table of
@@ -64,7 +64,7 @@ int main(void) {
 
 | Function | Notes |
 |---|---|
-| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.5.0"` |
+| `ok_version()`, `OK_VERSION`, `OK_VERSION_MAJOR/MINOR/PATCH` | `"0.6.0"` |
 | `ok_app_open(cfg)` | Validates config, binds `127.0.0.1:cfg->port` (a [service listener](#service-listener-opt-in) may bind `cfg->bind_ipv4` instead). NULL + `errno` (`EINVAL`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ENOMEM`, …). |
 | `ok_app_port(app)` | Bound port. |
 | `ok_app_set_service_keepalive(app, enable)` | Opt-in bounded HTTP/1.1 connection reuse for service listeners (`#define OK_HAS_SERVICE_KEEPALIVE 1`, default off); call before `ok_app_run`. `0`, or `-1` + `EINVAL`/`EBUSY`. |
@@ -801,11 +801,11 @@ ok_embedded_assets[]` and `OK_EMBEDDED_ASSET_COUNT`:
 
 * The first stdout line is exactly `http://127.0.0.1:PORT/`, flushed. Nothing else
   goes to stdout. On bind failure it prints a message to stderr and exits 1.
-* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.5.0"}`.
+* `GET /api/hello?name=…` returns `{"message":"Hello, NAME!","version":"0.6.0"}`.
   `name` is form-decoded and must be valid UTF-8 of at most 80 bytes. If it is missing
   or empty, NAME is `World`. Too long → `400 {"error":"name too long"}`. Bad escape,
   invalid UTF-8, NUL or a duplicate `name` → `400 {"error":"invalid name"}`.
-* `GET /api/status` returns `{"ok":true,"version":"0.5.0"}`.
+* `GET /api/status` returns `{"ok":true,"version":"0.6.0"}`.
 * Embedded assets are served at `/` (`/index.html`), `/app.js`, `/app.css`, `/ok/ok.css`
   and `/ok/ok.js`.
 * SIGINT/SIGTERM → graceful stop, exit 0.

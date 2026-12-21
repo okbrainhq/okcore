@@ -106,6 +106,14 @@ $(B)/test_http_vendor: tests/test_http_vendor.c tests/test_http_embed.c src/ok_w
 	$(CC) $(VENDOR_CFLAGS) $(PREFIX_MAP) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) \
 	  -o $@ tests/test_http_vendor.c src/ok_web.c $(LDLIBS)
 
+# The front pair built as a vendoring project builds it (docs/front.md): only
+# include/ok/front.h + src/ok_front.c, the same strict warnings as errors,
+# -pthread, no libokcore.a, no feature-test macros on the command line.
+$(B)/test_front_vendor: tests/test_front_vendor.c src/ok_front.c include/ok/front.h \
+                        $(B)/src.stamp $(B)/tests.stamp $(B)/config.stamp
+	$(CC) $(VENDOR_CFLAGS) -pthread $(PREFIX_MAP) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -MT $@ -MF $@.d $(LDFLAGS) \
+	  -o $@ tests/test_front_vendor.c src/ok_front.c $(LDLIBS)
+
 tests: $(TEST_BINS)
 
 run: $(B)/hello
