@@ -263,7 +263,10 @@ Own event loop? \`include/ok/http.h\` + \`src/ok_web.c\` are a self-contained
 sans-I/O HTTP framework (C11, no OS headers, no threads): compile ok_web.c into
 your program, or copy the pair with \`make vendor-http DEST=/abs/dir\`.
 
-Layout: include/ok/*.h (ok.h, jobs.h, http.h), src/ok_web.c, lib/libokcore.a, bin/ok-embed, bin/ok-sdk,
+Production HTTP/1.1 front with a loopback relay? \`include/ok/front.h\` (in
+lib/libokcore.a, link with -pthread); see docs/front.md in the OkCore repository.
+
+Layout: include/ok/*.h (ok.h, jobs.h, http.h, front.h), src/ok_web.c, lib/libokcore.a, bin/ok-embed, bin/ok-sdk,
 bin/ok-compare.mjs, web/ (ok.css, ok.js; opt-in live.js, live.css), examples/hello/,
 Makefile, LICENSE, VERSION, HOST, SHA256SUMS.
 EOF

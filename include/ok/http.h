@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define OK_HTTP_VERSION "0.5.0"     /* equals OK_VERSION of the OkCore release */
+#define OK_HTTP_VERSION "0.6.0"     /* equals OK_VERSION of the OkCore release */
 #define OK_HTTP_MAX_HEAD 8192       /* request line + headers + empty line -> 431 */
 #define OK_HTTP_MAX_HEADERS 64      /* header lines -> 431 */
 #define OK_HTTP_MAX_RESPONSE_HEAD 4096 /* a response head that does not fit is refused */

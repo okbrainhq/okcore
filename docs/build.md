@@ -31,6 +31,12 @@ a vendoring project builds it, as the test `build/test_http_vendor` (strict
 `make vendor-http DEST=/abs/dir` copies the pair with `LICENSE`, `VERSION` and
 `SHA256SUMS` (see [http.md](http.md#getting-the-source)).
 
+`libokcore.a` also includes the production front (`include/ok/front.h`,
+`src/ok_front.c`, [front.md](front.md)). That pair needs no other OkCore source
+and is built on its own as the test `build/test_front_vendor` (the same strict
+flags plus `-pthread`, no `libokcore.a`, no feature-test macros on the command
+line).
+
 Compile flags: `-std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic`,
 plus `CPPFLAGS`, `CFLAGS` (default `-O2`) and `-ffile-prefix-map=<repo>=.` when the
 compiler supports it (keeps absolute paths out of debug info). Source files enable
@@ -66,7 +72,7 @@ Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 
 | Suite | Runs | Inputs (besides `Makefile`, `tools/check.sh`, unknown files) | Environment |
 | --- | --- | --- | --- |
-| `unit` | every `build/test_*` built from `tests/test_*.c` (`test_http_vendor` from the vendored pair only, `-Werror`) | `src/`, `include/`, `tests/*.c`, `tests/*.h` | build config, OS |
+| `unit` | every `build/test_*` built from `tests/test_*.c` (`test_http_vendor` and `test_front_vendor` from their vendored pairs only, `-Werror`; `test_front` runs the front against a scripted upstream on loopback) | `src/`, `include/`, `tests/*.c`, `tests/*.h` | build config, OS |
 | `web` | `node tests/test_web.mjs`, `node --test tests/test_compare.mjs` and `node --test tests/test_live.mjs` | `web/`, non-C files in `examples/hello/`, `tests/*.mjs`, `tests/*.js`, `tests/web/`, `tools/ok-compare.mjs` | `node --version`, OS |
 | `http` | `sh tests/test_hello.sh build/hello` | `src/`, `include/`, embedded `web/` files (`ok.css`, `ok.js`), `examples/hello/`, `tools/embed.c`, `tests/test_hello.sh` | build config, OS, `curl --version` |
 | `sdk` | `make sdk`, offline-fetch the SDK to a temp dir outside the repo, check every `include/ok/*.h` and `web/*` arrived byte-identical, build it there with only SDK files, run `tests/test_hello.sh` on that binary, verify manifest, reject absolute repo paths, `vendor-http` the embeddable HTTP pair out of the fetched SDK, `vendor-check` it, compare it with the repo and compile it alone with `-Werror` | as `http` plus all of `web/`, `examples/`, `tools/ok-compare.mjs`, `tools/sdk.sh`, `LICENSE` | as `http` |
@@ -186,7 +192,8 @@ include/ok/*.h  src/ok_web.c  lib/libokcore.a  bin/ok-embed  bin/ok-sdk  bin/ok-
 web/*  examples/hello/*  Makefile  README.md  LICENSE  VERSION  HOST  SHA256SUMS
 ```
 
-For 0.5.0 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `include/ok/http.h`,
+For 0.6.0 that includes `include/ok/ok.h`, `include/ok/jobs.h`, `include/ok/http.h`,
+`include/ok/front.h` (the front is in `lib/libokcore.a`),
 `src/ok_web.c` (the embeddable HTTP source, for `vendor-http`), `web/ok.css`,
 `web/ok.js`, `web/live.js` and `web/live.css`. `ok-sdk verify` (and therefore
 `make sdk`'s staging and `fetch` of the source and the copy) also requires these

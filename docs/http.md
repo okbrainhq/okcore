@@ -18,7 +18,7 @@ loop over.
 | Needs | a C11 compiler; `<stdbool.h> <stddef.h> <stdint.h> <string.h>` only |
 | Does not | include OS headers, allocate, start threads, keep global state, read clocks |
 | Prefix | `ok_http_*`, `OK_HTTP_*` (no clash with `ok.h`) |
-| Version | `OK_HTTP_VERSION` = `OK_VERSION` of the release (`"0.5.0"`) |
+| Version | `OK_HTTP_VERSION` = `OK_VERSION` of the release (`"0.6.0"`; the API is unchanged since 0.5.0) |
 | License | MIT (`LICENSE`), keep it next to vendored copies |
 
 Every function is reentrant; there is no shared state, so separate
@@ -47,7 +47,7 @@ sh /abs/okcore-sdk/bin/ok-sdk vendor-check /abs/path/to/yourapp/third_party/okco
 DEST/include/ok/http.h
 DEST/src/ok_web.c
 DEST/LICENSE
-DEST/VERSION        # OK_HTTP_VERSION, e.g. 0.5.0
+DEST/VERSION        # OK_HTTP_VERSION, e.g. 0.6.0
 DEST/SHA256SUMS     # "hash  path" for the four files above (sha256sum -c compatible)
 ```
 
