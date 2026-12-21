@@ -36,6 +36,7 @@
 #endif
 
 #include "ok/front.h"
+#include "ok_http_head.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -215,7 +216,7 @@ static long long now_ms(void)
 #define POLL_FIN 0
 #endif
 
-static int lower(int ch) { return ch >= 'A' && ch <= 'Z' ? ch + 32 : ch; }
+static int lower(int ch) { return (int)ok_hhead_lower((unsigned char)ch); }
 
 static int ieq(const char *a, const char *b)
 {
@@ -227,10 +228,7 @@ static int ieq(const char *a, const char *b)
 /* a[0..n) equals the NUL-terminated b, ASCII case-insensitive. */
 static int ieqn(const char *a, size_t n, const char *b)
 {
-    size_t i;
-    for (i = 0; i < n; i++)
-        if (!b[i] || lower((unsigned char)a[i]) != lower((unsigned char)b[i])) return 0;
-    return b[n] == '\0';
+    return ok_hhead_ieqn(a, n, b);
 }
 
 /* pat: a header name, or a prefix when it ends in '*'. */
@@ -280,51 +278,23 @@ static int flist_match(const char *const *list, const char *name)
     return 0;
 }
 
-static int is_tchar(unsigned char ch)
-{
-    if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) return 1;
-    switch (ch) {
-    case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
-    case '-': case '.': case '^': case '_': case '`': case '|': case '~':
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static int token_ok(const char *s, size_t n)
-{
-    size_t i;
-    if (!n) return 0;
-    for (i = 0; i < n; i++)
-        if (!is_tchar((unsigned char)s[i])) return 0;
-    return 1;
-}
+static int token_ok(const char *s, size_t n) { return ok_hhead_is_token(s, n); }
 
 /* Field value bytes: HTAB, SP, visible ASCII and (unless ascii_only) obs-text. */
 static int value_ok(const char *s, size_t n, int ascii_only)
 {
-    size_t i;
-    for (i = 0; i < n; i++) {
-        unsigned char ch = (unsigned char)s[i];
-        if (ch == '\t' || (ch >= 0x20 && ch < 0x7F) || (ch >= 0x80 && !ascii_only)) continue;
-        return 0;
-    }
-    return 1;
+    return ok_hhead_value_ok(s, n, ascii_only);
 }
 
 /* Visible ASCII only (no SP): request targets, Location. */
-static int visible_ok(const char *s, size_t n)
-{
-    size_t i;
-    for (i = 0; i < n; i++)
-        if ((unsigned char)s[i] <= 0x20 || (unsigned char)s[i] >= 0x7F) return 0;
-    return 1;
-}
+static int visible_ok(const char *s, size_t n) { return ok_hhead_visible_ok(s, n); }
 
 static int target_ok(const char *s, size_t n)
 {
-    return n && s[0] == '/' && visible_ok(s, n) && !memchr(s, '#', n);
+    ok_hhead_slice tgt;
+    tgt.p = s;
+    tgt.len = n;
+    return ok_hhead_target_ok(tgt, OK_HHEAD_NO_FRAGMENT);
 }
 
 static int host_ok(const char *s)
@@ -784,58 +754,30 @@ static long body_read(ok_front_req *r, char *buf, size_t cap)
 
 /* ---- request head ------------------------------------------------------------ */
 
-/* The CR of the CRLF ending the line that starts at p, or NULL. */
-static char *line_end(char *p, char *end)
+/* Pulls validated "name: value" lines from hp into h[0..max), NUL-terminating
+ * each name and trimmed value in place inside `base`. Returns the number of
+ * headers, -1 if malformed or trailing bytes remain, -2 if more than `max`. */
+static int parse_fields_from(ok_hhead_parser *hp, char *base, hdr *h, unsigned max)
 {
-    char *nl = memchr(p, '\n', (size_t)(end - p));
-    if (!nl || nl == p || nl[-1] != '\r') return NULL;
-    return nl - 1;
-}
-
-/* Splits "name: value" lines in place until the empty line. Returns the
- * number of headers, -1 if malformed, -2 if more than `max`. *pp moves past
- * the empty line. */
-static int parse_fields(char **pp, char *end, hdr *h, unsigned max)
-{
-    char *p = *pp;
+    ok_hhead_field hf;
     unsigned n = 0;
-    for (;;) {
-        char *le, *colon, *v, *ve;
-        if (p >= end || !(le = line_end(p, end))) return -1;
-        if (le == p) {
-            *pp = p + 2;
-            return (int)n;
-        }
+    int rc;
+    while ((rc = ok_hhead_next_header(hp, &hf)) == OK_HHEAD_HEADER) {
+        char *name, *colon, *val, *ve;
         if (n == max) return -2;
-        colon = memchr(p, ':', (size_t)(le - p));
-        /* Also refuses folded lines and whitespace before the colon. */
-        if (!colon || !token_ok(p, (size_t)(colon - p))) return -1;
-        v = colon + 1;
-        ve = le;
-        while (v < ve && (*v == ' ' || *v == '\t')) v++;
-        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-        if (!value_ok(v, (size_t)(ve - v), 0)) return -1;
+        name = base + (size_t)(hf.name.p - base);
+        colon = base + (size_t)(hf.colon - base);
+        val = base + (size_t)(hf.value.p - base);
+        ve = val + hf.value.len;
         *colon = '\0';
         *ve = '\0';
-        h[n].name = p;
-        h[n].value = v;
+        h[n].name = name;
+        h[n].value = val;
         n++;
-        p = le + 2;
     }
-}
-
-/* 1..18 decimal digits (so the value fits in int64_t). */
-static int parse_length(const char *s, uint64_t *out)
-{
-    size_t n = strlen(s), i;
-    uint64_t v = 0;
-    if (!n || n > 18) return -1;
-    for (i = 0; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return -1;
-        v = v * 10 + (uint64_t)(s[i] - '0');
-    }
-    *out = v;
-    return 0;
+    if (rc == OK_HHEAD_TOO_MANY) return -2;
+    if (rc != OK_HHEAD_DONE || hp->cur != hp->buf_end) return -1;
+    return (int)n;
 }
 
 /* Parses and checks the head in b[0..n) in place. 0, or the HTTP status to
@@ -843,48 +785,43 @@ static int parse_length(const char *s, uint64_t *out)
 static int parse_head(ok_front_req *r, char *b, size_t n)
 {
     ok_front *f = r->f;
-    char *end = b + n, *p = b, *le, *sp1, *sp2, *q;
-    const char *host = NULL, *cl = NULL, *te = NULL, *expect = NULL;
+    ok_hhead_policy policy;
+    ok_hhead_parser hp;
+    ok_hhead_req_line rl;
+    const char *host = NULL, *te = NULL, *expect = NULL;
+    ok_hhead_slice cl = { NULL, 0 };
     unsigned n_host = 0, n_cl = 0, n_te = 0, n_expect = 0, i;
-    size_t tl, pl;
-    int close = 0, nh;
+    int close = 0, st, nh;
 
-    le = line_end(p, end);
-    if (!le) return 400;
-    sp1 = memchr(p, ' ', (size_t)(le - p));
-    if (!sp1 || sp1 - p > 32 || !token_ok(p, (size_t)(sp1 - p))) return 400;
-    sp2 = memchr(sp1 + 1, ' ', (size_t)(le - sp1 - 1));
-    if (!sp2) return 400;
-    tl = (size_t)(sp2 - sp1 - 1);
-    if (tl > f->cfg.max_target) return 414;
-    q = sp2 + 1;
-    if (le - q != 8 || memcmp(q, "HTTP/", 5) || q[5] < '0' || q[5] > '9' || q[6] != '.' ||
-        q[7] < '0' || q[7] > '9')
-        return 400;
-    if (q[5] != '1' || q[7] > '1') return 505; /* HTTP/1.0 and HTTP/1.1 only */
-    r->minor = (unsigned)(q[7] - '0');
-    if (!target_ok(sp1 + 1, tl)) return 400;
-    *sp1 = '\0';
-    *sp2 = '\0';
-    r->method = p;
-    r->target = sp1 + 1;
-    q = memchr(r->target, '?', tl);
-    pl = q ? (size_t)(q - r->target) : tl;
-    memcpy(r->w->tpath, r->target, pl);
-    r->w->tpath[pl] = '\0';
+    policy.max_method = 32;
+    policy.max_target = f->cfg.max_target;
+    policy.max_headers = OK_FRONT_MAX_HEADERS;
+    policy.version_mode = OK_HHEAD_VER_10_11;
+    policy.limit_mode = OK_HHEAD_LIMIT_BEFORE_SYNTAX;
+    policy.flags = OK_HHEAD_NO_FRAGMENT | OK_HHEAD_VERSION_BEFORE_TARGET;
+
+    st = ok_hhead_begin(&hp, b, n, &policy, &rl);
+    if (st) return st;
+
+    r->minor = rl.minor;
+    r->method = b + (size_t)(rl.method.p - b);
+    r->method[rl.method.len] = '\0';
+    r->target = b + (size_t)(rl.target.p - b);
+    r->target[rl.target.len] = '\0';
+    memcpy(r->w->tpath, rl.path.p, rl.path.len);
+    r->w->tpath[rl.path.len] = '\0';
     r->path = r->w->tpath;
-    r->query = q ? q + 1 : "";
+    r->query = rl.has_query ? (b + (size_t)(rl.query.p - b)) : "";
 
-    p = le + 2;
-    nh = parse_fields(&p, end, r->headers, OK_FRONT_MAX_HEADERS);
+    nh = parse_fields_from(&hp, b, r->headers, OK_FRONT_MAX_HEADERS);
     if (nh == -2) return 431;
-    if (nh < 0 || p != end) return 400;
+    if (nh < 0) return 400;
     r->n_headers = (unsigned)nh;
 
     for (i = 0; i < r->n_headers; i++) {
         const char *nm = r->headers[i].name, *val = r->headers[i].value;
         if (ieq(nm, "host")) n_host++, host = val;
-        else if (ieq(nm, "content-length")) n_cl++, cl = val;
+        else if (ieq(nm, "content-length")) n_cl++, cl.p = val, cl.len = strlen(val);
         else if (ieq(nm, "transfer-encoding")) n_te++, te = val;
         else if (ieq(nm, "expect")) n_expect++, expect = val;
         else if (ieq(nm, "connection") && list_has_token(val, "close")) close = 1;
@@ -905,8 +842,8 @@ static int parse_head(ok_front_req *r, char *b, size_t n)
         r->body_mode = B_CHUNKED;
         r->length = -1;
     } else if (n_cl) {
-        uint64_t v;
-        if (n_cl > 1 || parse_length(cl, &v) < 0) return 400;
+        uint64_t v = 0;
+        if (n_cl > 1 || ok_hhead_parse_content_length(cl, OK_HHEAD_CL_I64_DIGITS, &v) < 0) return 400;
         r->has_cl = 1;
         r->length = (int64_t)v;
         if (v > f->cfg.max_body) return 413;
@@ -1556,38 +1493,41 @@ static size_t head_end(const char *b, size_t n, size_t *scanned)
 /* Parses one upstream response head in place. 0 or -1. */
 static int up_parse(worker *w, char *b, size_t n, uphead *u)
 {
-    char *end = b + n, *p = b, *le;
-    const char *cl = NULL, *te = NULL;
+    const char *end = b + n, *le;
+    const char *te = NULL;
+    ok_hhead_slice cl = { NULL, 0 };
+    ok_hhead_parser hp;
     unsigned n_cl = 0, n_te = 0, i;
     int nh;
     memset(u, 0, sizeof *u);
-    le = line_end(p, end);
-    if (!le || le - p < 12 || memcmp(p, "HTTP/1.", 7) || p[7] < '0' || p[7] > '9' || p[8] != ' ')
+    le = ok_hhead_line_end(b, end);
+    if (!le || le - b < 12 || memcmp(b, "HTTP/1.", 7) || b[7] < '0' || b[7] > '9' || b[8] != ' ')
         return -1;
     for (i = 9; i < 12; i++) {
-        if (p[i] < '0' || p[i] > '9') return -1;
-        u->status = u->status * 10 + (p[i] - '0');
+        if (b[i] < '0' || b[i] > '9') return -1;
+        u->status = u->status * 10 + (b[i] - '0');
     }
-    if (le - p > 12) {
-        if (p[12] != ' ' || !value_ok(p + 13, (size_t)(le - p - 13), 0)) return -1;
-        u->reason = p + 13;
+    if (le - b > 12) {
+        if (b[12] != ' ' || !value_ok(b + 13, (size_t)(le - b - 13), 0)) return -1;
+        u->reason = b + 13;
     } else {
         u->reason = "";
     }
-    *le = '\0';
-    p = le + 2;
-    nh = parse_fields(&p, end, w->uh, UP_MAX_HEADERS);
-    if (nh < 0 || p != end) return -1;
+    b[le - b] = '\0';
+    ok_hhead_init_headers(&hp, le + 2, (size_t)(end - (le + 2)), UP_MAX_HEADERS,
+                          OK_HHEAD_LIMIT_BEFORE_SYNTAX);
+    nh = parse_fields_from(&hp, b, w->uh, UP_MAX_HEADERS);
+    if (nh < 0) return -1;
     u->n = (unsigned)nh;
     for (i = 0; i < u->n; i++) {
-        if (ieq(w->uh[i].name, "content-length")) n_cl++, cl = w->uh[i].value;
+        if (ieq(w->uh[i].name, "content-length")) n_cl++, cl.p = w->uh[i].value, cl.len = strlen(w->uh[i].value);
         else if (ieq(w->uh[i].name, "transfer-encoding")) n_te++, te = w->uh[i].value;
     }
     if (n_te) {
         if (n_te > 1 || n_cl || !ieq(te, "chunked")) return -1;
         u->chunked = 1;
     } else if (n_cl) {
-        if (n_cl > 1 || parse_length(cl, &u->length) < 0) return -1;
+        if (n_cl > 1 || ok_hhead_parse_content_length(cl, OK_HHEAD_CL_I64_DIGITS, &u->length) < 0) return -1;
         u->has_len = 1;
     }
     return 0;

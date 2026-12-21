@@ -1,17 +1,12 @@
 /* Strict HTTP/1.1 request-head parsing and response-head serialization. */
 #include "ok_internal.h"
+#include "ok_http_head.h"
 
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
-static int is_tchar(int c)
-{
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c != 0 && strchr("!#$%&'*+-.^_`|~", c) != NULL);
-}
-
-static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int lower(int c) { return (int)ok_hhead_lower((unsigned char)c); }
 
 int ok__ieq(const char *a, const char *b)
 {
@@ -50,7 +45,7 @@ int ok__is_write_method(const char *m)
 
 static int is_digit(int c) { return c >= '0' && c <= '9'; }
 static int is_hex(int c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
-static int is_alnum(int c) { return is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static int is_alnum(int c) { return ok_hhead_is_alnum((unsigned char)c); }
 
 /* Service listener authority syntax (the handler checks the value):
  * ( "[" 2*(HEXDIG / ":" / ".") "]" / 1*(ALPHA / DIGIT / "-" / "." / "_" / "~") )
@@ -105,7 +100,7 @@ static int connection_keepalive_ok(const char *v)
         while (*p == ' ' || *p == '\t') p++;
         tok = p;
         while (*p && *p != ',' && *p != ' ' && *p != '\t') {
-            if (!is_tchar((unsigned char)*p)) return 0;
+            if (!ok_hhead_is_tchar((unsigned char)*p)) return 0;
             p++;
         }
         len = (size_t)(p - tok);
@@ -118,20 +113,6 @@ static int connection_keepalive_ok(const char *v)
     }
 }
 
-/* Content-Length = 1*DIGIT; at most 19 digits so it cannot overflow. */
-static int parse_length(const char *v, unsigned long long *out)
-{
-    unsigned long long n = 0;
-    size_t i;
-    for (i = 0; v[i]; i++) {
-        if (v[i] < '0' || v[i] > '9' || i >= 19) return -1;
-        n = n * 10 + (unsigned)(v[i] - '0');
-    }
-    if (i == 0) return -1;
-    *out = n;
-    return 0;
-}
-
 int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
 {
     return ok__parse_request_ex(buf, len, port, 0, req);
@@ -139,72 +120,64 @@ int ok__parse_request(char *buf, size_t len, unsigned port, ok_request *req)
 
 int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_request *req)
 {
-    char *p = buf, *end = buf + len, *sp, *target, *line;
+    static const ok_hhead_policy policy = {
+        0,
+        OK_MAX_TARGET,
+        OK_MAX_HEADERS,
+        OK_HHEAD_VER_11_ONLY,
+        OK_HHEAD_LIMIT_AFTER_NAME,
+        OK_HHEAD_NO_FRAGMENT | OK_HHEAD_PRESCAN_CRLF_NUL,
+    };
+    ok_hhead_parser hp;
+    ok_hhead_req_line rl;
+    ok_hhead_field hf;
+    char *method, *target;
+    const char *headers_start;
     char portstr[8];
-    const char *host = NULL, *origin = NULL, *te = NULL, *cl = NULL, *expect = NULL, *fetch_site = NULL;
-    int nhost = 0, norigin = 0, nheaders = 0, nte = 0, ncl = 0, nexpect = 0, nsite = 0, body_ok;
+    const char *host = NULL, *origin = NULL, *te = NULL, *expect = NULL, *fetch_site = NULL;
+    ok_hhead_slice cl = { NULL, 0 };
+    int nhost = 0, norigin = 0, nte = 0, ncl = 0, nexpect = 0, nsite = 0, body_ok;
     int writes = flags & OK_PARSE_WRITES, service = writes && (flags & OK_PARSE_SERVICE);
-    int browser = 0, dup = 0, crange = 0, ka_forbid = 0;
+    int browser = 0, dup = 0, crange = 0, ka_forbid = 0, st, hrc;
     unsigned nsingle[sizeof service_single / sizeof service_single[0]] = { 0 };
-    size_t tlen;
 
     /* Known before any validation, so even early error replies omit the body. */
     req->is_head = len >= 5 && memcmp(buf, "HEAD ", 5) == 0;
     req->keepalive_req = 0;
 
-    /* No NUL; every CR must start CRLF and every LF must end one. */
-    for (size_t i = 0; i < len; i++) {
-        if (buf[i] == '\0') return 400;
-        if (buf[i] == '\r' && (i + 1 >= len || buf[i + 1] != '\n')) return 400;
-        if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r')) return 400;
-    }
+    st = ok_hhead_begin(&hp, buf, len, &policy, &rl);
+    if (st != 0) return st;
 
-    /* request-line = method SP request-target SP HTTP-version CRLF */
-    for (sp = p; sp < end && is_tchar((unsigned char)*sp); sp++) {}
-    if (sp == p || sp >= end || *sp != ' ') return 400;
-    *sp = '\0';
-    req->method = p;
-    body_ok = writes && ok__is_write_method(p);
-    target = sp + 1;
-    for (sp = target; sp < end && (unsigned char)*sp > 0x20 && (unsigned char)*sp < 0x7F; sp++) {}
-    tlen = (size_t)(sp - target);
-    if (tlen > OK_MAX_TARGET) return 414;
-    if (tlen == 0 || sp >= end || *sp != ' ' || target[0] != '/' || memchr(target, '#', tlen))
-        return 400;
-    *sp = '\0';
-    line = sp + 1;
-    if (end - line < 10 || line[8] != '\r') return 400;
-    if (memcmp(line, "HTTP/1.1", 8) != 0) {
-        if (memcmp(line, "HTTP/", 5) == 0 && line[5] >= '0' && line[5] <= '9' && line[6] == '.' &&
-            line[7] >= '0' && line[7] <= '9')
-            return 505;
-        return 400;
-    }
-    p = line + 10;
+    method = buf + (size_t)(rl.method.p - buf);
+    method[rl.method.len] = '\0';
+    req->method = method;
+    body_ok = writes && ok__is_write_method(method);
+
+    target = buf + (size_t)(rl.target.p - buf);
+    target[rl.target.len] = '\0';
+    headers_start = hp.cur;
 
     /* header-field = field-name ":" OWS field-value OWS CRLF */
-    while (p < end && *p != '\r') {
-        char *name = p, *colon, *val, *eol;
-        for (colon = p; colon < end && is_tchar((unsigned char)*colon); colon++) {}
-        if (colon == name || colon >= end || *colon != ':') return 400; /* incl. obs-fold */
-        eol = memchr(colon, '\r', (size_t)(end - colon));
-        if (!eol) return 400;
-        if (++nheaders > OK_MAX_HEADERS) return 431;
+    while ((hrc = ok_hhead_next_header(&hp, &hf)) == OK_HHEAD_HEADER) {
+        char *name, *colon, *val, *ve, *eol;
+        name = buf + (size_t)(hf.name.p - buf);
+        colon = buf + (size_t)(hf.colon - buf);
+        val = buf + (size_t)(hf.value.p - buf);
+        ve = val + hf.value.len;
+        eol = buf + (size_t)(hf.line_end - buf);
         *colon = '\0';
-        *eol = '\0';
-        val = colon + 1;
-        while (*val == ' ' || *val == '\t') val++;
-        for (char *q = eol; q > val && (q[-1] == ' ' || q[-1] == '\t');) *--q = '\0';
-        for (char *q = val; *q; q++)
-            if (((unsigned char)*q < 0x20 && *q != '\t') || *q == 0x7F) return 400;
+        for (char *q = eol; q >= ve; q--) *q = '\0';
         if (ok__ieq(name, "host")) nhost++, host = val;
         else if (ok__ieq(name, "origin")) norigin++, origin = val;
         else if (ok__ieq(name, "transfer-encoding")) {
             if (!body_ok) return 400; /* no bodies outside write methods */
             nte++, te = val;
         } else if (ok__ieq(name, "content-length")) {
-            if (!body_ok && strcmp(val, "0") != 0) return 400;
-            ncl++, cl = val;
+            if (!body_ok) {
+                uint64_t zero = 0;
+                if (ok_hhead_parse_content_length(hf.value, 1, &zero) != 0 || zero != 0) return 400;
+            }
+            ncl++, cl = hf.value;
         } else if (ok__ieq(name, "expect")) {
             ka_forbid = 1;
             if (body_ok) nexpect++, expect = val;
@@ -223,8 +196,9 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
             for (size_t k = 0; k < sizeof service_single / sizeof service_single[0]; k++)
                 if (ok__ieq(name, service_single[k]) && ++nsingle[k] > 1) dup = 1;
         }
-        p = eol + 2;
     }
+    if (hrc == OK_HHEAD_TOO_MANY) return 431;
+    if (hrc != OK_HHEAD_DONE || hp.cur != buf + len) return 400;
 
     snprintf(portstr, sizeof portstr, "%u", port);
     if (nhost != 1 || norigin > 1) return 400;
@@ -256,8 +230,10 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
         if (te) {
             if (!ok__ieq(te, "chunked")) return 501;
             req->body_mode = OK_BODY_CHUNKED;
-        } else if (cl) {
-            if (parse_length(cl, &req->content_length) != 0) return 400;
+        } else if (ncl) {
+            uint64_t cl_val = 0;
+            if (ok_hhead_parse_content_length(cl, OK_HHEAD_CL_MAX_DIGITS, &cl_val) != 0) return 400;
+            req->content_length = (unsigned long long)cl_val;
             req->body_mode = req->content_length ? OK_BODY_LENGTH : OK_BODY_NONE;
         }
         if (expect) {
@@ -266,13 +242,14 @@ int ok__parse_request_ex(char *buf, size_t len, unsigned port, int flags, ok_req
         }
     }
 
-    req->headers = line + 10;
-    req->headers_len = (size_t)(p - (line + 10));
+    req->headers = headers_start;
+    req->headers_len = (size_t)((hp.cur - 2) - headers_start);
     req->path = target;
-    req->query = "";
-    if ((sp = strchr(target, '?')) != NULL) {
-        *sp = '\0';
-        req->query = sp + 1;
+    if (rl.has_query) {
+        target[rl.path.len] = '\0';
+        req->query = target + rl.path.len + 1;
+    } else {
+        req->query = "";
     }
     req->keepalive_req = service && !ka_forbid && nte == 0 && ncl <= 1 && !req->expect_continue &&
                          req->body_mode != OK_BODY_CHUNKED && keepalive_method_ok(req->method);
@@ -290,7 +267,7 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
     out[0] = '\0';
     if (!r || !name || !*name) return OK_PARAM_INVALID;
     for (p = name; *p; p++)
-        if (!is_tchar((unsigned char)*p)) return OK_PARAM_INVALID;
+        if (!ok_hhead_is_tchar((unsigned char)*p)) return OK_PARAM_INVALID;
     for (p = r->headers, end = p ? p + r->headers_len : NULL; p && p < end;) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         if (ok__ieq(p, name)) {
@@ -301,9 +278,8 @@ int ok_req_header(const ok_request *r, const char *name, char *out, size_t cap)
     }
     if (!val) return OK_PARAM_MISSING;
     while (*val == ' ' || *val == '\t') val++; /* trailing OWS is already gone */
-    for (n = 0; val[n]; n++)
-        if (((unsigned char)val[n] < 0x20 && val[n] != '\t') || (unsigned char)val[n] > 0x7E)
-            return OK_PARAM_INVALID;
+    n = strlen(val);
+    if (!ok_hhead_value_ok(val, n, 1)) return OK_PARAM_INVALID;
     if (n >= cap) return OK_PARAM_TOO_LONG;
     memcpy(out, val, n + 1);
     return OK_PARAM_OK;

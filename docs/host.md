@@ -32,7 +32,9 @@ tests/test_compat.c
 sh tests/test_hello.sh build/hello      # needs curl (CURL=path overrides)
 ```
 
-`src/ok_internal.h` is private. Nothing is generated except `build/assets.h`.
+`src/ok_internal.h` and `src/ok_http_head.h` are private (`src/ok_http_head.h` is
+the zero-allocation HTTP request-head parser shared with `src/ok_web.c` and
+`src/ok_front.c`). Nothing is generated except `build/assets.h`.
 
 ## Minimal app
 

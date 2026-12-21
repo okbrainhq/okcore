@@ -31,7 +31,8 @@ const char *ok_version(void);
 EOF
 printf '#ifndef OK_JOBS_H\n#define OK_JOBS_H\nint ok_jobs_stub(void);\n#endif\n' > "$P/include/ok/jobs.h"
 printf '#ifndef OK_HTTP_H\n#define OK_HTTP_H\n#define OK_HTTP_VERSION "0.1.0"\nint ok_web_stub(void);\n#endif\n' > "$P/include/ok/http.h"
-printf '#include "ok/http.h"\nint ok_web_stub(void) { return 0; }\n' > "$P/src/ok_web.c"
+printf '#ifndef OK_HTTP_HEAD_H\n#define OK_HTTP_HEAD_H\nstatic inline int ok_hhead_stub(void) { return 0; }\n#endif\n' > "$P/src/ok_http_head.h"
+printf '#include "ok/http.h"\n#include "ok_http_head.h"\nint ok_web_stub(void) { return ok_hhead_stub(); }\n' > "$P/src/ok_web.c"
 printf '#define OK_PRIV_VERSION "0.1.0"\n' > "$P/src/priv.h"
 printf '#include "ok/ok.h"\n#include "priv.h"\nconst char *ok_version(void) { return OK_PRIV_VERSION; }\n' > "$P/src/core.c"
 cat > "$P/tools/embed.c" <<'EOF'
@@ -298,9 +299,9 @@ listed() { d=$1; shift; for f in "$@"; do grep -q "  $f\$" "$d/SHA256SUMS" || { 
 same() { a=$1 b=$2; shift 2; for f in "$@"; do cmp -s "$a/$f" "$b/$f" || { echo "     differs $f"; return 1; }; done; }
 [ $rc = 0 ] && [ "$(cat "$S/VERSION")" = 0.1.0 ] && has_all include/ok/ok.h lib/libokcore.a bin/ok-embed bin/ok-sdk bin/ok-compare.mjs \
   web/ok.css web/ok.js examples/hello/main.c examples/hello/index.html LICENSE SHA256SUMS Makefile README.md \
-  include/ok/jobs.h web/live.js web/live.css include/ok/http.h src/ok_web.c &&
-  listed "$S" include/ok/jobs.h web/live.js web/live.css include/ok/http.h src/ok_web.c &&
-  ok "make sdk stages the SDK layout incl. jobs.h, http.h, ok_web.c, live.js, live.css in SHA256SUMS" || bad "sdk layout"
+  include/ok/jobs.h web/live.js web/live.css include/ok/http.h src/ok_web.c src/ok_http_head.h &&
+  listed "$S" include/ok/jobs.h web/live.js web/live.css include/ok/http.h src/ok_web.c src/ok_http_head.h &&
+  ok "make sdk stages the SDK layout incl. jobs.h, http.h, ok_web.c, ok_http_head.h, live.js, live.css in SHA256SUMS" || bad "sdk layout"
 grep -rlF "$P" "$S" >/dev/null && bad "SDK embeds the absolute build path" || ok "SDK has no absolute build paths"
 mk sdk VERSION=9.9.9; [ $rc != 0 ] && grep -q 'does not match OK_VERSION 0.1.0' "$OUT" && [ "$(cat "$S/VERSION")" = 0.1.0 ] &&
   ok "VERSION override that mismatches ok.h is rejected" || bad "VERSION mismatch"
@@ -318,23 +319,66 @@ R=$work/req-sdk; cp -R "$S" "$R"; rm "$R/web/live.js"; grep -v '  web/live.js$' 
   ! sh "$R/bin/ok-sdk" fetch "$R" "$work/req-copy" >> "$OUT" 2>&1 && [ ! -e "$work/req-copy" ] &&
   ok "verify/fetch reject an SDK lacking web/live.js even with a consistent manifest" || bad "required file check"
 rm -rf "$R"
-# vendor-http: the embeddable HTTP pair + LICENSE, VERSION, SHA256SUMS; local edits are protected.
+# vendor-http: the embeddable HTTP subset + LICENSE, VERSION, SHA256SUMS; local edits are protected.
 V=$work/vendor/okcore
 mk vendor-http DEST=rel; [ $rc != 0 ] && [ ! -e "$P/rel" ] && ok "make vendor-http rejects a relative DEST" || bad "vendor relative DEST"
 mk -C "$S" vendor-http DEST="$V"
-[ $rc = 0 ] && same "$P" "$V" include/ok/http.h src/ok_web.c && [ "$(cat "$V/VERSION")" = 0.1.0 ] &&
-  [ "$(awk '{ print $2 }' "$V/SHA256SUMS" | tr '\n' ' ')" = "include/ok/http.h src/ok_web.c LICENSE VERSION " ] &&
-  sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 && ok "vendor-http from the SDK copies and records the pair" || bad "vendor-http"
+[ $rc = 0 ] && same "$P" "$V" include/ok/http.h src/ok_web.c src/ok_http_head.h && [ "$(cat "$V/VERSION")" = 0.1.0 ] &&
+  [ "$(awk '{ print $2 }' "$V/SHA256SUMS" | tr '\n' ' ')" = "include/ok/http.h src/ok_web.c src/ok_http_head.h LICENSE VERSION " ] &&
+  sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 && ok "vendor-http from the SDK copies and records the files" || bad "vendor-http"
 echo "/* local patch */" >> "$V/src/ok_web.c"
 ! sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 && mk -C "$S" vendor-http DEST="$V" && [ $rc != 0 ] &&
   grep -q 'local changes' "$OUT" && grep -q 'local patch' "$V/src/ok_web.c" &&
   ok "vendor-check detects and vendor-http keeps a local edit" || bad "vendor local edit"
 MKENV="FORCE=1"; mk vendor-http DEST="$V"; MKENV=
-[ $rc = 0 ] && same "$P" "$V" src/ok_web.c && sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 &&
+[ $rc = 0 ] && same "$P" "$V" src/ok_web.c src/ok_http_head.h && sh "$S/bin/ok-sdk" vendor-check "$V" > "$OUT" 2>&1 &&
   ok "FORCE=1 vendor-http from the repo refreshes the copy" || bad "vendor FORCE"
 W=$work/vendor/plain; mkdir -p "$W/src"; echo mine > "$W/src/ok_web.c"
 mk vendor-http DEST="$W"; [ $rc != 0 ] && [ "$(cat "$W/src/ok_web.c")" = mine ] &&
   ok "vendor-http does not overwrite unrecorded files" || bad "vendor unrecorded"
+WD=$work/vendor/plain-dangling; mkdir -p "$WD/src"; ln -s "$work/no-such-target" "$WD/src/ok_http_head.h"
+mk vendor-http DEST="$WD"; [ $rc != 0 ] && [ -L "$WD/src/ok_http_head.h" ] &&
+  ok "vendor-http does not overwrite an unrecorded dangling symlink" || bad "vendor unrecorded dangling symlink"
+# Verified stock pre-patch (4-entry) vendor directory refreshes without FORCE=1,
+# while edits and any existing unmanaged src/ok_http_head.h (incl. symlinks) are protected.
+if command -v sha256sum >/dev/null 2>&1; then LH=sha256sum
+elif command -v shasum >/dev/null 2>&1; then LH="shasum -a 256"; else LH="sha256 -r"; fi
+make_legacy_vendor() {
+  rm -rf "$1"; mkdir -p "$1/include/ok" "$1/src"
+  cp "$P/include/ok/http.h" "$1/include/ok/http.h"
+  printf '/* old stock ok_web.c */\n' > "$1/src/ok_web.c"
+  cp "$P/LICENSE" "$1/LICENSE"
+  echo "0.1.0" > "$1/VERSION"
+  (cd "$1" && for f in include/ok/http.h src/ok_web.c LICENSE VERSION; do $LH "$f"; done) |
+    awk '{ h = $1; p = $0; sub(/^[^ ]+ [ *]?/, "", p); print h "  " p }' > "$1/SHA256SUMS"
+}
+LV=$work/vendor/legacy-ok; make_legacy_vendor "$LV"
+mk -C "$S" vendor-http DEST="$LV"
+[ $rc = 0 ] && same "$P" "$LV" include/ok/http.h src/ok_web.c src/ok_http_head.h LICENSE &&
+  sh "$S/bin/ok-sdk" vendor-check "$LV" > "$OUT" 2>&1 &&
+  ok "vendor-http refreshes an unchanged stock pre-patch vendor dir without FORCE=1" || bad "vendor legacy refresh"
+LV=$work/vendor/legacy-edit; make_legacy_vendor "$LV"
+echo "/* local edit */" >> "$LV/src/ok_web.c"
+mk -C "$S" vendor-http DEST="$LV"
+[ $rc != 0 ] && grep -q 'local edit' "$LV/src/ok_web.c" && [ ! -e "$LV/src/ok_http_head.h" ] &&
+  ok "vendor-http refuses to refresh a locally edited pre-patch vendor dir" || bad "vendor legacy edit"
+LV=$work/vendor/legacy-hdr; make_legacy_vendor "$LV"
+echo "/* custom */" > "$LV/src/ok_http_head.h"
+mk -C "$S" vendor-http DEST="$LV"
+[ $rc != 0 ] && grep -q 'custom' "$LV/src/ok_http_head.h" && grep -q 'old stock ok_web.c' "$LV/src/ok_web.c" &&
+  ok "vendor-http protects an unmanaged private header in a pre-patch vendor dir" || bad "vendor legacy private header"
+LV=$work/vendor/legacy-sym; make_legacy_vendor "$LV"
+echo "/* symlink target */" > "$work/vendor/sym-target.h"
+ln -s "$work/vendor/sym-target.h" "$LV/src/ok_http_head.h"
+mk -C "$S" vendor-http DEST="$LV"
+[ $rc != 0 ] && [ -L "$LV/src/ok_http_head.h" ] && grep -q 'symlink target' "$work/vendor/sym-target.h" &&
+  grep -q 'old stock ok_web.c' "$LV/src/ok_web.c" &&
+  ok "vendor-http protects a live symlink private header in a pre-patch vendor dir" || bad "vendor legacy live symlink"
+LV=$work/vendor/legacy-dsym; make_legacy_vendor "$LV"
+ln -s "$work/vendor/nonexistent-target.h" "$LV/src/ok_http_head.h"
+mk -C "$S" vendor-http DEST="$LV"
+[ $rc != 0 ] && [ -L "$LV/src/ok_http_head.h" ] && grep -q 'old stock ok_web.c' "$LV/src/ok_web.c" &&
+  ok "vendor-http protects a dangling symlink private header in a pre-patch vendor dir" || bad "vendor legacy dangling symlink"
 # vendor-check trusts only a complete manifest and a hasher that succeeded.
 X=$work/vendor/x; mk vendor-http DEST="$X"
 vchk() { sh "$S/bin/ok-sdk" vendor-check "$X" > "$OUT" 2>&1; }
@@ -372,7 +416,7 @@ cp "$S/SHA256SUMS" "$R/"; echo "/* tampered */" >> "$R/src/ok_web.c"
 ! sh "$R/bin/ok-sdk" vendor-http "$R" "$work/vendor/tamper" > "$OUT" 2>&1 && [ ! -e "$work/vendor/tamper" ] &&
   ok "vendor-http from an SDK refuses files its manifest does not vouch for" || bad "vendor SDK tampered"
 rm -rf "$R"; mkdir -p "$work/notsrc/include/ok" "$work/notsrc/src"; cp "$P/include/ok/http.h" "$work/notsrc/include/ok/"
-cp "$P/src/ok_web.c" "$work/notsrc/src/"; cp "$P/LICENSE" "$work/notsrc/"
+cp "$P/src/ok_web.c" "$P/src/ok_http_head.h" "$work/notsrc/src/"; cp "$P/LICENSE" "$work/notsrc/"
 ! sh "$P/tools/sdk.sh" vendor-http "$work/notsrc" "$work/vendor/notsrc" > "$OUT" 2>&1 && [ ! -e "$work/vendor/notsrc" ] &&
   ok "vendor-http rejects a SRC that is neither repo nor SDK" || bad "vendor unknown SRC"
 rm -rf "$work/vendor"

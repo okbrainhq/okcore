@@ -14,7 +14,7 @@ loop over.
 
 | | |
 | --- | --- |
-| Files | `include/ok/http.h`, `src/ok_web.c` (in `libokcore.a` and in the SDK) |
+| Files | `include/ok/http.h`, `src/ok_web.c`, `src/ok_http_head.h` (private request-head parser header; in `libokcore.a` and in the SDK) |
 | Needs | a C11 compiler; `<stdbool.h> <stddef.h> <stdint.h> <string.h>` only |
 | Does not | include OS headers, allocate, start threads, keep global state, read clocks |
 | Prefix | `ok_http_*`, `OK_HTTP_*` (no clash with `ok.h`) |
@@ -26,8 +26,10 @@ connections (or threads, if you have them) need no locking.
 
 ## Getting the source
 
-Link `libokcore.a` (it contains `ok_web.o`), or vendor the pair into your
-tree — it compiles on its own with strict flags such as
+Link `libokcore.a` (it contains `ok_web.o`), or vendor the files into your
+tree — `src/ok_web.c` (with its private sibling header `src/ok_http_head.h`,
+shared with `src/ok_http.c` and `src/ok_front.c`) compiles as a single
+translation unit with strict flags such as
 `-std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes
 -Wmissing-prototypes -Wvla -Werror` (OkCore's `build/test_http_vendor` is built
 exactly that way, without `ok.h`, `-pthread` or POSIX feature macros).
@@ -46,9 +48,10 @@ sh /abs/okcore-sdk/bin/ok-sdk vendor-check /abs/path/to/yourapp/third_party/okco
 ```
 DEST/include/ok/http.h
 DEST/src/ok_web.c
+DEST/src/ok_http_head.h
 DEST/LICENSE
 DEST/VERSION        # OK_HTTP_VERSION, e.g. 0.6.0
-DEST/SHA256SUMS     # "hash  path" for the four files above (sha256sum -c compatible)
+DEST/SHA256SUMS     # "hash  path" for the five files above (sha256sum -c compatible)
 ```
 
 Other files in `DEST` (your own README, build glue) are left alone. A refresh
@@ -58,9 +61,9 @@ over an existing copy is refused if the vendored files no longer match
 `SHA256SUMS` present), the SDK's own manifest must exist and verify first, and
 the copied bytes must match it; an SDK without `SHA256SUMS` is refused, never
 treated as a repo checkout. `vendor-check` requires `DEST/SHA256SUMS` to list
-exactly the four files above, in that order, each with a well-formed hash, and
-fails if any file is missing or the hash command fails. Without the tooling, copy the three files by hand and record
-`sha256sum include/ok/http.h src/ok_web.c LICENSE`.
+exactly the five files above, in that order, each with a well-formed hash, and
+fails if any file is missing or the hash command fails. Without the tooling, copy the four files by hand and record
+`sha256sum include/ok/http.h src/ok_web.c src/ok_http_head.h LICENSE`.
 
 Build it into your program like any other source:
 
@@ -331,5 +334,9 @@ over a sweep and 200 000 random keys), dispatch order, exact/prefix/reserved
 routes, the handler contract, static files and a seeded mutation fuzz
 (incremental equals stateless; every complete head gets an answer). It is
 built twice: `build/test_http_embed` against `libokcore.a`, and
-`build/test_http_vendor` from only the vendored pair with `-Werror`. The SDK
-suite vendors the pair out of a fetched SDK and compiles it on its own.
+`build/test_http_vendor` from only the vendored files with `-Werror`.
+`tests/test_http_head.c` tests the shared private request-head parser
+(`src/ok_http_head.h`) directly and verifies the preserved policy differences
+across `ok_http.c`, `ok_web.c` and `ok_front.c`. The SDK
+suite vendors the embeddable HTTP subset out of a fetched SDK and compiles
+`src/ok_web.c` on its own.
