@@ -1,0 +1,14 @@
+// fits.ok: Pure OkLang space-fit rule for already-resolved byte counts.
+// Rejects negative inputs to false and requires free >= reserve before
+// comparing remaining headroom (free - reserve) against bytes, avoiding
+// signed 64-bit overflow and matching native/import.c:938 (free - bytes >= reserve)
+// across all non-negative 64-bit integers.
+fn fits(free: Int, bytes: Int, reserve: Int) -> Bool {
+    if free < 0 or bytes < 0 or reserve < 0 {
+        return false;
+    }
+    if free < reserve {
+        return false;
+    }
+    return free - reserve >= bytes;
+}

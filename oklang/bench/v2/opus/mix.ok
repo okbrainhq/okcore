@@ -1,0 +1,6 @@
+fn frames(length: Int, hasFrom: Bool, start: Int, hasTo: Bool, end: Int) -> Int {
+    let lower = if hasFrom then start else 0;
+    let upper = if hasTo then end else length;
+    if lower < 0 or upper > length or lower >= upper { return -1; }
+    return upper - lower;
+}

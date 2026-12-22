@@ -48,6 +48,8 @@ make check        # run only suites affected since their last pass
 make test         # run every suite (alias: make test-full)
 make sdk          # stage a copyable SDK in build/sdk (version = OK_VERSION)
 make vendor-http DEST=/abs/dir  # copy ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE
+make oklang       # opt-in: stage SDK and build oklang/ (ok, ok-opt, okcore examples)
+make oklang-check # opt-in: run oklang default/optimized, platform, demo and okcore SDK checks
 make clean        # remove build/
 ```
 
@@ -70,6 +72,22 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 | `tests/` | unit, HTTP, web and tooling tests |
 | `tools/*.sh` | test selection (`check.sh`) and SDK helper (`sdk.sh`) |
 | `tools/ok-compare.mjs` | optional loopback C vs Go HTTP comparison tool (Node, also in SDK `bin/`) |
+| `oklang/` | canonical home of the OkLang v0.7 compiler, language tests, `platform/` host library, and `okcore/` SDK examples (opt-in; MIT licensed) |
+
+## OkLang
+
+[`oklang/`](oklang/README.md) in this repository is the canonical home of OkLang (v0.7) — it is maintained here alongside OkCore rather than in a separate repository.
+
+OkLang is **opt-in**: default OkCore targets (`make`, `make check`, `make test`, `make sdk`, `make vendor-http`) are unchanged and neither require nor package `oklang/`.
+
+```sh
+make oklang        # stage build/sdk and build oklang/ok, oklang/ok-opt, and oklang/okcore examples
+make oklang-check  # run oklang compiler (default + optimized), platform/, demo/, and okcore/ SDK checks
+```
+
+- Both root targets build and test the `oklang/okcore/` examples (`okcore-app` and `inventory-app`) directly against this repository's staged SDK (`build/sdk`) with no separate checkout.
+- You can also invoke `make -C oklang` or `make -C oklang/okcore test` directly (`OKCORE_SDK` defaults to `../../build/sdk` and remains overridable).
+- See [oklang/README.md](oklang/README.md), [oklang/GUIDE.md](oklang/GUIDE.md), [oklang/platform/README.md](oklang/platform/README.md), and [oklang/okcore/README.md](oklang/okcore/README.md).
 
 ## Docs
 

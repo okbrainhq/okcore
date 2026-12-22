@@ -1,0 +1,21 @@
+fn admit(free: Int, size: Int, inbox: Int, reserve: Int) -> Text {
+    if free < 0 or size < 0 {
+        return "fatal";
+    }
+    if reserve > 0 {
+        if free >= reserve and free - reserve >= size {
+            return "copy";
+        }
+    } else {
+        if free >= 20000000000 and free - 20000000000 >= size {
+            return "copy";
+        }
+    }
+    if inbox < 0 {
+        return "fatal";
+    }
+    if inbox == 0 {
+        return "no_space";
+    }
+    return "wait";
+}

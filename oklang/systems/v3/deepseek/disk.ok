@@ -1,0 +1,34 @@
+// disk.ok: copy count bytes from input[start..] to output[0..] in scratch-sized chunks
+fn copy(input: File, output: File, scratch: Bytes, start: Int, count: Int) -> Int {
+    if start < 0 or count < 0 {
+        return -1;
+    }
+    if count > 9223372036854775807 - start {
+        return -1;
+    }
+    let cap = len(scratch);
+    if cap <= 0 {
+        return -1;
+    }
+    let q = count / cap;
+    let r = count % cap;
+    let chunks = if r == 0 then q else q + 1;
+    for k in 0..chunks {
+        let done = k * cap;
+        let rem = count - done;
+        let chunk = if rem < cap then rem else cap;
+        let got = read_at(input, scratch, start + done, chunk);
+        if got != chunk {
+            return -2;
+        }
+        let put = write_at(output, scratch, done, chunk);
+        if put != chunk {
+            return -2;
+        }
+    }
+    let synced = sync(output);
+    if synced != 0 {
+        return -3;
+    }
+    return count;
+}

@@ -1,0 +1,29 @@
+// image.ok: 2x2 box-filter downsample of a packed RGB8 image (rounded average)
+fn shrink(src: Bytes, dst: Bytes, width: Int, height: Int) -> Int {
+    if width < 0 or width > 32768 or height < 0 or height > 32768 {
+        return -1;
+    }
+    let out_w = width / 2;
+    let out_h = height / 2;
+    let src_len = width * height * 3;
+    let dst_len = out_w * out_h * 3;
+    if len(src) != src_len or len(dst) != dst_len {
+        return -1;
+    }
+    let stride = width * 3;
+    for oy in 0..out_h {
+        let top = 2 * oy * stride;
+        for ox in 0..out_w {
+            let i00 = top + 2 * ox * 3;
+            let i10 = i00 + 3;
+            let i01 = i00 + stride;
+            let i11 = i01 + 3;
+            let o = oy * out_w * 3 + ox * 3;
+            for c in 0..3 {
+                let s = src[i00 + c] + src[i10 + c] + src[i01 + c] + src[i11 + c] + 2;
+                dst[o + c] = s / 4;
+            }
+        }
+    }
+    return dst_len;
+}

@@ -1,0 +1,24 @@
+// disk.ok: check a resize/write against the space budget
+fn patch(op: Text, usable: Bool, n: Int, len: Int, current: Int, avail: Int, reserve: Int) -> Text {
+    if not usable {
+        return "unavailable";
+    }
+    if op != "resize" and op != "write" {
+        return "invalid";
+    }
+    let writing = op == "write";
+    // len is nonnegative, so the right side cannot overflow
+    if writing and n > 9223372036854775807 - len {
+        return "too_large";
+    }
+    let total = if writing then n + len else n;
+    let need = if writing and current > total then current else total;
+    let have = if avail > 0 then avail else 0;
+    let held = if reserve > 0 then reserve else 0;
+    // both are nonnegative, so the difference cannot overflow
+    let budget = have - held;
+    if need <= budget {
+        return "ok";
+    }
+    return "no_space";
+}

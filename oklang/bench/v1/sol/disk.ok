@@ -1,0 +1,40 @@
+fn patch(op: Text, usable: Bool, n: Int, len: Int, current: Int, avail: Int, reserve: Int) -> Text {
+    if not usable {
+        return "unavailable";
+    }
+    if op != "resize" and op != "write" {
+        return "invalid";
+    }
+    if op == "write" and n > 9223372036854775807 - len {
+        return "too_large";
+    }
+
+    // With availability clamped to zero, only zero need and zero reserve fit.
+    if avail <= 0 {
+        if reserve <= 0 and n == 0 and (op == "resize" or (len == 0 and current == 0)) {
+            return "ok";
+        }
+        return "no_space";
+    }
+
+    // Compare reserve only against nonnegative headroom, so a negative reserve
+    // behaves the same as zero. Check each subtraction before taking it.
+    if n > avail {
+        return "no_space";
+    }
+    let afterN = avail - n;
+    if reserve > afterN {
+        return "no_space";
+    }
+    if op == "resize" {
+        return "ok";
+    }
+
+    if len > afterN or current > avail {
+        return "no_space";
+    }
+    if reserve > afterN - len or reserve > avail - current {
+        return "no_space";
+    }
+    return "ok";
+}

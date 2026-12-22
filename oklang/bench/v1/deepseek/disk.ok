@@ -1,0 +1,89 @@
+// disk.ok: validate a disk patch request against a reserve-adjusted budget
+fn patch(op: Text, usable: Bool, n: Int, len: Int, current: Int, avail: Int, reserve: Int) -> Text {
+    if not usable {
+        return "unavailable";
+    }
+    if op == "resize" {
+        // needed is n; ignore len and current
+        // budget = max(avail, 0) - max(reserve, 0)
+        if reserve > 0 {
+            if avail <= 0 {
+                return "no_space";
+            }
+            // guard n + reserve before comparing it with avail
+            if n > 9223372036854775807 - reserve {
+                return "no_space";
+            }
+            if n + reserve <= avail {
+                return "ok";
+            }
+            return "no_space";
+        }
+        if avail > 0 {
+            if n <= avail {
+                return "ok";
+            }
+            return "no_space";
+        }
+        if n == 0 {
+            return "ok";
+        }
+        return "no_space";
+    }
+    if op == "write" {
+        if len > 0 and n > 9223372036854775807 - len {
+            return "too_large";
+        }
+        let sum = n + len;
+        if current > sum {
+            // needed is current
+            if reserve > 0 {
+                if avail <= 0 {
+                    return "no_space";
+                }
+                if current > 9223372036854775807 - reserve {
+                    return "no_space";
+                }
+                if current + reserve <= avail {
+                    return "ok";
+                }
+                return "no_space";
+            }
+            if avail > 0 {
+                if current <= avail {
+                    return "ok";
+                }
+                return "no_space";
+            }
+            if current == 0 {
+                return "ok";
+            }
+            return "no_space";
+        } else {
+            // needed is the mathematical sum n + len
+            if reserve > 0 {
+                if avail <= 0 {
+                    return "no_space";
+                }
+                if sum > 9223372036854775807 - reserve {
+                    return "no_space";
+                }
+                if sum + reserve <= avail {
+                    return "ok";
+                }
+                return "no_space";
+            }
+            if avail > 0 {
+                if sum <= avail {
+                    return "ok";
+                }
+                return "no_space";
+            }
+            if sum == 0 {
+                return "ok";
+            }
+            return "no_space";
+        }
+    }
+    return "invalid";
+}

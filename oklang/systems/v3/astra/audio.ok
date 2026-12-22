@@ -1,0 +1,17 @@
+fn mix(a: Samples, b: Samples, dst: Samples) -> Int {
+    let n = len(dst);
+    if len(a) != n or len(b) != n {
+        return -1;
+    }
+    for i in 0..n {
+        let sample = (3 * a[i] + 2 * b[i]) / 4;
+        if sample < -32768 {
+            dst[i] = -32768;
+        } else if sample > 32767 {
+            dst[i] = 32767;
+        } else {
+            dst[i] = sample;
+        }
+    }
+    return n;
+}

@@ -1,0 +1,30 @@
+// mix.ok: frame count of the half-open range [lower, upper) inside [0, length]
+// lower = start if hasFrom, else 0; upper = end if hasTo, else length.
+// Valid only when 0 <= lower < upper <= length; then upper - lower cannot overflow.
+fn frames(length: Int, hasFrom: Bool, start: Int, hasTo: Bool, end: Int) -> Int {
+    if hasFrom {
+        if hasTo {
+            if start < 0 or start >= end or end > length {
+                return -1;
+            }
+            return end - start;
+        } else {
+            if start < 0 or start >= length {
+                return -1;
+            }
+            return length - start;
+        }
+    } else {
+        if hasTo {
+            if end <= 0 or end > length {
+                return -1;
+            }
+            return end;
+        } else {
+            if length <= 0 {
+                return -1;
+            }
+            return length;
+        }
+    }
+}

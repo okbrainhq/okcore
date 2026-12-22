@@ -1,0 +1,182 @@
+use okcore;
+use ok_plat;
+
+// inventory.ok: okcore and platform/ in one application. The HTTP route and the
+// background job below run the same scan: list the fixed directory "inbox" of
+// the data root, keep the names in growing memory and their lengths in a
+// dynamic list, then read each file and count its bytes and lines.
+//
+// One Host serves both modules. Its plat_* handles belong to one callback, so
+// an early return, a trap or a cancelled job needs no cleanup here: the adapter
+// frees the memory and closes the files when the callback ends.
+
+record Inventory { status: Int, files: Int, bytes: Int, lines: Int }
+
+fn inventory_error(status: Int) -> Inventory {
+    return Inventory { status: status, files: 0, bytes: 0, lines: 0 };
+}
+
+// Puts the name of every regular file into `names`, one after the other, and
+// its length into `lengths`. Returns the number of files or a negative error.
+fn list_files(ctx: Host, names: Int, lengths: Int) -> Int {
+    let dir = plat_dir_open(ctx, "inbox");
+    if dir < 0 { return dir; }
+    let name = plat_mem_alloc(ctx, 256);
+    if name < 0 { return name; }
+
+    var used = 0;
+    var more = 1;
+    while more == 1 {
+        let entry = plat_dir_next(ctx, dir, name);
+        if entry.status < 0 { return entry.status; }
+        more = entry.status;
+        if more == 1 and entry.kind == 1 {
+            let size = plat_mem_resize(ctx, names, used + entry.name_len);
+            if size < 0 { return size; }
+            let copied = plat_mem_copy(ctx, names, used, name, 0, entry.name_len);
+            if copied < 0 { return copied; }
+            let pushed = plat_list_push(ctx, lengths, entry.name_len);
+            if pushed < 0 { return pushed; }
+            used = size;
+        }
+    }
+    return plat_list_len(ctx, lengths);
+}
+
+// Counts one file of the directory. Its buffer and handles live in a scope of
+// their own, so a long scan holds one file at a time.
+fn count_file(ctx: Host, names: Int, offset: Int, length: Int) -> Inventory {
+    let scope = plat_scope_enter(ctx);
+    if scope < 0 { return inventory_error(scope); }
+    let path = plat_mem_alloc(ctx, 6 + length);
+    if path < 0 { return inventory_error(path); }
+    let prefix = plat_mem_write_text(ctx, path, 0, "inbox/");
+    if prefix < 0 { return inventory_error(prefix); }
+    let copied = plat_mem_copy(ctx, path, prefix, names, offset, length);
+    if copied < 0 { return inventory_error(copied); }
+    let file = plat_file_open_mem(ctx, path, 0, prefix + length, 1);
+    if file < 0 { return inventory_error(file); }
+    let chunk = plat_mem_alloc(ctx, 4096);
+    if chunk < 0 { return inventory_error(chunk); }
+
+    var bytes = 0;
+    var lines = 0;
+    var got = 1;
+    while got > 0 {
+        got = plat_file_read(ctx, file, chunk, bytes, 0, 4096);
+        if got < 0 { return inventory_error(got); }
+        for i in 0..got {
+            if plat_mem_get(ctx, chunk, i) == 10 { lines = lines + 1; }
+        }
+        bytes = bytes + got;
+    }
+    let left = plat_scope_exit(ctx);
+    if left < 0 { return inventory_error(left); }
+    return Inventory { status: 0, files: 1, bytes: bytes, lines: lines };
+}
+
+// Only the job has progress to report and a pause that a cancel can interrupt.
+fn after_file(ctx: Host, in_job: Bool, done: Int, total: Int, delay_ms: Int) -> Int {
+    if not in_job { return 0; }
+    let reported = okcore_job_report_progress(ctx, done, total, "counting");
+    if reported != 0 { return reported; }
+    if okcore_job_wait_ms(ctx, delay_ms) != okcore_wait_done() { return -11; }
+    return 0;
+}
+
+fn take_inventory(ctx: Host, in_job: Bool, delay_ms: Int) -> Inventory {
+    let names = plat_mem_alloc(ctx, 0);
+    if names < 0 { return inventory_error(names); }
+    let lengths = plat_list_new(ctx, 16);
+    if lengths < 0 { return inventory_error(lengths); }
+    let files = list_files(ctx, names, lengths);
+    if files < 0 { return inventory_error(files); }
+
+    var offset = 0;
+    var bytes = 0;
+    var lines = 0;
+    for i in 0..files {
+        let length = plat_list_get(ctx, lengths, i);
+        if length.status < 0 { return inventory_error(length.status); }
+        let one = count_file(ctx, names, offset, length.value);
+        if one.status < 0 { return inventory_error(one.status); }
+        offset = offset + length.value;
+        bytes = bytes + one.bytes;
+        lines = lines + one.lines;
+        let step = after_file(ctx, in_job, i + 1, files, delay_ms);
+        if step < 0 { return inventory_error(step); }
+    }
+    return Inventory { status: 0, files: files, bytes: bytes, lines: lines };
+}
+
+// ---- HTTP (REQ scope) ---------------------------------------------------------
+
+fn send_inventory(ctx: Host) -> Int {
+    let inv = take_inventory(ctx, false, 0);
+    if inv.status == -5 { return okcore_res_send_error(ctx, 404, "inbox or one of its files is missing"); }
+    if inv.status < 0 { return okcore_res_send_error(ctx, 500, "inventory failed"); }
+    if okcore_res_begin_json(ctx, 200) != 0 { return 500; }
+    if okcore_res_json_int(ctx, "files", inv.files) != 0 { return 500; }
+    if okcore_res_json_int(ctx, "bytes", inv.bytes) != 0 { return 500; }
+    if okcore_res_json_int(ctx, "lines", inv.lines) != 0 { return 500; }
+    return okcore_res_send_json(ctx);
+}
+
+fn start_job(ctx: Host) -> Int {
+    let delay = okcore_req_query_int(ctx, "delay_ms");
+    let missing = delay.status == okcore_param_missing();
+    if not missing and (delay.status != okcore_param_ok() or delay.value < 0 or delay.value > 1000) {
+        return okcore_res_send_error(ctx, 400, "delay_ms must be between 0 and 1000");
+    }
+    let id = okcore_job_start(ctx, 1, if missing then 0 else delay.value, 0);
+    if id < 0 { return okcore_res_send_error(ctx, 503, "cannot start job"); }
+    if okcore_res_begin_json(ctx, 202) != 0 { return 500; }
+    if okcore_res_json_int(ctx, "job_id", id) != 0 { return 500; }
+    return okcore_res_send_json(ctx);
+}
+
+fn send_job(ctx: Host, cancel: Bool) -> Int {
+    let id = okcore_req_query_int(ctx, "id");
+    if id.status != okcore_param_ok() or id.value <= 0 {
+        return okcore_res_send_error(ctx, 400, "valid positive id is required");
+    }
+    if cancel {
+        let rc = okcore_job_cancel(ctx, id.value);
+        if rc == okcore_err_already() { return okcore_res_send_error(ctx, 409, "job already finished"); }
+        if rc != 0 { return okcore_res_send_error(ctx, 404, "job not found"); }
+    }
+    if okcore_res_send_jobs_json(ctx, id.value) != 0 {
+        return okcore_res_send_error(ctx, 404, "job not found");
+    }
+    return 0;
+}
+
+fn okcore_on_route(ctx: Host, route_tag: Int, method: Int) -> Int {
+    if method <= 0 { return 400; }
+    if route_tag == 1 { return send_inventory(ctx); }
+    if route_tag == 2 { return start_job(ctx); }
+    if route_tag == 3 { return send_job(ctx, false); }
+    if route_tag == 4 { return send_job(ctx, true); }
+    return 404;
+}
+
+// ---- Background job (JOB scope) -------------------------------------------------
+
+fn okcore_on_job(ctx: Host, job_tag: Int, job_id: Int, arg1: Int, arg2: Int) -> Int {
+    if job_tag != 1 or job_id <= 0 or arg2 != 0 { return -1; }
+    let inv = take_inventory(ctx, true, arg1);
+    if inv.status < 0 { return inv.status; }
+    return okcore_job_report_progress(ctx, inv.files, inv.files, "counted");
+}
+
+fn app_main(ctx: Host) -> Int {
+    if okcore_jobs_init(ctx, 2, 16) != 0 { return 1; }
+    if okcore_job_register(ctx, 1, "inventory") != 0 { return 2; }
+    if okcore_route_register(ctx, okcore_method_get(), "/inventory", 1) != 0 { return 3; }
+    if okcore_route_register(ctx, okcore_method_post(), "/inventory/job", 2) != 0 { return 4; }
+    if okcore_route_register(ctx, okcore_method_get(), "/inventory/job", 3) != 0 { return 5; }
+    if okcore_route_register(ctx, okcore_method_post(), "/inventory/job/cancel", 4) != 0 { return 6; }
+    let served = okcore_app_serve(ctx);
+    let stopped = okcore_app_shutdown(ctx);
+    return if served == 0 then stopped else served;
+}

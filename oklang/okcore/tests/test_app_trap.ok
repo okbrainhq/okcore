@@ -1,0 +1,23 @@
+use okcore;
+
+// test_app_trap.ok: Verifies that calling a REQ-scoped host function with a live
+// APP Host context raises trap 8, and that okcore_platform_run still cleans up
+// initialized jobs threads with zero leaks.
+
+fn okcore_on_route(ctx: Host, route_tag: Int, method: Int) -> Int {
+    if route_tag < 0 or method < 0 { return 400; }
+    return okcore_res_send_empty(ctx, 204);
+}
+
+fn okcore_on_job(ctx: Host, job_tag: Int, job_id: Int, arg1: Int, arg2: Int) -> Int {
+    if job_tag < 0 or job_id < 0 or arg1 < 0 or arg2 < 0 { return -1; }
+    if okcore_job_is_cancelled(ctx) { return -1; }
+    return 0;
+}
+
+fn app_main(ctx: Host) -> Int {
+    if okcore_jobs_init(ctx, 2, 8) != 0 { return 1; }
+    // Illegal cross-scope call: REQ host fn invoked with live APP Host ctx -> trap 8!
+    let m = okcore_req_method_code(ctx);
+    return m;
+}

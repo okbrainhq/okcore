@@ -1,0 +1,267 @@
+# oklang-systems-raw 1
+# date 2026-12-22T09:10:37Z
+# submission systems/base
+# ok sha256 b247d6145506a0ff
+# runner sha256 fb670dad649df578
+# cc cc (GCC) 16.2.1 20260810
+# flags -std=c11 -O3 -DOK_NO_MAIN
+# host Linux 7.3.6-arch1-1 x86_64; Intel(R) Core(TM) Ultra 9 275HX
+# cpu 3 max 5400000 kHz governor powersave
+# load before 1.45 6.85 11.20 2/759 1241461
+# scratch filesystem /dev/nvme0n1p2[/home/azero/data] ext4 rw,nosuid,nodev,noatime,errors=remount-ro
+# audio sha256: ok ab06fed28be48162 emitted a940a1b5a651bfb2 reference e8a3f01226eeb69f
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	0	0	c	20272551
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	0	1	ok	32257394
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	0	2	c2	20344132
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	1	1	c	20296353
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	1	0	ok	32317319
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	1	2	c2	20132762
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	2	1	c	20281781
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	2	2	ok	32238991
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	2	0	c2	20515215
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	3	2	c	20159679
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	3	1	ok	32089745
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	3	0	c2	19920141
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	4	0	c	20175680
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	4	2	ok	32038586
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	4	1	c2	19988147
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	5	2	c	20006511
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	5	0	ok	32107272
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	5	1	c2	20242323
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	6	0	c	20357568
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	6	1	ok	32320932
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	6	2	c2	20084681
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	7	1	c	20112830
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	7	0	ok	32297302
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	7	2	c2	20106760
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	8	1	c	20203186
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	8	2	ok	32184671
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	8	0	c2	20032301
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	9	2	c	20073462
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	9	1	ok	32345691
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	9	0	c2	20134109
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	10	0	c	20077907
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	10	2	ok	32025433
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	10	1	c2	20057865
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	11	2	c	20296398
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	11	0	ok	32342953
+audio	mix 1024 samples (one block, L1)	sample	1024	64309	11	1	c2	20283966
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	0	0	c	19510691
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	0	1	ok	31675042
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	0	2	c2	20572509
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	1	1	c	19776467
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	1	0	ok	31669978
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	1	2	c2	19832319
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	2	1	c	19677513
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	2	2	ok	31370205
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	2	0	c2	20070155
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	3	2	c	19798215
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	3	1	ok	31757311
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	3	0	c2	19777883
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	4	0	c	19783688
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	4	2	ok	31351069
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	4	1	c2	19967099
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	5	2	c	19881101
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	5	0	ok	31308690
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	5	1	c2	20135279
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	6	0	c	19966463
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	6	1	ok	31725720
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	6	2	c2	19654542
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	7	1	c	19894656
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	7	0	ok	31740137
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	7	2	c2	19736639
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	8	1	c	19875100
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	8	2	ok	31247585
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	8	0	c2	19763225
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	9	2	c	19984361
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	9	1	ok	31515241
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	9	0	c2	19882967
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	10	0	c	19673432
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	10	2	ok	32311176
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	10	1	c2	19937368
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	11	2	c	19959296
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	11	0	ok	31890200
+audio	mix 960000 samples (10 s stereo 48 kHz)	sample	960000	64	11	1	c2	19884568
+# image sha256: ok d83292f455e9a1e4 emitted 85471f36d61b61b5 reference dd7f6decd5ea0cb0
+image	shrink 640x480	src pixel	307200	261	0	0	c	19327083
+image	shrink 640x480	src pixel	307200	261	0	1	ok	38804018
+image	shrink 640x480	src pixel	307200	261	0	2	c2	19144261
+image	shrink 640x480	src pixel	307200	261	1	1	c	19017307
+image	shrink 640x480	src pixel	307200	261	1	0	ok	39199285
+image	shrink 640x480	src pixel	307200	261	1	2	c2	19180321
+image	shrink 640x480	src pixel	307200	261	2	1	c	19372568
+image	shrink 640x480	src pixel	307200	261	2	2	ok	38718001
+image	shrink 640x480	src pixel	307200	261	2	0	c2	18898904
+image	shrink 640x480	src pixel	307200	261	3	2	c	19935082
+image	shrink 640x480	src pixel	307200	261	3	1	ok	38381712
+image	shrink 640x480	src pixel	307200	261	3	0	c2	19350440
+image	shrink 640x480	src pixel	307200	261	4	0	c	19166951
+image	shrink 640x480	src pixel	307200	261	4	2	ok	38641515
+image	shrink 640x480	src pixel	307200	261	4	1	c2	19089484
+image	shrink 640x480	src pixel	307200	261	5	2	c	19309753
+image	shrink 640x480	src pixel	307200	261	5	0	ok	38594792
+image	shrink 640x480	src pixel	307200	261	5	1	c2	19107756
+image	shrink 640x480	src pixel	307200	261	6	0	c	19104081
+image	shrink 640x480	src pixel	307200	261	6	1	ok	38982507
+image	shrink 640x480	src pixel	307200	261	6	2	c2	19247589
+image	shrink 640x480	src pixel	307200	261	7	1	c	19107788
+image	shrink 640x480	src pixel	307200	261	7	0	ok	38591735
+image	shrink 640x480	src pixel	307200	261	7	2	c2	19319927
+image	shrink 640x480	src pixel	307200	261	8	1	c	19218754
+image	shrink 640x480	src pixel	307200	261	8	2	ok	38786745
+image	shrink 640x480	src pixel	307200	261	8	0	c2	19181716
+image	shrink 640x480	src pixel	307200	261	9	2	c	19328571
+image	shrink 640x480	src pixel	307200	261	9	1	ok	38530742
+image	shrink 640x480	src pixel	307200	261	9	0	c2	19015578
+image	shrink 640x480	src pixel	307200	261	10	0	c	19183068
+image	shrink 640x480	src pixel	307200	261	10	2	ok	38650601
+image	shrink 640x480	src pixel	307200	261	10	1	c2	19291488
+image	shrink 640x480	src pixel	307200	261	11	2	c	19087300
+image	shrink 640x480	src pixel	307200	261	11	0	ok	38886313
+image	shrink 640x480	src pixel	307200	261	11	1	c2	19327639
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	0	0	c	29830702
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	0	1	ok	38670122
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	0	2	c2	21433521
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	1	1	c	21230010
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	1	0	ok	39487824
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	1	2	c2	21986711
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	2	1	c	23773038
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	2	2	ok	38529627
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	2	0	c2	23543249
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	3	2	c	23307072
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	3	1	ok	38472268
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	3	0	c2	21550783
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	4	0	c	23013771
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	4	2	ok	38828821
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	4	1	c2	21328603
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	5	2	c	23409443
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	5	0	ok	38412527
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	5	1	c2	23324399
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	6	0	c	23387056
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	6	1	ok	38749950
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	6	2	c2	22676019
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	7	1	c	23259802
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	7	0	ok	38294570
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	7	2	c2	21495423
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	8	1	c	23780321
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	8	2	ok	39366014
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	8	0	c2	23794328
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	9	2	c	23660759
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	9	1	ok	37586517
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	9	0	c2	23555876
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	10	0	c	21285188
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	10	2	ok	38333836
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	10	1	c2	24049150
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	11	2	c	23296522
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	11	0	ok	37991157
+image	shrink 4032x3024 (12 MP)	src pixel	12192768	6	11	1	c2	22900881
+# disk sha256: ok d8ef9e112e758f57 emitted fdad02095a121c61 reference 09a0ed9e34198ab8
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	0	0	c	19843388
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	0	1	ok	19300534
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	0	2	c2	19952793
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	1	1	c	19785609
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	1	0	ok	19343081
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	1	2	c2	19592511
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	2	1	c	19747428
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	2	2	ok	19290044
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	2	0	c2	19403813
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	3	2	c	19244407
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	3	1	ok	19381499
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	3	0	c2	19550915
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	4	0	c	19153578
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	4	2	ok	19582829
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	4	1	c2	19273211
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	5	2	c	19325605
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	5	0	ok	19514831
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	5	1	c2	19217690
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	6	0	c	19300399
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	6	1	ok	19452728
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	6	2	c2	19231138
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	7	1	c	19259134
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	7	0	ok	19165072
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	7	2	c2	20753968
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	8	1	c	19533614
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	8	2	ok	19479439
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	8	0	c2	19275599
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	9	2	c	19167722
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	9	1	ok	18857564
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	9	0	c2	19927000
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	10	0	c	19156456
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	10	2	ok	18742224
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	10	1	c2	20281229
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	11	2	c	19605755
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	11	0	ok	19731470
+disk	copy 8 MiB, 4 KiB chunks, page cache, sync stubbed	byte	8388608	9	11	1	c2	18643450
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	0	0	c	20506075
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	0	1	ok	20363596
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	0	2	c2	20763196
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	1	1	c	20753803
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	1	0	ok	20190804
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	1	2	c2	20371449
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	2	1	c	20699708
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	2	2	ok	20436009
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	2	0	c2	20857222
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	3	2	c	20333949
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	3	1	ok	20548447
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	3	0	c2	20766629
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	4	0	c	20244998
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	4	2	ok	20378584
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	4	1	c2	20167243
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	5	2	c	20210281
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	5	0	ok	20550884
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	5	1	c2	20862305
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	6	0	c	20734881
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	6	1	ok	20752310
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	6	2	c2	20267621
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	7	1	c	20534482
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	7	0	ok	20317297
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	7	2	c2	21002917
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	8	1	c	20549013
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	8	2	ok	20765117
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	8	0	c2	20551691
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	9	2	c	20820982
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	9	1	ok	20190097
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	9	0	c2	21087936
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	10	0	c	20751549
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	10	2	ok	20263586
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	10	1	c2	20800940
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	11	2	c	20806690
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	11	0	ok	20531608
+disk	copy 8 MiB, 256 KiB chunks, page cache, sync stubbed	byte	8388608	37	11	1	c2	20245196
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	0	0	c	3250677
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	0	1	ok	3339811
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	0	2	c2	3349473
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	1	1	c	3424595
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	1	0	ok	3729322
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	1	2	c2	3416853
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	2	1	c	3426804
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	2	2	ok	3385775
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	2	0	c2	3375958
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	3	2	c	3390475
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	3	1	ok	3353813
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	3	0	c2	3342689
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	4	0	c	3338995
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	4	2	ok	3336050
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	4	1	c2	3382931
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	5	2	c	3364688
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	5	0	ok	6193889
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	5	1	c2	3375852
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	6	0	c	5058371
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	6	1	ok	3372836
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	6	2	c2	3443660
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	7	1	c	3473062
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	7	0	ok	3529692
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	7	2	c2	3312927
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	8	1	c	3466465
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	8	2	ok	3333965
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	8	0	c2	3334908
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	9	2	c	3316514
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	9	1	ok	3418047
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	9	0	c2	3406196
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	10	0	c	3354155
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	10	2	ok	3258524
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	10	1	c2	3199792
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	11	2	c	3307143
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	11	0	ok	3232550
+disk	copy 8 MiB, 256 KiB chunks, real sync	byte	8388608	1	11	1	c2	3131678
+# load after 1.54 6.69 11.10 2/760 1243327

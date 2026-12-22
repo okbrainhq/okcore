@@ -1,0 +1,79 @@
+// records.ok: every way to use a record. tests/records.c calls these functions.
+record Edit { rating: Int, pick: Bool }
+
+fn choose(old: Edit) -> Edit { return Edit { rating: old.rating, pick: true }; }
+
+fn same(old: Edit) -> Edit { return old; }
+
+fn rate(old: Edit, by: Int, high: Int) -> Edit {
+    let rating = clamp(old.rating + by, 0, high);
+    let new: Edit = Edit { rating: rating, pick: old.pick or rating == high };
+    return new;
+}
+
+fn better(a: Edit, b: Edit) -> Edit {
+    return if a.rating >= b.rating then a else b;
+}
+
+fn score(e: Edit) -> Int { return if e.pick then e.rating * 10 else -e.rating; }
+
+// The names of fields, functions and variables do not get in each other's way.
+record record { int: Int, record: Bool, len: Int, f_int: Int, Edit: Bool }
+
+fn record(int: Int, yes: Bool) -> record {
+    let var = record { int: int, record: yes, len: -int, f_int: int / 2, Edit: not yes };
+    let len = var.len;
+    return record { int: var.int + 1, record: var.record and var.Edit, len: len, f_int: var . f_int, Edit: var.Edit };
+}
+
+// The order of evaluation: the first operation that fails decides the status.
+fn trap(e: Edit, zero: Int) -> Edit {
+    return Edit { rating: 9223372036854775807 + e.rating + 1 / zero, pick: 1 / zero == 1 };
+}
+
+// A called function fails: the caller does too, before it stores anything.
+fn trap_inside(e: Edit, zero: Int) -> Edit {
+    let picked = choose(rate(e, 1, 5));
+    let other = trap(Edit { rating: picked.rating, pick: false }, zero);
+    return better(other, picked);
+}
+
+// Only the selected branch and the needed side of 'and' run.
+fn lazy(e: Edit, zero: Int) -> Edit {
+    let a = if zero == 0 then e else Edit { rating: 100 / zero, pick: true };
+    if zero != 0 and score(trap(a, zero)) == 1 { return a; }
+    return a;
+}
+
+record Box { left: Int, top: Int, width: Int, height: Int, stride: Int }
+
+fn box_ok(b: Box, size: Int) -> Bool {
+    return b.left >= 0 and b.top >= 0 and b.width > 0 and b.height > 0 and b.left + b.width <= b.stride
+        and (b.top + b.height) * b.stride <= size;
+}
+
+// Fields as loop bounds, steps and parts of an index.
+fn fill(pixels: Bytes, b: Box, value: Int, e: Edit) -> Edit {
+    var n = 0;
+    for y in b.top..b.top + b.height {
+        let row = Box { left: b.left, top: y, width: b.width, height: 1, stride: b.stride };
+        for x in 0..b.width {
+            pixels[y * b.stride + b.left + x] = value;
+            n = n + 1;
+        }
+        if row.top != y { return e; }
+    }
+    return Edit { rating: n, pick: e.pick };
+}
+
+fn sum(pixels: Bytes, b: Box) -> Int {
+    var n = 0;
+    for i in b.left..b.width step b.stride { n = n + pixels[i]; }
+    return n;
+}
+
+// The record comes from the caller's memory; a store to a buffer must not change it.
+fn overwrite(bytes: Bytes, b: Box) -> Int {
+    for i in 0..b.width { bytes[i] = 255; }
+    return b.width;
+}

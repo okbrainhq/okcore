@@ -1,0 +1,10 @@
+// shared.ok: declares Edit exactly like records.ok, so both headers work together.
+record Edit { rating: Int, pick: Bool }
+
+fn unpick(e: Edit) -> Edit { return Edit { rating: e.rating, pick: false }; }
+
+// No record in the interface of the last function: this file has a main.
+fn shared_score(rating: Int, pick: Bool) -> Int {
+    let e = unpick(Edit { rating: rating, pick: pick });
+    return if e.pick then 1 else e.rating;
+}

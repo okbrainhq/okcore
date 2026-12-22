@@ -1,0 +1,23 @@
+fn patch(op: Text, usable: Bool, n: Int, len: Int, current: Int, avail: Int, reserve: Int) -> Text {
+    if not usable { return "unavailable"; }
+    let writing = op == "write";
+    if not writing and op != "resize" { return "invalid"; }
+    if writing and n > 9223372036854775807 - len { return "too_large"; }
+
+    // With no available space, only a zero need and zero effective reserve fit.
+    if avail <= 0 {
+        if reserve > 0 or n > 0 { return "no_space"; }
+        if writing and (current > 0 or len > 0) { return "no_space"; }
+        return "ok";
+    }
+
+    if reserve > 0 {
+        let budget = avail - reserve;
+        if n > budget or (writing and (current > budget or n + len > budget)) {
+            return "no_space";
+        }
+    } else if n > avail or (writing and (current > avail or n + len > avail)) {
+        return "no_space";
+    }
+    return "ok";
+}

@@ -1,0 +1,24 @@
+fn patch(op: Text, usable: Bool, n: Int, len: Int, current: Int, avail: Int, reserve: Int) -> Text {
+    if not usable {
+        return "unavailable";
+    }
+    if op != "resize" and op != "write" {
+        return "invalid";
+    }
+    let budget = (if avail > 0 then avail else 0) - (if reserve > 0 then reserve else 0);
+    if op == "resize" {
+        if n <= budget {
+            return "ok";
+        }
+        return "no_space";
+    }
+    if n > 9223372036854775807 - len {
+        return "too_large";
+    }
+    let writeSize = n + len;
+    let needed = if current > writeSize then current else writeSize;
+    if needed <= budget {
+        return "ok";
+    }
+    return "no_space";
+}

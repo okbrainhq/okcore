@@ -1,0 +1,253 @@
+use okcore;
+
+// test_scopes.ok: Dedicated OkLang v0.7 test module verifying:
+//   - Invalid route/job registration returns ordinary OKCORE_ERR_* codes
+//   - Cross-scope Host misuse raises trap 8 from APP, REQ, and JOB scopes
+//   - Valid routes and jobs continue working after trapped requests/jobs
+//   - Double-serve / post-serve registrations return OKCORE_ERR_STATE
+
+// ---- Scope violation probes (called from C or from callbacks) ---------------
+
+fn probe_req_from_app(ctx: Host) -> Int {
+    return okcore_req_method_code(ctx);
+}
+
+fn probe_res_from_app(ctx: Host) -> Int {
+    return okcore_res_send_text(ctx, 200, "nope");
+}
+
+fn probe_job_from_app(ctx: Host) -> Int {
+    if okcore_job_is_cancelled(ctx) { return 1; }
+    return 0;
+}
+
+fn probe_progress_from_app(ctx: Host) -> Int {
+    return okcore_job_report_progress(ctx, 0, 1, "nope");
+}
+
+fn probe_wait_from_app(ctx: Host) -> Int {
+    return okcore_job_wait_ms(ctx, 1);
+}
+
+// ---- Route callback ---------------------------------------------------------
+
+fn okcore_on_route(ctx: Host, route_tag: Int, method: Int) -> Int {
+    if method <= 0 { return 400; }
+    if route_tag == 1 {
+        if okcore_res_begin_json(ctx, 200) != 0 { return 500; }
+        if okcore_res_json_bool(ctx, "ok", true) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "method", method) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    if route_tag == 2 {
+        // Same path as tag 1, registered on POST.
+        let id = okcore_job_start(ctx, 1, 2, 5);
+        if id <= 0 { return okcore_res_send_error(ctx, 500, "start failed"); }
+        if okcore_res_begin_json(ctx, 202) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "job_id", id) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    if route_tag == 3 {
+        let rc = okcore_app_request_shutdown(ctx);
+        if rc != 0 { return 500; }
+        return okcore_res_send_empty(ctx, 204);
+    }
+    // Scope violation probes inside REQ scope (each MUST trigger trap 8 -> HTTP 500).
+    if route_tag == 101 {
+        return okcore_route_register(ctx, okcore_method_get(), "/illegal", 99);
+    }
+    if route_tag == 102 {
+        return okcore_app_serve(ctx);
+    }
+    if route_tag == 103 {
+        return okcore_job_report_progress(ctx, 0, 1, "illegal");
+    }
+    if route_tag == 104 {
+        return okcore_app_shutdown(ctx);
+    }
+    if route_tag == 105 {
+        // Trigger a job that tries to violate JOB scope.
+        let jid = okcore_job_start(ctx, 101, 0, 0);
+        if jid <= 0 { return okcore_res_send_error(ctx, 500, "start failed"); }
+        if okcore_res_begin_json(ctx, 202) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "job_id", jid) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    if route_tag == 106 {
+        let jid = okcore_job_start(ctx, 102, 0, 0);
+        if jid <= 0 { return okcore_res_send_error(ctx, 500, "start failed"); }
+        if okcore_res_begin_json(ctx, 202) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "job_id", jid) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    if route_tag == 108 {
+        let jid = okcore_job_start(ctx, 103, 0, 0);
+        if jid <= 0 { return okcore_res_send_error(ctx, 500, "start failed"); }
+        if okcore_res_begin_json(ctx, 202) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "job_id", jid) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    if route_tag == 109 {
+        let jid = okcore_job_start(ctx, 104, 0, 0);
+        if jid <= 0 { return okcore_res_send_error(ctx, 500, "start failed"); }
+        if okcore_res_begin_json(ctx, 202) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "job_id", jid) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    if route_tag == 107 {
+        let id_q = okcore_req_query_int(ctx, "id");
+        if id_q.status != okcore_param_ok() { return okcore_res_send_error(ctx, 400, "bad id"); }
+        let st = okcore_job_status(ctx, id_q.value);
+        if not st.found { return okcore_res_send_error(ctx, 404, "not found"); }
+        if okcore_res_begin_json(ctx, 200) != 0 { return 500; }
+        if okcore_res_json_int(ctx, "state", st.state) != 0 { return 500; }
+        if okcore_res_send_json(ctx) != 0 { return 500; }
+        return 0;
+    }
+    return okcore_res_send_error(ctx, 404, "unknown");
+}
+
+// ---- Job callback -----------------------------------------------------------
+
+fn okcore_on_job(ctx: Host, job_tag: Int, job_id: Int, arg1: Int, arg2: Int) -> Int {
+    if job_id <= 0 { return -1; }
+    if job_tag == 1 {
+        let steps = clamp(arg1, 1, 10);
+        let delay = clamp(arg2, 0, 50);
+        for i in 0..steps {
+            if okcore_job_is_cancelled(ctx) { return -1; }
+            let p = okcore_job_report_progress(ctx, i + 1, steps, "step");
+            if p != 0 { return -1; }
+            if delay > 0 {
+                let w = okcore_job_wait_ms(ctx, delay);
+                if w != okcore_wait_done() { return -1; }
+            }
+        }
+        return 0;
+    }
+    // Scope violation probes inside JOB scope (each MUST trigger trap 8 -> failed).
+    if job_tag == 101 {
+        // Attempt unbounded re-entry by starting a job from inside a job.
+        return okcore_job_start(ctx, 1, 1, 0);
+    }
+    if job_tag == 102 {
+        return okcore_res_send_text(ctx, 200, "illegal");
+    }
+    if job_tag == 103 {
+        return okcore_app_serve(ctx);
+    }
+    if job_tag == 104 {
+        return okcore_route_register(ctx, okcore_method_get(), "/illegal", 88);
+    }
+    return -1;
+}
+
+// ---- Contract checks executed in APP scope ----------------------------------
+
+fn check_invalid_registrations(ctx: Host) -> Int {
+    let m_get = okcore_method_get();
+    let m_head = okcore_method_head();
+    let m_post = okcore_method_post();
+    let err_inv = okcore_err_invalid();
+    let err_dup = okcore_err_exists();
+    let err_st = okcore_err_state();
+    let err_nf = okcore_err_not_found();
+
+    // Serve with zero routes must fail cleanly with OKCORE_ERR_INVALID.
+    if okcore_app_serve(ctx) != err_inv { return 10; }
+
+    // Job start before jobs_init must fail with OKCORE_ERR_STATE.
+    if okcore_job_start(ctx, 1, 0, 0) != err_st { return 11; }
+
+    // Invalid jobs_init args.
+    if okcore_jobs_init(ctx, 0, 8) != err_inv { return 12; }
+    if okcore_jobs_init(ctx, 1, 0) != err_inv { return 13; }
+    if okcore_jobs_init(ctx, 65, 8) != err_inv { return 14; }
+
+    // Valid jobs_init, then duplicate init must fail.
+    if okcore_jobs_init(ctx, 2, 16) != 0 { return 15; }
+    if okcore_jobs_init(ctx, 1, 4) != err_st { return 16; }
+
+    // Invalid job registrations.
+    if okcore_job_register(ctx, 0, "ok") != err_inv { return 17; }
+    if okcore_job_register(ctx, -3, "ok") != err_inv { return 18; }
+    if okcore_job_register(ctx, 1, "") != err_inv { return 19; }
+    if okcore_job_register(ctx, 1, "bad kind") != err_inv { return 20; }
+    if okcore_job_register(ctx, 1, "bad/kind") != err_inv { return 21; }
+
+    // Valid job registrations + duplicates.
+    if okcore_job_register(ctx, 1, "ok_job") != 0 { return 22; }
+    if okcore_job_register(ctx, 1, "other") != err_dup { return 23; }
+    if okcore_job_register(ctx, 2, "ok_job") != err_dup { return 24; }
+    if okcore_job_register(ctx, 101, "trap_reentry") != 0 { return 25; }
+    if okcore_job_register(ctx, 102, "trap_res") != 0 { return 26; }
+    if okcore_job_register(ctx, 103, "trap_serve") != 0 { return 26; }
+    if okcore_job_register(ctx, 104, "trap_route") != 0 { return 26; }
+
+    // Unregistered tag start and invalid/unknown cancel.
+    if okcore_job_start(ctx, 999, 0, 0) != err_nf { return 27; }
+    if okcore_job_start(ctx, 0, 0, 0) != err_inv { return 28; }
+    if okcore_job_cancel(ctx, 0) != err_inv { return 29; }
+    if okcore_job_cancel(ctx, 99999) != err_nf { return 30; }
+    let missing = okcore_job_status(ctx, 99999);
+    if missing.found { return 31; }
+
+    // Invalid route registrations.
+    if okcore_route_register(ctx, m_get, "", 1) != err_inv { return 40; }
+    if okcore_route_register(ctx, m_get, "no-slash", 1) != err_inv { return 41; }
+    if okcore_route_register(ctx, m_get, "/has?query=1", 1) != err_inv { return 42; }
+    if okcore_route_register(ctx, m_get, "/has#frag", 1) != err_inv { return 43; }
+    if okcore_route_register(ctx, m_get, "/has space", 1) != err_inv { return 44; }
+    if okcore_route_register(ctx, m_get, "/a/../b", 1) != err_inv { return 45; }
+    if okcore_route_register(ctx, m_get, "/a/./b", 1) != err_inv { return 46; }
+    if okcore_route_register(ctx, m_get, "/a//b", 1) != err_inv { return 47; }
+    if okcore_route_register(ctx, m_get, "/a\\b", 1) != err_inv { return 48; }
+    if okcore_route_register(ctx, m_head, "/ok", 1) != err_inv { return 49; }
+    if okcore_route_register(ctx, 0, "/ok", 1) != err_inv { return 50; }
+    if okcore_route_register(ctx, 99, "/ok", 1) != err_inv { return 51; }
+    if okcore_route_register(ctx, m_get, "/ok", 0) != err_inv { return 52; }
+    if okcore_route_register(ctx, m_get, "/ok", -1) != err_inv { return 53; }
+
+    // Valid routes + duplicate rejection + multi-method same path allowed.
+    if okcore_route_register(ctx, m_get, "/ok", 1) != 0 { return 54; }
+    if okcore_route_register(ctx, m_get, "/ok", 2) != err_dup { return 55; }
+    if okcore_route_register(ctx, m_post, "/ok", 2) != 0 { return 56; }
+    if okcore_route_register(ctx, m_post, "/ok", 9) != err_dup { return 57; }
+    if okcore_route_register(ctx, m_post, "/stop", 3) != 0 { return 58; }
+
+    // Trap probe routes.
+    if okcore_route_register(ctx, m_get, "/trap/reg", 101) != 0 { return 59; }
+    if okcore_route_register(ctx, m_get, "/trap/serve", 102) != 0 { return 60; }
+    if okcore_route_register(ctx, m_get, "/trap/progress", 103) != 0 { return 61; }
+    if okcore_route_register(ctx, m_get, "/trap/shutdown", 104) != 0 { return 62; }
+    if okcore_route_register(ctx, m_post, "/trap/job_reentry", 105) != 0 { return 63; }
+    if okcore_route_register(ctx, m_post, "/trap/job_res", 106) != 0 { return 64; }
+    if okcore_route_register(ctx, m_post, "/trap/job_serve", 108) != 0 { return 66; }
+    if okcore_route_register(ctx, m_post, "/trap/job_route", 109) != 0 { return 67; }
+    if okcore_route_register(ctx, m_get, "/job", 107) != 0 { return 65; }
+
+    return 0;
+}
+
+fn app_main(ctx: Host) -> Int {
+    let rc = check_invalid_registrations(ctx);
+    if rc != 0 { return rc; }
+
+    let s = okcore_app_serve(ctx);
+    if s != 0 { return 70; }
+
+    // Post-serve state checks: registrations and double-serve must fail with OKCORE_ERR_STATE.
+    let err_st = okcore_err_state();
+    if okcore_route_register(ctx, okcore_method_get(), "/late", 90) != err_st { return 71; }
+    if okcore_job_register(ctx, 90, "late") != err_st { return 72; }
+    if okcore_app_serve(ctx) != err_st { return 73; }
+
+    if okcore_app_shutdown(ctx) != 0 { return 74; }
+    return 0;
+}

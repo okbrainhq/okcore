@@ -1,0 +1,25 @@
+fn shrink(src: Bytes, dst: Bytes, width: Int, height: Int) -> Int {
+    if width < 0 or width > 32768 or height < 0 or height > 32768 {
+        return -1;
+    }
+    let out_w = width / 2;
+    let out_h = height / 2;
+    if len(src) != width * height * 3 or len(dst) != out_w * out_h * 3 {
+        return -1;
+    }
+    let src_row = width * 3;
+    let dst_row = out_w * 3;
+    for oy in 0..out_h {
+        let top = 2 * oy * src_row;
+        let out = oy * dst_row;
+        for ox in 0..out_w {
+            for c in 0..3 {
+                let s = top + 6 * ox + c;
+                let below = s + src_row;
+                let sum = src[s] + src[s + 3] + src[below] + src[below + 3];
+                dst[out + 3 * ox + c] = (sum + 2) / 4;
+            }
+        }
+    }
+    return len(dst);
+}

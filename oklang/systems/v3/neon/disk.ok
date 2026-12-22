@@ -1,0 +1,31 @@
+fn copy(input: File, output: File, scratch: Bytes, start: Int, count: Int) -> Int {
+    let cap = len(scratch);
+    if start < 0 or count < 0 or cap <= 0 {
+        return -1;
+    }
+    if count > 9223372036854775807 - start {
+        return -1;
+    }
+    let full_chunks = count / cap;
+    let rem = count % cap;
+    let num_chunks = if rem > 0 then full_chunks + 1 else full_chunks;
+    for step in 0..num_chunks {
+        let out_off = step * cap;
+        let remaining = count - out_off;
+        let chunk = if remaining < cap then remaining else cap;
+        let in_off = start + out_off;
+        let got = read_at(input, scratch, in_off, chunk);
+        if got != chunk {
+            return -2;
+        }
+        let wrote = write_at(output, scratch, out_off, chunk);
+        if wrote != chunk {
+            return -2;
+        }
+    }
+    let synced = sync(output);
+    if synced != 0 {
+        return -3;
+    }
+    return count;
+}

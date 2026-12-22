@@ -1,0 +1,30 @@
+// image.ok: 2x2 box-filter downscale of a tightly packed RGB8 image
+fn shrink(src: Bytes, dst: Bytes, width: Int, height: Int) -> Int {
+    if width < 0 or width > 32768 or height < 0 or height > 32768 {
+        return -1;
+    }
+    let out_w = width / 2;
+    let out_h = height / 2;
+    let src_row = width * 3;
+    let dst_row = out_w * 3;
+    if len(src) != src_row * height or len(dst) != dst_row * out_h {
+        return -1;
+    }
+    for oy in 0..out_h {
+        let top = 2 * oy * src_row;
+        let bottom = top + src_row;
+        let out_base = oy * dst_row;
+        for ox in 0..out_w {
+            let left = 6 * ox;
+            let out_px = out_base + 3 * ox;
+            for c in 0..3 {
+                let s00 = src[top + left + c];
+                let s10 = src[top + left + 3 + c];
+                let s01 = src[bottom + left + c];
+                let s11 = src[bottom + left + 3 + c];
+                dst[out_px + c] = (s00 + s10 + s01 + s11 + 2) / 4;
+            }
+        }
+    }
+    return len(dst);
+}

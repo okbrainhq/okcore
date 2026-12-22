@@ -1,0 +1,27 @@
+# id|expected|op|usable|n|len|current|avail|reserve
+unusable-beats-invalid|unavailable|unknown|false|0|0|0|0|0
+unusable-beats-overflow|unavailable|write|false|9223372036854775807|1|0|-9223372036854775808|9223372036854775807
+unusable-resize|unavailable|resize|false|1|0|0|10|0
+invalid-beats-overflow|invalid|unknown|true|9223372036854775807|9223372036854775807|0|-9223372036854775808|9223372036854775807
+empty-op|invalid||true|0|0|0|0|0
+case-sensitive-op|invalid|Write|true|0|0|0|0|0
+space-in-op|invalid|write now|true|0|0|0|0|0
+resize-ignores-extremes|ok|resize|true|1|9223372036854775807|9223372036854775807|1|0
+resize-zero-ignores-extremes|ok|resize|true|0|9223372036854775807|9223372036854775807|0|0
+resize-exact-budget|ok|resize|true|7|100|90|9|2
+resize-one-over-budget|no_space|resize|true|8|0|0|9|2
+reserve-exceeds-avail-zero-need|no_space|resize|true|0|0|0|1|2
+minimum-avail-is-clamped|ok|resize|true|0|0|0|-9223372036854775808|0
+minimum-reserve-is-clamped|ok|resize|true|9223372036854775807|0|0|9223372036854775807|-9223372036854775808
+both-clamped|ok|write|true|0|0|0|-9223372036854775808|-9223372036854775808
+minimum-avail-with-max-reserve|no_space|write|true|0|0|0|-9223372036854775808|9223372036854775807
+write-sum-dominates|no_space|write|true|8|3|4|11|1
+write-current-dominates|no_space|write|true|2|1|9|9|1
+write-current-exact|ok|write|true|3|2|11|13|2
+write-sum-exact|ok|write|true|7|5|2|17|5
+write-max-sum-exact|ok|write|true|9223372036854775806|1|0|9223372036854775807|0
+write-max-current|ok|write|true|0|0|9223372036854775807|9223372036854775807|0
+write-max-current-short|no_space|write|true|0|0|9223372036854775807|9223372036854775807|1
+write-overflow-before-budget|too_large|write|true|9223372036854775807|1|0|0|1
+write-overflow-both-max|too_large|write|true|9223372036854775807|9223372036854775807|9223372036854775807|9223372036854775807|0
+write-max-len|ok|write|true|0|9223372036854775807|1|9223372036854775807|0

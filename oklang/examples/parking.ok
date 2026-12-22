@@ -1,0 +1,13 @@
+// parking.ok: fee in cents
+fn parking_fee(minutes: Int, vehicle: Text, member: Bool) -> Int {
+    let hours = (minutes + 59) / 60;          // round up
+    if minutes <= 15 or vehicle == "bike" {
+        return 0;
+    }
+    if vehicle == "truck" and not member {
+        return hours * 900;
+    } else if member {
+        return hours * 250;
+    }
+    return hours * 400;
+}

@@ -1,0 +1,8 @@
+// A second root in the same C program. It shares the module v7types, which has no
+// functions of its own, with v7app.ok.
+use v7types;
+
+fn v7_other(ctx: Host, a: Pair) -> Pair {
+    let b = v7_swap(ctx, a);
+    return Pair { x: b.x + 1, y: b.y + 1 };
+}

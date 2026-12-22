@@ -1,0 +1,13 @@
+fn frames(length: Int, hasFrom: Bool, start: Int, hasTo: Bool, end: Int) -> Int {
+    if length <= 0 { return -1; }
+    if hasFrom and (start < 0 or start >= length) { return -1; }
+    if hasTo and (end <= 0 or end > length) { return -1; }
+
+    if hasFrom {
+        if not hasTo { return length - start; }
+        if end <= start { return -1; }
+        return end - start;
+    }
+    if hasTo { return end; }
+    return length;
+}
