@@ -1,0 +1,17 @@
+fn frames(length: Int, hasFrom: Bool, start: Int, hasTo: Bool, end: Int) -> Int {
+    // Each case checks 0 <= lower < upper <= length before subtracting.
+    if hasFrom and hasTo {
+        if start >= 0 and start < end and end <= length { return end - start; }
+        return -1;
+    }
+    if hasFrom {
+        if start >= 0 and start < length { return length - start; }
+        return -1;
+    }
+    if hasTo {
+        if end > 0 and end <= length { return end; }
+        return -1;
+    }
+    if length > 0 { return length; }
+    return -1;
+}

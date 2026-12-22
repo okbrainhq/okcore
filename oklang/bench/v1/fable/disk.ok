@@ -1,0 +1,39 @@
+// disk.ok: does a resize/write patch fit the space budget?
+//
+// budget = max(avail, 0) - max(reserve, 0). It is never computed directly.
+// Instead "x <= budget" is written as two overflow-safe tests:
+//   cap: x <= 0 or x <= avail                      (x <= max(avail, 0))
+//   res: reserve <= 0 or x <= -reserve
+//        or (avail > 0 and x <= avail - reserve)   (x <= max(avail, 0) - reserve)
+// -reserve and avail - reserve are only evaluated when their operands are
+// positive, so neither can overflow.
+fn patch(op: Text, usable: Bool, n: Int, len: Int, current: Int, avail: Int, reserve: Int) -> Text {
+    if not usable {
+        return "unavailable";
+    }
+    if op == "resize" {
+        let n_cap = n <= 0 or n <= avail;
+        let n_res = reserve <= 0 or n <= -reserve or (avail > 0 and n <= avail - reserve);
+        if n_cap and n_res {
+            return "ok";
+        }
+        return "no_space";
+    }
+    if op != "write" {
+        return "invalid";
+    }
+    // The mathematical sum n + len must fit in Int.
+    if len > 0 and n > 9223372036854775807 - len {
+        return "too_large";
+    }
+    let sum = n + len;
+    // max(current, sum) <= budget exactly when both are <= budget.
+    let cur_cap = current <= 0 or current <= avail;
+    let cur_res = reserve <= 0 or current <= -reserve or (avail > 0 and current <= avail - reserve);
+    let sum_cap = sum <= 0 or sum <= avail;
+    let sum_res = reserve <= 0 or sum <= -reserve or (avail > 0 and sum <= avail - reserve);
+    if cur_cap and cur_res and sum_cap and sum_res {
+        return "ok";
+    }
+    return "no_space";
+}

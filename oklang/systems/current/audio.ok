@@ -1,0 +1,10 @@
+fn mix(a: Samples, b: Samples, dst: Samples) -> Int {
+    let n = len(a);
+    if len(b) != n or len(dst) != n {
+        return -1;
+    }
+    for i in 0..n {
+        dst[i] = clamp((3 * a[i] + 2 * b[i]) / 4, -32768, 32767);
+    }
+    return n;
+}

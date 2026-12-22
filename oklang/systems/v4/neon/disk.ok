@@ -1,0 +1,23 @@
+fn copy(input: File, output: File, scratch: Bytes, start: Int, count: Int) -> Int {
+    let buf_len = len(scratch);
+    if start < 0 or count < 0 or (not add_fits(start, count)) or buf_len <= 0 {
+        return -1;
+    }
+    for offset in 0..count step buf_len {
+        let remaining = count - offset;
+        let chunk = min(buf_len, remaining);
+        let n_read = read_at(input, scratch, start + offset, chunk);
+        if n_read != chunk {
+            return -2;
+        }
+        let n_written = write_at(output, scratch, offset, chunk);
+        if n_written != chunk {
+            return -2;
+        }
+    }
+    let synced = sync(output);
+    if synced != 0 {
+        return -3;
+    }
+    return count;
+}

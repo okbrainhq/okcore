@@ -1,0 +1,1343 @@
+--- a/src/ok.c
++++ b/src/ok.c
+@@ -10,9 +10,5 @@
+  *
+- * The words added after v0.2 (var, for, in, step, Bytes, Samples, File and the
+- * built-in function names) are recognized by position and are not reserved, so
+- * every older program keeps its meaning.
+- *
+- * The emitted C checks every operation that can fail, except where that is
+- * proven unnecessary in one of two ways (see "static ranges" and "loop
+- * preflight" below). There is no option that turns checks off.
++ * The words added in v0.3 (var, for, in, Bytes, Samples, File and the built-in
++ * function names) are recognized by position and are not reserved, so every
++ * v0.2 program keeps its meaning.
+  */
+@@ -95,3 +91,3 @@
+ static Token tok;
+-static bool v1; /* v0.1 rules: nothing from later versions, 'then' is a name */
++static bool v1; /* v0.1 rules: nothing from v0.2 or v0.3, 'then' is a name */
+ 
+@@ -245,6 +241,5 @@
+ 
+-typedef enum { B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, NBUILTINS } Builtin;
++typedef enum { B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, NBUILTINS } Builtin;
+ static const struct {
+     const char *name, *usage;
+-    Type result;
+     int nargs;
+@@ -252,14 +247,6 @@
+ } builtins[NBUILTINS] = {
+-    { "len", "len(buffer)", TY_INT, 1, { TY_BYTES } },
+-    { "read_at", "read_at(file, bytes, offset, count)", TY_INT, 4, { TY_FILE, TY_BYTES, TY_INT, TY_INT } },
+-    { "write_at", "write_at(file, bytes, offset, count)", TY_INT, 4, { TY_FILE, TY_BYTES, TY_INT, TY_INT } },
+-    { "sync", "sync(file)", TY_INT, 1, { TY_FILE } },
+-    { "add_fits", "add_fits(x, y)", TY_BOOL, 2, { TY_INT, TY_INT } },
+-    { "min", "min(a, b)", TY_INT, 2, { TY_INT, TY_INT } },
+-    { "clamp", "clamp(x, lo, hi)", TY_INT, 3, { TY_INT, TY_INT, TY_INT } },
+-};
+-
+-/* The elements of a buffer, by buffer type. */
+-static const struct { const char *c, *suffix; int lo, hi; } elem[] = {
+-    [TY_BYTES] = { "uint8_t", "u8", 0, 255 }, [TY_SAMPLES] = { "int16_t", "i16", -32768, 32767 }
++    { "len", "len(buffer)", 1, { TY_BYTES } },
++    { "read_at", "read_at(file, bytes, offset, count)", 4, { TY_FILE, TY_BYTES, TY_INT, TY_INT } },
++    { "write_at", "write_at(file, bytes, offset, count)", 4, { TY_FILE, TY_BYTES, TY_INT, TY_INT } },
++    { "sync", "sync(file)", 1, { TY_FILE } },
+ };
+@@ -282,7 +269,2 @@
+     struct Expr *args[MAX_ARGS];
+-    int64_t lo, hi;     /* Int: every value this expression can give is in lo..hi */
+-    bool safe;          /* Int: the ranges of the operands prove that the operation itself cannot trap */
+-    int proven;         /* the last loop preflight whose success proves the same (or that the index is valid) */
+-    bool is_var;        /* E_VAR: the name of a 'var' */
+-    struct Stmt *let;   /* E_VAR: its 'let', if any */
+ } Expr;
+@@ -301,8 +283,2 @@
+     Expr *e2;           /* S_STORE value; S_FOR end */
+-    Expr *e3;           /* S_FOR step, or NULL */
+-    int64_t lo, hi;     /* S_FOR: range of the loop index */
+-    bool never;         /* S_FOR: the ranges prove that the body never runs */
+-    int proven;         /* S_STORE: like Expr.proven, for the index */
+-    bool indexes;       /* S_LET: an index or the bound of a loop depends on it */
+-    struct Stmt *prev;  /* S_LET: the one before it in the source */
+     struct Stmt *then_body, *else_body; /* S_IF, S_FOR; else-if is a one-statement body */
+@@ -320,4 +296,2 @@
+     SymKind kind;
+-    int64_t lo, hi;     /* Int: range of its values */
+-    Stmt *let;          /* K_LET */
+ } Sym;
+@@ -375,4 +349,2 @@
+     e->col = c;
+-    e->lo = INT64_MIN;
+-    e->hi = INT64_MAX;
+     return e;
+@@ -430,4 +402,4 @@
+     if (f == NBUILTINS)
+-        fail(tok.line, tok.col, "unknown function '%.*s'; only len, read_at, write_at, sync, add_fits, min "
+-                                "and clamp can be called, other function calls are not supported", (int)name.len, name.s);
++        fail(tok.line, tok.col, "unknown function '%.*s'; only len, read_at, write_at and sync can be called, "
++                                "other function calls are not supported", (int)name.len, name.s);
+     Expr *e = new_expr(E_CALL, name.line, name.col);
+@@ -649,3 +621,3 @@
+ 
+-/* The rest of a loop after "for": NAME "in" expr ".." expr [ "step" expr ] block */
++/* The rest of a loop after "for": NAME "in" expr ".." expr block */
+ static Stmt *parse_for(Stmt *s) {
+@@ -660,6 +632,2 @@
+     s->e2 = parse_expr();
+-    if (is_name(&tok, "step")) { /* no expression goes on with a name, so 'step' stays usable as one */
+-        next();
+-        s->e3 = parse_expr();
+-    }
+     s->then_body = parse_block();
+@@ -750,4 +718,3 @@
+         expect(T_COLON, "':' and a type after the parameter name");
+-        fn.params[fn.nparams++] = (Sym){ name.s, name.len, parse_type(true), name.line, name.col, K_PARAM,
+-                                        INT64_MIN, INT64_MAX, NULL };
++        fn.params[fn.nparams++] = (Sym){ name.s, name.len, parse_type(true), name.line, name.col, K_PARAM };
+     }
+@@ -762,109 +729,2 @@
+ 
+-/* ---------- static ranges ---------- */
+-
+-/* The checker gives every Int expression a range lo..hi that contains each
+- * value it can produce. Literals, buffer elements and loop indexes start the
+- * ranges, 'let' and the operators pass them on, and everything else (a
+- * parameter, a 'var', a length) can be any Int. An operation that traps
+- * produces no value, so a range never has to go beyond Int. */
+-
+-static int64_t min64(int64_t a, int64_t b) { return a < b ? a : b; }
+-static int64_t max64(int64_t a, int64_t b) { return a > b ? a : b; }
+-static bool is_constant(const Expr *e) { return e->lo == e->hi; }
+-
+-/* *r = a op b for + - *. If that does not fit in Int: false, and *r is the end
+- * of Int on that side. */
+-static bool fits(Tok op, int64_t a, int64_t b, int64_t *r) {
+-    bool over, up;
+-    if (op == T_PLUS) {
+-        over = b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b;
+-        up = b > 0;
+-    } else if (op == T_MINUS) {
+-        over = b > 0 ? a < INT64_MIN + b : a > INT64_MAX + b;
+-        up = b < 0;
+-    } else {
+-        over = a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a)
+-                     : (b > 0 ? a < INT64_MIN / b : a != 0 && b < INT64_MAX / a);
+-        up = (a > 0) == (b > 0);
+-    }
+-    *r = over ? (up ? INT64_MAX : INT64_MIN) : op == T_PLUS ? a + b : op == T_MINUS ? a - b : a * b;
+-    return !over;
+-}
+-
+-/* Range and safety of e = a op b. */
+-static void range_arith(Expr *e, Tok op, const Expr *a, const Expr *b) {
+-    int64_t v;
+-    switch (op) {
+-    case T_PLUS:
+-        e->safe = fits(op, a->lo, b->lo, &e->lo);
+-        e->safe &= fits(op, a->hi, b->hi, &e->hi);
+-        break;
+-    case T_MINUS:
+-        e->safe = fits(op, a->lo, b->hi, &e->lo);
+-        e->safe &= fits(op, a->hi, b->lo, &e->hi);
+-        break;
+-    case T_STAR: /* the extremes are products of ends */
+-        e->safe = fits(op, a->lo, b->lo, &v);
+-        e->lo = e->hi = v;
+-        for (int i = 1; i < 4; i++) {
+-            e->safe &= fits(op, i & 1 ? a->hi : a->lo, i & 2 ? b->hi : b->lo, &v);
+-            e->lo = min64(e->lo, v);
+-            e->hi = max64(e->hi, v);
+-        }
+-        break;
+-    case T_SLASH:
+-        if (b->lo <= 0) break; /* may trap; e keeps the full range */
+-        e->safe = true;
+-        e->lo = a->lo / (a->lo < 0 ? b->lo : b->hi);
+-        e->hi = a->hi / (a->hi < 0 ? b->hi : b->lo);
+-        break;
+-    default: /* T_PERCENT: between 0 and a */
+-        e->safe = b->lo > 0;
+-        e->lo = min64(a->lo, 0);
+-        e->hi = max64(a->hi, 0);
+-        if (e->safe) {
+-            e->lo = max64(e->lo, 1 - b->hi);
+-            e->hi = min64(e->hi, b->hi - 1);
+-        }
+-    }
+-}
+-
+-static void range_call(Expr *e) {
+-    Expr *const *x = e->args;
+-    if (e->fn == B_MIN) {
+-        e->lo = min64(x[0]->lo, x[1]->lo);
+-        e->hi = min64(x[0]->hi, x[1]->hi);
+-    } else if (e->fn == B_CLAMP) {
+-        e->safe = x[1]->hi <= x[2]->lo; /* lo <= hi always holds */
+-        e->lo = min64(max64(x[0]->lo, x[1]->lo), x[2]->lo);
+-        e->hi = min64(max64(x[0]->hi, x[1]->hi), x[2]->hi);
+-    }
+-}
+-
+-/* Range of the index of a loop: start, start + step, ... below end. */
+-static void range_index(Stmt *s) {
+-    static const Expr one = { .kind = E_INT, .lo = 1, .hi = 1 };
+-    const Expr *a = s->e, *b = s->e2, *step = s->e3 ? s->e3 : &one;
+-    s->never = b->hi <= a->lo || step->hi <= 0;
+-    s->lo = INT64_MIN;
+-    s->hi = INT64_MAX;
+-    if (s->never) return;
+-    s->lo = a->lo;
+-    s->hi = b->hi - 1;
+-    if (is_constant(a) && is_constant(b) && is_constant(step)) { /* the exact last index */
+-        uint64_t from = (uint64_t)a->lo, by = (uint64_t)step->lo;
+-        s->hi = (int64_t)(from + ((uint64_t)s->hi - from) / by * by);
+-    }
+-}
+-
+-/* Marks the 'let' statements that an index or a loop bound mentions. */
+-static void mark_lets(const Expr *e) {
+-    if (!e || e->kind == E_INDEX) return; /* an index inside an index is marked by its own check */
+-    if (e->let) e->let->indexes = true;
+-    mark_lets(e->a);
+-    mark_lets(e->b);
+-    mark_lets(e->c);
+-    for (int i = 0; i < MAX_ARGS; i++) mark_lets(e->args[i]);
+-}
+-
+ /* ---------- type checker ---------- */
+@@ -873,3 +733,5 @@
+ static int nsyms;
+-static Stmt *last_let;
++static bool used[T_PERCENT + 1]; /* which checked arithmetic helpers to emit, by operator */
++static bool used_get[TY_FILE], used_put[TY_FILE]; /* checked element access, by buffer type */
++static bool used_call[NBUILTINS];
+ 
+@@ -881,3 +743,3 @@
+ 
+-static Sym *define(const char *s, size_t len, Type type, SymKind kind, int l, int c) {
++static void define(const char *s, size_t len, Type type, SymKind kind, int l, int c) {
+     Sym *old = lookup(s, len);
+@@ -887,4 +749,3 @@
+     if (nsyms == MAX_SYMS) fail(l, c, "more than %d names in scope", MAX_SYMS);
+-    syms[nsyms] = (Sym){ s, len, type, l, c, kind, INT64_MIN, INT64_MAX, NULL };
+-    return &syms[nsyms++];
++    syms[nsyms++] = (Sym){ s, len, type, l, c, kind };
+ }
+@@ -898,6 +759,2 @@
+     if (!sym) fail(e->line, e->col, "unknown name '%.*s'", (int)e->len, e->s);
+-    e->lo = sym->lo;
+-    e->hi = sym->hi;
+-    e->let = sym->let;
+-    e->is_var = sym->kind == K_VAR;
+     return e->type = sym->type;
+@@ -913,4 +770,3 @@
+     }
+-    range_call(e);
+-    e->type = builtins[e->fn].result;
++    used_call[e->fn] = true;
+ }
+@@ -925,3 +781,2 @@
+     if (t != TY_INT) fail(index->line, index->col, "an index must be Int but is %s", type_name[t]);
+-    mark_lets(index);
+     return sym->type;
+@@ -930,8 +785,5 @@
+ static Type check_expr(Expr *e) {
+-    static const Expr zero = { .kind = E_INT };
+     Type a, b, want;
+     switch (e->kind) {
+-    case E_INT:
+-        e->lo = e->hi = e->ival;
+-        return e->type = TY_INT;
++    case E_INT: return e->type = TY_INT;
+     case E_TEXT: return e->type = TY_TEXT;
+@@ -947,4 +799,3 @@
+         e->buf = check_element(e->s, e->len, e->line, e->col, e->a);
+-        e->lo = elem[e->buf].lo;
+-        e->hi = elem[e->buf].hi;
++        used_get[e->buf] = true;
+         return e->type = TY_INT;
+@@ -952,3 +803,3 @@
+         check_call(e);
+-        return e->type;
++        return e->type = TY_INT;
+     case E_NEG:
+@@ -956,3 +807,3 @@
+         if (a != TY_INT) fail(e->oline, e->ocol, "unary '-' needs an Int operand but got %s", type_name[a]);
+-        range_arith(e, T_MINUS, &zero, e->a);
++        used[T_MINUS] = true; /* -x is emitted as 0 - x */
+         return e->type = TY_INT;
+@@ -970,4 +821,2 @@
+                                         "but 'then' gives %s and 'else' gives %s", type_name[a], type_name[b]);
+-        e->lo = min64(e->b->lo, e->c->lo);
+-        e->hi = max64(e->b->hi, e->c->hi);
+         return e->type = a;
+@@ -993,3 +842,3 @@
+     }
+-    if (is_arith(e->op)) range_arith(e, e->op, e->a, e->b);
++    used[e->op] = true;
+     return e->type = want == TY_BOOL || is_compare(e->op) ? TY_BOOL : TY_INT;
+@@ -1014,13 +863,6 @@
+     int mark = nsyms;
+-    Type end = check_expr(s->e2), step = s->e3 ? check_expr(s->e3) : TY_INT;
++    Type end = check_expr(s->e2);
+     if (start != TY_INT) fail(s->e->line, s->e->col, "a loop bound must be Int but is %s", type_name[start]);
+     if (end != TY_INT) fail(s->e2->line, s->e2->col, "a loop bound must be Int but is %s", type_name[end]);
+-    if (step != TY_INT) fail(s->e3->line, s->e3->col, "a loop step must be Int but is %s", type_name[step]);
+-    mark_lets(s->e);
+-    mark_lets(s->e2);
+-    mark_lets(s->e3);
+-    range_index(s);
+-    Sym *index = define(s->name, s->len, TY_INT, K_INDEX, s->nline, s->ncol);
+-    index->lo = s->lo;
+-    index->hi = s->hi;
++    define(s->name, s->len, TY_INT, K_INDEX, s->nline, s->ncol);
+     check_block(s->then_body); /* it may run zero times, so its returns do not count */
+@@ -1032,3 +874,2 @@
+     int mark = nsyms;
+-    Sym *sym;
+     bool returned = false;
+@@ -1044,2 +885,3 @@
+                      s->name, type_name[value]);
++            used_put[s->type] = true;
+             continue;
+@@ -1054,9 +896,3 @@
+                 fail(s->e->line, s->e->col, "a 'var' holds an Int, but this value is %s; use 'let'", type_name[t]);
+-            sym = define(s->name, s->len, t, s->kind == S_VAR ? K_VAR : K_LET, s->nline, s->ncol);
+-            if (s->kind == S_VAR) break; /* any Int: a loop can assign it later */
+-            sym->lo = s->e->lo;
+-            sym->hi = s->e->hi;
+-            sym->let = s;
+-            s->prev = last_let;
+-            last_let = s;
++            define(s->name, s->len, t, s->kind == S_VAR ? K_VAR : K_LET, s->nline, s->ncol);
+             break;
+@@ -1097,4 +933,2 @@
+              (int)fn.name.len, fn.name.s, type_name[fn.ret]);
+-    for (const Stmt *s = last_let; s; s = s->prev) /* a 'let' mentions only earlier ones */
+-        if (s->indexes) mark_lets(s->e);
+ }
+@@ -1107,525 +941,24 @@
+ static const char *const c_type[] = { "int64_t ", "const char *", "bool ", "uint8_t *", "int16_t *", "int " };
++static const char *const c_elem[] = { "", "", "", "u8", "i16" }; /* suffix of the element helpers */
+ static int ntmp;
+ 
+-/* C functions that the generated one can call; only the used ones are printed.
+- * The _range functions compute, for loop preflights, the range of a op b from
+- * the ranges al..ah and bl..bh, or fail if a op b can trap. They must accept
+- * anything: a range is 0..0 after a failure, and has al > ah in an inner loop
+- * that never runs. */
+-typedef enum {
+-    H_ADD, H_SUB, H_MUL, H_DIV, H_MOD, H_ADD_FITS, H_MIN, H_MIN32, H_CLAMP, H_CLAMP32, H_COUNT, H_LAST,
+-    H_GET_U8, H_GET_I16, H_PUT_U8, H_PUT_I16, H_READ_AT, H_WRITE_AT, H_SYNC,
+-    H_ADD_RANGE, H_SUB_RANGE, H_MUL_RANGE, H_DIV_RANGE, H_MOD_RANGE, H_MIN_RANGE, H_MAX_RANGE, H_JOIN_RANGE,
+-    NHELPERS
+-} Helper;
+-
+-#define GET(suffix, type) \
+-    "static int ok_get_" suffix "(const " type " *p, int64_t n, int64_t i, int64_t *r) {\n" \
+-    "    if (i < 0 || i >= n) return OK_INDEX;\n" \
+-    "    *r = p[i];\n" \
+-    "    return OK_OK;\n" \
+-    "}\n"
+-#define PUT(suffix, type, lo, hi) \
+-    "static int ok_put_" suffix "(" type " *p, int64_t n, int64_t i, int64_t v) {\n" \
+-    "    if (i < 0 || i >= n) return OK_INDEX;\n" \
+-    "    if (v < " lo " || v > " hi ") return OK_NARROW;\n" \
+-    "    p[i] = (" type ")v;\n" \
+-    "    return OK_OK;\n" \
+-    "}\n"
+-#define TRANSFER(what, name, qualifier, function) \
+-    "/* One positional " what " of count bytes at p[0]; EINTR is the only retry. */\n" \
+-    "static int ok_" name "(int fd, " qualifier "uint8_t *p, int64_t n, int64_t offset, int64_t count, int64_t *r) {\n" \
+-    "    ssize_t done;\n" \
+-    "    if (offset < 0 || count < 0 || count > n) return OK_TRANSFER;\n" \
+-    "    do done = " function "(fd, p, (size_t)count, (off_t)offset); while (done < 0 && errno == EINTR);\n" \
+-    "    *r = done < 0 ? -1 : (int64_t)done;\n" \
+-    "    return OK_OK;\n" \
+-    "}\n"
+-#define RANGE(name) "static int ok_" name "_range(int64_t al, int64_t ah, int64_t bl, int64_t bh, int64_t *lo, int64_t *hi) {\n"
+-
+-static const struct { const char *name, *code; } helpers[NHELPERS] = {
+-    [H_ADD] = { "add",
+-        "static int ok_add(int64_t a, int64_t b, int64_t *r) {\n"
+-        "    if (b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b) return OK_OVERFLOW;\n"
+-        "    *r = a + b;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_SUB] = { "sub",
+-        "static int ok_sub(int64_t a, int64_t b, int64_t *r) {\n"
+-        "    if (b > 0 ? a < INT64_MIN + b : a > INT64_MAX + b) return OK_OVERFLOW;\n"
+-        "    *r = a - b;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_MUL] = { "mul",
+-        "static int ok_mul(int64_t a, int64_t b, int64_t *r) {\n"
+-        "    if (a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a)\n"
+-        "              : (b > 0 ? a < INT64_MIN / b : a != 0 && b < INT64_MAX / a)) return OK_OVERFLOW;\n"
+-        "    *r = a * b;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_DIV] = { "div",
+-        "static int ok_div(int64_t a, int64_t b, int64_t *r) {\n"
+-        "    if (b == 0) return OK_DIV_ZERO;\n"
+-        "    if (a == INT64_MIN && b == -1) return OK_OVERFLOW;\n"
+-        "    *r = a / b;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_MOD] = { "mod",
+-        "static int ok_mod(int64_t a, int64_t b, int64_t *r) {\n"
+-        "    if (b == 0) return OK_DIV_ZERO;\n"
+-        "    *r = b == -1 ? 0 : a % b; /* INT64_MIN % -1 would trap */\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_ADD_FITS] = { "add_fits",
+-        "static bool ok_add_fits(int64_t a, int64_t b) {\n"
+-        "    return b > 0 ? a <= INT64_MAX - b : a >= INT64_MIN - b;\n"
+-        "}\n" },
+-    [H_MIN] = { "min", "static int64_t ok_min(int64_t a, int64_t b) { return b < a ? b : a; }\n" },
+-    [H_MIN32] = { "min32", "static int32_t ok_min32(int32_t a, int32_t b) { return b < a ? b : a; }\n" },
+-    [H_CLAMP] = { "clamp",
+-        "static int ok_clamp(int64_t x, int64_t lo, int64_t hi, int64_t *r) {\n"
+-        "    if (lo > hi) return OK_CLAMP;\n"
+-        "    *r = x < lo ? lo : x > hi ? hi : x;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_CLAMP32] = { "clamp32", /* for lo <= hi */
+-        "static int32_t ok_clamp32(int32_t x, int32_t lo, int32_t hi) { return x < lo ? lo : x > hi ? hi : x; }\n" },
+-    [H_COUNT] = { "count",
+-        "/* How many of a, a + step, a + 2 * step, ... are below b, for step > 0. The\n"
+-        " * distance between two Ints always fits in uint64_t. */\n"
+-        "static uint64_t ok_count(int64_t a, int64_t b, int64_t step) {\n"
+-        "    return a < b ? ((uint64_t)b - (uint64_t)a - 1) / (uint64_t)step + 1 : 0;\n"
+-        "}\n" },
+-    [H_LAST] = { "last",
+-        "/* Upper limit of the index of an inner loop; exact when start, end and step do not vary. */\n"
+-        "static int ok_last(int64_t al, int64_t ah, int64_t bl, int64_t bh, int64_t sl, int64_t sh, int64_t *r) {\n"
+-        "    if (bh == INT64_MIN) return OK_OVERFLOW;\n"
+-        "    *r = bh - 1;\n"
+-        "    if (al == ah && bl == bh && sl == sh && sl > 0 && al < bl)\n"
+-        "        *r = (int64_t)((uint64_t)al + ((uint64_t)bl - (uint64_t)al - 1) / (uint64_t)sl * (uint64_t)sl);\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_GET_U8] = { "get_u8", GET("u8", "uint8_t") },
+-    [H_GET_I16] = { "get_i16", GET("i16", "int16_t") },
+-    [H_PUT_U8] = { "put_u8", PUT("u8", "uint8_t", "0", "255") },
+-    [H_PUT_I16] = { "put_i16", PUT("i16", "int16_t", "-32768", "32767") },
+-    [H_READ_AT] = { "read_at", TRANSFER("read", "read_at", "", "pread") },
+-    [H_WRITE_AT] = { "write_at", TRANSFER("write", "write_at", "const ", "pwrite") },
+-    [H_SYNC] = { "sync",
+-        "static int64_t ok_sync(int fd) {\n"
+-        "    int e;\n"
+-        "    do e = fsync(fd); while (e < 0 && errno == EINTR);\n"
+-        "    return e < 0 ? -1 : 0;\n"
+-        "}\n" },
+-    /* These two wrap around first and look at the result. When they compared like
+-     * ok_add, Clang 23.1.5 -O2 dropped a needed "lo >= 0" from a preflight: its
+-     * constraint-elimination pass is wrong about limits close to INT64_MIN. */
+-    [H_ADD_RANGE] = { "add_range", RANGE("add")
+-        "    *lo = (int64_t)((uint64_t)al + (uint64_t)bl);\n"
+-        "    *hi = (int64_t)((uint64_t)ah + (uint64_t)bh);\n"
+-        "    return (bl < 0) != (*lo < al) || (bh < 0) != (*hi < ah) ? OK_OVERFLOW : OK_OK;\n"
+-        "}\n" },
+-    [H_SUB_RANGE] = { "sub_range", RANGE("sub")
+-        "    *lo = (int64_t)((uint64_t)al - (uint64_t)bh);\n"
+-        "    *hi = (int64_t)((uint64_t)ah - (uint64_t)bl);\n"
+-        "    return (bh > 0) != (*lo < al) || (bl > 0) != (*hi < ah) ? OK_OVERFLOW : OK_OK;\n"
+-        "}\n" },
+-    [H_MUL_RANGE] = { "mul_range", RANGE("mul")
+-        "    int64_t v[4] = { 0, 0, 0, 0 };\n"
+-        "    const int e = ok_mul(al, bl, &v[0]) | ok_mul(al, bh, &v[1]) | ok_mul(ah, bl, &v[2]) | ok_mul(ah, bh, &v[3]);\n"
+-        "    *lo = *hi = v[0];\n"
+-        "    for (int i = 1; i < 4; i++) {\n"
+-        "        if (v[i] < *lo) *lo = v[i];\n"
+-        "        if (v[i] > *hi) *hi = v[i];\n"
+-        "    }\n"
+-        "    return e;\n"
+-        "}\n" },
+-    [H_DIV_RANGE] = { "div_range", RANGE("div")
+-        "    if (bl <= 0 || bl > bh) return OK_DIV_ZERO;\n"
+-        "    *lo = al / (al < 0 ? bl : bh);\n"
+-        "    *hi = ah / (ah < 0 ? bh : bl);\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_MOD_RANGE] = { "mod_range", RANGE("mod")
+-        "    if (bl <= 0 || bl > bh) return OK_DIV_ZERO;\n"
+-        "    *lo = al >= 0 ? 0 : al > -bh ? al : 1 - bh;\n"
+-        "    *hi = ah <= 0 ? 0 : ah < bh ? ah : bh - 1;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_MIN_RANGE] = { "min_range", RANGE("min")
+-        "    *lo = al < bl ? al : bl;\n"
+-        "    *hi = ah < bh ? ah : bh;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_MAX_RANGE] = { "max_range", RANGE("max")
+-        "    *lo = al > bl ? al : bl;\n"
+-        "    *hi = ah > bh ? ah : bh;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-    [H_JOIN_RANGE] = { "join_range", RANGE("join")
+-        "    *lo = al < bl ? al : bl;\n"
+-        "    *hi = ah > bh ? ah : bh;\n"
+-        "    return OK_OK;\n"
+-        "}\n" },
+-};
+-
+-typedef struct {
+-    bool helper[NHELPERS];
+-    bool step, clamp; /* the status codes OK_STEP and OK_CLAMP */
+-} Used;
+-static Used used;
+-
+-/* Marks a helper as used and returns its name. */
+-static const char *use(Helper h) {
+-    used.helper[h] = true;
+-    if (h == H_MUL_RANGE) use(H_MUL);
+-    if (h == H_CLAMP) used.clamp = true;
+-    return helpers[h].name;
++static void indent(int n) {
++    while (n-- > 0) fputs("    ", stdout);
+ }
+ 
+-/* The body is written to memory first: the helpers it turns out to need come
+- * before it in the C file, and a loop preflight that does not pay is dropped. */
+-static char *body;
+-static size_t body_len, body_cap;
+-
+-static void put(const char *fmt, ...) {
+-    for (;;) {
+-        va_list ap;
+-        va_start(ap, fmt);
+-        int n = vsnprintf(body ? body + body_len : NULL, body_cap - body_len, fmt, ap);
+-        va_end(ap);
+-        if (n < 0) fail_file("cannot format the output");
+-        if ((size_t)n < body_cap - body_len) {
+-            body_len += (size_t)n;
+-            return;
+-        }
+-        body_cap = 2 * body_cap + (size_t)n + 4096;
+-        body = realloc(body, body_cap);
+-        if (!body) fail_file("out of memory");
+-    }
++static const char *helper(Tok op) {
++    return op == T_PLUS ? "add" : op == T_MINUS ? "sub" : op == T_STAR ? "mul" : op == T_SLASH ? "div" : "mod";
+ }
+ 
+-/* Indentation, then the text. */
+-static void put_at(int in, const char *text) { put("%*s%s", 4 * in, "", text); }
+-
+-static void put_text(const char *s, size_t len) {
+-    put("\"");
++static void emit_text(const char *s, size_t len) {
++    putchar('"');
+     for (size_t i = 0; i < len; i++) {
+         unsigned char c = (unsigned char)s[i];
+-        if (c == '"' || c == '\\' || c == '?') put("\\%c", c); /* \? avoids trigraphs */
+-        else if (c >= 0x20 && c < 0x7f) put("%c", c);
+-        else put("\\%03o", c);
+-    }
+-    put("\"");
+-}
+-
+-static void int_constant(int64_t v, char *out) {
+-    if (v == INT64_MIN) snprintf(out, OPND, "INT64_MIN");
+-    else if (v < 0) snprintf(out, OPND, "(-INT64_C(%" PRId64 "))", -v);
+-    else snprintf(out, OPND, "INT64_C(%" PRId64 ")", v);
+-}
+-
+-/* Values that always fit are computed in int32_t: C compilers vectorize that
+- * far better than int64_t. */
+-static bool is_small(const Expr *e) { return e->lo >= INT32_MIN && e->hi <= INT32_MAX; }
+-
+-/* ---------- loop preflight ---------- */
+-
+-/* A loop that uses buffers is written twice, behind a preflight that runs once,
+- * before the loop:
+- *
+- *     bool ok_f = start < end;
+- *     if (ok_f) { compute the range of every index; ok_f &= it is inside the buffer; }
+- *     if (ok_f) { the loop without the checks that this proved unnecessary }
+- *     else      { the loop with all checks }
+- *
+- * The preflight computes ranges at run time by the rules of the static ranges,
+- * but from the values that parameters, lengths and outer names have just
+- * before the loop. It cannot trap, it reads no buffer and no 'var' that the
+- * loop assigns, so nothing the loop writes, overlapping buffers included, can
+- * make it wrong. When it fails, the second copy does the writes that precede
+- * the error and reports it, as if there were no preflight.
+- *
+- * An outer loop takes the loops in it along if every index in the nest can be
+- * computed. Otherwise the inner loops are tried on their own. An innermost loop
+- * may keep the checks of some of its indexes. */
+-
+-typedef struct {
+-    bool ok;            /* the range is known */
+-    bool fixed;         /* and is the constants min..max */
+-    int64_t min, max;
+-    char lo[OPND], hi[OPND]; /* C operands */
+-} Range;
+-
+-static struct {
+-    int id;             /* of the current or last preflight; what it proves is marked with it */
+-    int flag;           /* number of its ok_f */
+-    int proven, open;   /* indexes that it covers and does not cover */
+-    bool nested, files; /* the loop contains another loop, a file operation */
+-    struct { const char *name; size_t len; Range range; } names[MAX_SYMS]; /* defined in the loop */
+-    int nnames;
+-    struct { const char *name; size_t len; } assigned[MAX_SYMS]; /* each 'var' that it assigns */
+-    int nassigned;
+-} pre;
+-static int fast;        /* writing the fast copy after this preflight */
+-static bool checked;    /* writing the copy with all checks: no more preflights */
+-
+-static Range no_range(void) { return (Range){ .ok = false }; }
+-
+-static Range constants(int64_t lo, int64_t hi) {
+-    Range r = { .ok = true, .fixed = true, .min = lo, .max = hi };
+-    int_constant(lo, r.lo);
+-    int_constant(hi, r.hi);
+-    return r;
+-}
+-
+-/* What the checker knows about e, if that is a limit on both sides. */
+-static Range static_range(int64_t lo, int64_t hi) {
+-    return lo > INT64_MIN && hi < INT64_MAX ? constants(lo, hi) : no_range();
+-}
+-
+-static Range operand_range(const char *prefix, const char *s, size_t len) {
+-    Range r = { .ok = true };
+-    snprintf(r.lo, OPND, "%s%.*s", prefix, (int)len, s);
+-    snprintf(r.hi, OPND, "%s", r.lo);
+-    return r;
+-}
+-
+-/* The two operands of a new range variable. */
+-static Range new_range(void) {
+-    Range r = { .ok = true };
+-    ntmp++;
+-    snprintf(r.lo, OPND, "ok_l%d", ntmp);
+-    snprintf(r.hi, OPND, "ok_h%d", ntmp);
+-    return r;
+-}
+-
+-static Range combine(Helper h, const Range *a, const Range *b, int in) {
+-    Range r = new_range();
+-    put_at(in, "");
+-    put("int64_t %s = 0, %s = 0;\n", r.lo, r.hi);
+-    put_at(in, "");
+-    put("ok_f%d &= ok_%s(%s, %s, %s, %s, &%s, &%s) == OK_OK;\n", pre.flag, use(h), a->lo, a->hi, b->lo, b->hi, r.lo, r.hi);
+-    return r;
+-}
+-
+-static void define_range(const char *name, size_t len, Range r) {
+-    pre.names[pre.nnames].name = name; /* the checker has limited the visible names to MAX_SYMS */
+-    pre.names[pre.nnames].len = len;
+-    pre.names[pre.nnames++].range = r;
+-}
+-
+-static Range name_range(const Expr *e) {
+-    for (int i = pre.nnames - 1; i >= 0; i--)
+-        if (pre.names[i].len == e->len && memcmp(pre.names[i].name, e->s, e->len) == 0) return pre.names[i].range;
+-    if (is_constant(e)) return constants(e->lo, e->hi);
+-    for (int i = 0; e->is_var && i < pre.nassigned; i++)
+-        if (pre.assigned[i].len == e->len && memcmp(pre.assigned[i].name, e->s, e->len) == 0) return no_range();
+-    return operand_range("ok_v_", e->s, e->len);
+-}
+-
+-/* Whether the range r of e starts below min, or most likely will: the checker
+- * may know a constant that e starts at. */
+-static bool starts_below(const Expr *e, const Range *r, int min) {
+-    return r->fixed ? r->min < min : e->lo >= INT32_MIN && e->lo < min;
+-}
+-
+-/* Tests that the index e with range i is valid for the buffer; false if that is
+- * not possible or not worth trying. */
+-static bool prove_index(const Expr *e, const Range *i, const char *buffer, size_t len, int in) {
+-    if (!i->ok || starts_below(e, i, 0)) {
+-        pre.open++;
+-        return false;
+-    }
+-    pre.proven++;
+-    put_at(in, "");
+-    put("ok_f%d &= ", pre.flag);
+-    if (!i->fixed && strcmp(i->lo, "INT64_C(0)") != 0) put("%s >= 0 && ", i->lo);
+-    put("%s < ok_n_%.*s;\n", i->hi, (int)len, buffer);
+-    return true;
+-}
+-
+-/* Covers the indexes in e. If wanted, also computes the range of e itself, and
+- * marks the operations in it that then cannot trap. */
+-static Range preflight_expr(Expr *e, bool wanted, int in) {
+-    Range a, b, c;
+-    Helper h;
+-    switch (e->kind) {
+-    case E_INT:
+-        return constants(e->ival, e->ival);
+-    case E_TEXT: case E_BOOL:
+-        return no_range();
+-    case E_VAR:
+-        return wanted ? name_range(e) : no_range();
+-    case E_INDEX:
+-        a = preflight_expr(e->a, true, in);
+-        if (prove_index(e->a, &a, e->s, e->len, in)) e->proven = pre.id;
+-        return constants(e->lo, e->hi);
+-    case E_NOT:
+-        preflight_expr(e->a, false, in);
+-        return no_range();
+-    case E_NEG:
+-        a = constants(0, 0);
+-        b = preflight_expr(e->a, wanted, in);
+-        h = H_SUB_RANGE;
+-        break;
+-    case E_IF:
+-        preflight_expr(e->a, false, in);
+-        a = preflight_expr(e->b, wanted, in);
+-        b = preflight_expr(e->c, wanted, in);
+-        h = H_JOIN_RANGE;
+-        break;
+-    case E_CALL:
+-        if (e->fn == B_LEN) return operand_range("ok_n_", e->args[0]->s, e->args[0]->len);
+-        if (e->fn == B_READ_AT || e->fn == B_WRITE_AT || e->fn == B_SYNC) {
+-            pre.files = true;
+-            return no_range();
+-        }
+-        a = preflight_expr(e->args[0], wanted, in);
+-        b = preflight_expr(e->args[1], wanted, in);
+-        h = H_MIN_RANGE;
+-        if (e->fn == B_MIN) { /* one upper limit is enough */
+-            if (!a.ok && e->args[0]->lo > INT64_MIN) a = constants(e->args[0]->lo, e->args[0]->hi);
+-            if (!b.ok && e->args[1]->lo > INT64_MIN) b = constants(e->args[1]->lo, e->args[1]->hi);
+-        } else if (e->fn == B_CLAMP) { /* min(max(x, lo), hi); x can be anything */
+-            c = preflight_expr(e->args[2], wanted, in);
+-            if (!a.ok) a = constants(e->args[0]->lo, e->args[0]->hi);
+-            if (wanted && b.ok && c.ok && !(a.fixed && b.fixed && c.fixed)) {
+-                a = combine(H_MAX_RANGE, &a, &b, in);
+-                return combine(H_MIN_RANGE, &a, &c, in);
+-            }
+-            return wanted ? static_range(e->lo, e->hi) : no_range();
+-        }
+-        break;
+-    default: /* E_BIN */
+-        if (!is_arith(e->op)) wanted = false;
+-        a = preflight_expr(e->a, wanted, in);
+-        b = preflight_expr(e->b, wanted, in);
+-        h = e->op == T_PLUS ? H_ADD_RANGE : e->op == T_MINUS ? H_SUB_RANGE : e->op == T_STAR ? H_MUL_RANGE
+-          : e->op == T_SLASH ? H_DIV_RANGE : H_MOD_RANGE;
+-    }
+-    if (!wanted || e->type != TY_INT) return no_range();
+-    if (!a.ok || !b.ok || (a.fixed && b.fixed)) return static_range(e->lo, e->hi);
+-    if ((h == H_DIV_RANGE || h == H_MOD_RANGE) && starts_below(e->b, &b, 1)) return static_range(e->lo, e->hi);
+-    e->proven = pre.id;
+-    return combine(h, &a, &b, in);
+-}
+-
+-static void preflight_block(Stmt *s, int in);
+-
+-/* A loop inside the one that the preflight is for. */
+-static void preflight_inner(Stmt *s, int in) {
+-    Range a = preflight_expr(s->e, true, in), b = preflight_expr(s->e2, true, in), c = no_range(), i;
+-    if (s->e3) c = preflight_expr(s->e3, true, in);
+-    pre.nested = true;
+-    if (s->never) return;
+-    if (!a.ok || !b.ok || (a.fixed && b.fixed && (!s->e3 || c.fixed))) {
+-        i = static_range(s->lo, s->hi);
+-    } else {
+-        i = new_range();
+-        put_at(in, "");
+-        put("int64_t %s = 0;\n", i.hi);
+-        put_at(in, "");
+-        if (c.ok) {
+-            put("ok_f%d &= ok_%s(%s, %s, %s, %s, %s, %s, &%s) == OK_OK;\n", pre.flag, use(H_LAST), a.lo, a.hi, b.lo, b.hi,
+-                c.lo, c.hi, i.hi);
+-        } else {
+-            put("ok_f%d &= ok_%s(%s, INT64_C(1), &%s) == OK_OK;\n", pre.flag, use(H_SUB), b.hi, i.hi);
+-        }
+-        snprintf(i.lo, OPND, "%s", a.lo);
+-    }
+-    define_range(s->name, s->len, i);
+-    preflight_block(s->then_body, in);
+-    pre.nnames--;
+-}
+-
+-static void preflight_block(Stmt *s, int in) {
+-    const int mark = pre.nnames;
+-    for (; s && !pre.files; s = s->next) {
+-        Range r;
+-        switch (s->kind) {
+-        case S_LET:
+-            r = preflight_expr(s->e, s->indexes && s->e->type == TY_INT, in);
+-            define_range(s->name, s->len, r);
+-            break;
+-        case S_VAR:
+-            preflight_expr(s->e, false, in);
+-            define_range(s->name, s->len, no_range());
+-            break;
+-        case S_STORE:
+-            r = preflight_expr(s->e, true, in);
+-            if (prove_index(s->e, &r, s->name, s->len, in)) s->proven = pre.id;
+-            preflight_expr(s->e2, false, in);
+-            break;
+-        case S_IF:
+-            preflight_expr(s->e, false, in);
+-            preflight_block(s->then_body, in);
+-            preflight_block(s->else_body, in);
+-            break;
+-        case S_FOR:
+-            preflight_inner(s, in);
+-            break;
+-        case S_RETURN: case S_ASSIGN:
+-            preflight_expr(s->e, false, in);
+-            break;
+-        }
+-    }
+-    pre.nnames = mark;
+-}
+-
+-/* Lists the names assigned in s; false if there are too many. */
+-static bool find_assigned(const Stmt *s) {
+-    for (; s; s = s->next) {
+-        if (!find_assigned(s->then_body) || !find_assigned(s->else_body)) return false;
+-        if (s->kind != S_ASSIGN) continue;
+-        int i = 0;
+-        while (i < pre.nassigned && !(pre.assigned[i].len == s->len && memcmp(pre.assigned[i].name, s->name, s->len) == 0)) i++;
+-        if (i == MAX_SYMS) return false;
+-        pre.assigned[i].name = s->name;
+-        pre.assigned[i].len = s->len;
+-        if (i == pre.nassigned) pre.nassigned++;
+-    }
+-    return true;
+-}
+-
+-/* Writes the preflight of loop s, unless a fast copy is not worth it: then it
+- * writes nothing and returns false. The operands are those of the loop; count
+- * is NULL for a loop without a step. */
+-static bool preflight(Stmt *s, const char *start, const char *end, const char *step, const char *count, int in) {
+-    if (s->never || (uint64_t)s->hi - (uint64_t)s->lo < 8) return false; /* a few passes at most */
+-    pre.proven = pre.open = pre.nnames = pre.nassigned = 0;
+-    pre.nested = pre.files = false;
+-    if (!find_assigned(s->then_body)) return false;
+-    const size_t old_len = body_len;
+-    const int old_tmp = ntmp;
+-    const Used old_used = used;
+-    Range index = new_range();
+-    pre.id++;
+-    pre.flag = ntmp;
+-    put_at(in, "");
+-    put("bool ok_f%d = %s < %s; /* whether no index in this loop can be out of range */\n", pre.flag, start, end);
+-    put_at(in, "");
+-    put("if (ok_f%d) {\n", pre.flag);
+-    if (is_constant(s->e) && is_constant(s->e2) && (!s->e3 || is_constant(s->e3))) {
+-        index = constants(s->lo, s->hi);
+-    } else {
+-        put_at(in + 1, "");
+-        if (count) put("const int64_t %s = (int64_t)((uint64_t)%s + (%s - 1) * (uint64_t)%s);\n", index.hi, start, count, step);
+-        else put("const int64_t %s = %s - 1;\n", index.hi, end);
+-        put_at(in + 1, "");
+-        put("(void)%s;\n", index.hi);
+-        snprintf(index.lo, OPND, "%s", start);
++        if (c == '"' || c == '\\' || c == '?') printf("\\%c", c); /* \? avoids trigraphs */
++        else if (c >= 0x20 && c < 0x7f) putchar(c);
++        else printf("\\%03o", c);
+     }
+-    define_range(s->name, s->len, index);
+-    preflight_block(s->then_body, in + 1);
+-    put_at(in, "}\n");
+-    if (pre.proven > 0 && !pre.files && !(pre.nested && pre.open > 0)) return true;
+-    body_len = old_len;
+-    ntmp = old_tmp;
+-    used = old_used;
+-    return false;
++    putchar('"');
+ }
+ 
+-/* ---------- statements and expressions ---------- */
+-
+ static void gen_expr(const Expr *e, int in, char *out);
+@@ -1633,3 +966,3 @@
+ static void gen_call(const Expr *e, int in, char *out) {
+-    char arg[3][OPND];
++    char arg[2][OPND];
+     const Expr *const *args = (const Expr *const *)e->args;
+@@ -1639,66 +972,18 @@
+     }
+-    const bool file = e->fn == B_READ_AT || e->fn == B_WRITE_AT || e->fn == B_SYNC;
+-    for (int i = file ? 2 : 0; i < builtins[e->fn].nargs; i++) gen_expr(args[i], in, arg[file ? i - 2 : i]);
+-    const int t = ++ntmp;
+-    const int n = file && e->fn != B_SYNC ? (int)args[1]->len : 0;
+-    put_at(in, "");
+-    switch (e->fn) {
+-    case B_SYNC:
+-        put("const int64_t ok_t%d = ok_%s(ok_v_%.*s);\n", t, use(H_SYNC), (int)args[0]->len, args[0]->s);
+-        break;
+-    case B_ADD_FITS:
+-        put("const bool ok_t%d = ok_%s(%s, %s);\n", t, use(H_ADD_FITS), arg[0], arg[1]);
+-        break;
+-    case B_MIN:
+-        if (is_small(args[0]) && is_small(args[1]))
+-            put("const int32_t ok_t%d = ok_%s((int32_t)%s, (int32_t)%s);\n", t, use(H_MIN32), arg[0], arg[1]);
+-        else
+-            put("const int64_t ok_t%d = ok_%s(%s, %s);\n", t, use(H_MIN), arg[0], arg[1]);
+-        break;
+-    case B_CLAMP:
+-        if (e->safe && is_small(args[0]) && is_small(args[1]) && is_small(args[2])) {
+-            put("const int32_t ok_t%d = ok_%s((int32_t)%s, (int32_t)%s, (int32_t)%s);\n", t, use(H_CLAMP32), arg[0], arg[1], arg[2]);
+-            break;
+-        }
+-        put("int64_t ok_t%d;\n", t);
+-        put_at(in, "");
+-        put("if ((ok_e = ok_%s(%s, %s, %s, &ok_t%d)) != OK_OK) return ok_e;\n", use(H_CLAMP), arg[0], arg[1], arg[2], t);
+-        break;
+-    default: /* read_at, write_at */
+-        put("int64_t ok_t%d;\n", t);
+-        put_at(in, "");
+-        put("if ((ok_e = ok_%s(ok_v_%.*s, ok_v_%.*s, ok_n_%.*s, %s, %s, &ok_t%d)) != OK_OK) return ok_e;\n",
+-            use(e->fn == B_READ_AT ? H_READ_AT : H_WRITE_AT), (int)args[0]->len, args[0]->s, n, args[1]->s, n, args[1]->s,
+-            arg[0], arg[1], t);
++    if (e->fn != B_SYNC) {
++        gen_expr(args[2], in, arg[0]);
++        gen_expr(args[3], in, arg[1]);
+     }
+-    snprintf(out, OPND, "ok_t%d", t);
+-}
+-
+-/* A new temporary = a op b, where e is the operation and x and y are its
+- * operands; x is NULL for a = 0. The only place that writes raw C arithmetic. */
+-static int gen_arith(const Expr *e, Tok op, const Expr *x, const char *a, const Expr *y, const char *b, int in) {
+-    static const Helper by_op[] = { H_ADD, H_SUB, H_MUL, H_DIV, H_MOD };
+-    const int t = ++ntmp;
+-    put_at(in, "");
+-    if (e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) {
+-        if (x) put("const int32_t ok_t%d = (int32_t)%s %s (int32_t)%s;\n", t, a, tok_text[op], b);
+-        else put("const int32_t ok_t%d = -(int32_t)%s;\n", t, b);
+-    } else if (e->safe || (fast && e->proven == fast && op != T_SLASH && op != T_PERCENT)) {
+-        /* The operands may be int32_t, but the result may not fit it. A division
+-         * is too slow for a check to matter, unless the divisor is a constant. */
+-        if (x) put("const int64_t ok_t%d = (int64_t)%s %s (int64_t)%s;\n", t, a, tok_text[op], b);
+-        else put("const int64_t ok_t%d = -(int64_t)%s;\n", t, b);
++    int t = ++ntmp;
++    indent(in);
++    if (e->fn == B_SYNC) {
++        printf("const int64_t ok_t%d = ok_sync(ok_v_%.*s);\n", t, (int)args[0]->len, args[0]->s);
+     } else {
+-        put("int64_t ok_t%d;\n", t);
+-        put_at(in, "");
+-        put("if ((ok_e = ok_%s(%s, %s, &ok_t%d)) != OK_OK) return ok_e;\n", use(by_op[op - T_PLUS]), a, b, t);
++        int n = (int)args[1]->len;
++        printf("int64_t ok_t%d;\n", t);
++        indent(in);
++        printf("if ((ok_e = ok_%s(ok_v_%.*s, ok_v_%.*s, ok_n_%.*s, %s, %s, &ok_t%d)) != OK_OK) return ok_e;\n",
++               builtins[e->fn].name, (int)args[0]->len, args[0]->s, n, args[1]->s, n, args[1]->s, arg[0], arg[1], t);
+     }
+-    return t;
+-}
+-
+-/* Replaces an int32_t operand by an int64_t one. */
+-static void widen(char *operand, int in) {
+-    put_at(in, "");
+-    put("const int64_t ok_t%d = %s;\n", ++ntmp, operand);
+-    snprintf(operand, OPND, "ok_t%d", ntmp);
++    snprintf(out, OPND, "ok_t%d", t);
+ }
+@@ -1708,9 +993,7 @@
+  * that a runtime error can return early and and/or can skip their right side.
+- * Arithmetic and buffer accesses go through the checked helpers, except where
+- * a range or a preflight has proven that the check cannot fail. An operand
+- * naming a var stays valid for the whole expression because only statements
+- * assign. Int operands can be int32_t or int64_t. */
++ * Arithmetic always goes through the checked helpers, never a raw C operator,
++ * and so does every buffer access. An operand naming a var stays valid for the
++ * whole expression because only statements assign. */
+ static void gen_expr(const Expr *e, int in, char *out) {
+     char a[OPND], b[OPND];
+-    const char *cast = "";
+     int t;
+@@ -1718,3 +1001,5 @@
+     case E_INT:
+-        int_constant(e->ival, out);
++        if (e->ival == INT64_MIN) snprintf(out, OPND, "INT64_MIN");
++        else if (e->ival < 0) snprintf(out, OPND, "(-INT64_C(%" PRId64 "))", -e->ival);
++        else snprintf(out, OPND, "INT64_C(%" PRId64 ")", e->ival);
+         return;
+@@ -1728,6 +1013,6 @@
+         t = ++ntmp;
+-        put_at(in, "");
+-        put("const char *const ok_t%d = ", t);
+-        put_text(e->s, e->len);
+-        put(";\n");
++        indent(in);
++        printf("const char *const ok_t%d = ", t);
++        emit_text(e->s, e->len);
++        puts(";");
+         break;
+@@ -1735,3 +1020,7 @@
+         gen_expr(e->a, in, a);
+-        t = gen_arith(e, T_MINUS, NULL, "INT64_C(0)", e->a, a, in);
++        t = ++ntmp;
++        indent(in);
++        printf("int64_t ok_t%d;\n", t);
++        indent(in);
++        printf("if ((ok_e = ok_sub(INT64_C(0), %s, &ok_t%d)) != OK_OK) return ok_e;\n", a, t);
+         break;
+@@ -1740,4 +1029,4 @@
+         t = ++ntmp;
+-        put_at(in, "");
+-        put("const bool ok_t%d = !%s;\n", t, a);
++        indent(in);
++        printf("const bool ok_t%d = !%s;\n", t, a);
+         break;
+@@ -1746,15 +1035,16 @@
+         t = ++ntmp;
+-        if (e->type == TY_INT && is_small(e)) cast = "(int32_t)";
+-        put_at(in, "");
+-        put("%sok_t%d;\n", *cast ? "int32_t " : c_type[e->type], t);
+-        put_at(in, "");
+-        put("if (%s) {\n", a);
++        indent(in);
++        printf("%sok_t%d;\n", c_type[e->type], t);
++        indent(in);
++        printf("if (%s) {\n", a);
+         gen_expr(e->b, in + 1, b);
+-        put_at(in + 1, "");
+-        put("ok_t%d = %s%s;\n", t, cast, b);
+-        put_at(in, "} else {\n");
++        indent(in + 1);
++        printf("ok_t%d = %s;\n", t, b);
++        indent(in);
++        puts("} else {");
+         gen_expr(e->c, in + 1, b);
+-        put_at(in + 1, "");
+-        put("ok_t%d = %s%s;\n", t, cast, b);
+-        put_at(in, "}\n");
++        indent(in + 1);
++        printf("ok_t%d = %s;\n", t, b);
++        indent(in);
++        puts("}");
+         break;
+@@ -1763,11 +1053,7 @@
+         t = ++ntmp;
+-        put_at(in, "");
+-        if (fast && e->proven == fast) {
+-            put("const int32_t ok_t%d = ok_v_%.*s[%s];\n", t, (int)e->len, e->s, a);
+-            break;
+-        }
+-        put("int64_t ok_t%d;\n", t);
+-        put_at(in, "");
+-        put("if ((ok_e = ok_%s(ok_v_%.*s, ok_n_%.*s, %s, &ok_t%d)) != OK_OK) return ok_e;\n",
+-            use(e->buf == TY_BYTES ? H_GET_U8 : H_GET_I16), (int)e->len, e->s, (int)e->len, e->s, a, t);
++        indent(in);
++        printf("int64_t ok_t%d;\n", t);
++        indent(in);
++        printf("if ((ok_e = ok_get_%s(ok_v_%.*s, ok_n_%.*s, %s, &ok_t%d)) != OK_OK) return ok_e;\n", c_elem[e->buf],
++               (int)e->len, e->s, (int)e->len, e->s, a, t);
+         break;
+@@ -1778,12 +1064,13 @@
+         gen_expr(e->a, in, a);
++        t = ++ntmp;
+         if (e->op == T_AND || e->op == T_OR) {
+-            t = ++ntmp;
+-            put_at(in, "");
+-            put("bool ok_t%d = %s;\n", t, a);
+-            put_at(in, "");
+-            put("if (%sok_t%d) {\n", e->op == T_AND ? "" : "!", t);
++            indent(in);
++            printf("bool ok_t%d = %s;\n", t, a);
++            indent(in);
++            printf("if (%sok_t%d) {\n", e->op == T_AND ? "" : "!", t);
+             gen_expr(e->b, in + 1, b);
+-            put_at(in + 1, "");
+-            put("ok_t%d = %s;\n", t, b);
+-            put_at(in, "}\n");
++            indent(in + 1);
++            printf("ok_t%d = %s;\n", t, b);
++            indent(in);
++            puts("}");
+             break;
+@@ -1791,16 +1078,15 @@
+         gen_expr(e->b, in, b);
+-        if (is_arith(e->op)) {
+-            t = gen_arith(e, e->op, e->a, a, e->b, b, in);
++        indent(in);
++        switch (e->op) {
++        case T_PLUS: case T_MINUS: case T_STAR: case T_SLASH: case T_PERCENT:
++            printf("int64_t ok_t%d;\n", t);
++            indent(in);
++            printf("if ((ok_e = ok_%s(%s, %s, &ok_t%d)) != OK_OK) return ok_e;\n", helper(e->op), a, b, t);
+             break;
++        default: /* comparisons */
++            if (e->a->type == TY_TEXT)
++                printf("const bool ok_t%d = strcmp(%s, %s) %s 0;\n", t, a, b, tok_text[e->op]);
++            else
++                printf("const bool ok_t%d = %s %s %s;\n", t, a, tok_text[e->op], b);
+         }
+-        if (e->a->type == TY_INT && is_small(e->a) && is_small(e->b)) { /* comparisons */
+-            cast = "(int32_t)";
+-        } else if (e->a->type == TY_INT) { /* C compilers warn about an int32_t and a constant beyond it */
+-            if (is_small(e->a) && e->b->kind == E_INT) widen(a, in);
+-            if (is_small(e->b) && e->a->kind == E_INT) widen(b, in);
+-        }
+-        t = ++ntmp;
+-        put_at(in, "");
+-        if (e->a->type == TY_TEXT) put("const bool ok_t%d = strcmp(%s, %s) %s 0;\n", t, a, b, tok_text[e->op]);
+-        else put("const bool ok_t%d = %s%s %s %s%s;\n", t, cast, a, tok_text[e->op], cast, b);
+     }
+@@ -1809,118 +1095,46 @@
+ 
+-static void gen_block(Stmt *s, int in);
+-
+-/* One copy of a loop. */
+-static void gen_loop(Stmt *s, const char *start, const char *end, const char *step, const char *count, int in) {
+-    const int n = (int)s->len;
+-    put_at(in, "");
+-    if (count) { /* counting passes: the index itself never goes past the last value */
+-        const int k = ++ntmp;
+-        put("for (uint64_t ok_k%d = 0; ok_k%d < %s; ok_k%d++) {\n", k, k, count, k);
+-        put_at(in + 1, "");
+-        put("const int64_t ok_v_%.*s = (int64_t)((uint64_t)%s + ok_k%d * (uint64_t)%s);\n", n, s->name, start, k, step);
+-        put_at(in + 1, "");
+-        put("(void)ok_v_%.*s;\n", n, s->name);
+-    } else {
+-        put("for (int64_t ok_v_%.*s = %s; ok_v_%.*s < %s; ok_v_%.*s++) {\n", n, s->name, start, n, s->name, end, n, s->name);
+-    }
+-    gen_block(s->then_body, in + 1);
+-    put_at(in, "}\n");
+-}
+-
+-/* start, bound and by are the operands of the start, the end and the step. The
+- * loop uses copies because its body may assign a var that they name. */
+-static void gen_for(Stmt *s, const char *start, const char *bound, const char *by, int in) {
+-    char from[OPND], end[OPND], step[OPND] = "", count_name[OPND], *count = NULL;
+-    snprintf(from, OPND, "%s", start);
+-    snprintf(end, OPND, "ok_t%d", ++ntmp);
+-    put_at(in, "");
+-    put("const int64_t %s = %s;\n", end, bound);
+-    if (s->e3 && !(s->e3->kind == E_INT && s->e3->ival == 1)) {
+-        count = count_name;
+-        snprintf(from, OPND, "ok_t%d", ++ntmp);
+-        snprintf(step, OPND, "ok_t%d", ++ntmp);
+-        snprintf(count, OPND, "ok_t%d", ++ntmp);
+-        put_at(in, "");
+-        put("const int64_t %s = %s, %s = %s;\n", from, start, step, by);
+-        if (s->e3->lo <= 0) {
+-            used.step = true;
+-            put_at(in, "");
+-            put("if (%s <= 0) return OK_STEP;\n", step);
+-        }
+-        put_at(in, "");
+-        put("const uint64_t %s = ok_%s(%s, %s, %s);\n", count, use(H_COUNT), from, end, step);
+-    }
+-    if (fast || checked || !preflight(s, from, end, step, count, in)) {
+-        gen_loop(s, from, end, step, count, in);
+-        return;
+-    }
+-    put_at(in, "");
+-    put("if (ok_f%d) {\n", pre.flag);
+-    fast = pre.id;
+-    gen_loop(s, from, end, step, count, in + 1);
+-    fast = 0;
+-    put_at(in, "} else {\n");
+-    checked = true;
+-    gen_loop(s, from, end, step, count, in + 1);
+-    checked = false;
+-    put_at(in, "}\n");
+-}
+-
+-static void gen_store(const Stmt *s, const char *index, const char *value, int in) {
+-    const int n = (int)s->len, lo = elem[s->type].lo, hi = elem[s->type].hi;
+-    if (!fast || s->proven != fast) {
+-        put_at(in, "");
+-        put("if ((ok_e = ok_%s(ok_v_%.*s, ok_n_%.*s, %s, %s)) != OK_OK) return ok_e;\n",
+-            use(s->type == TY_BYTES ? H_PUT_U8 : H_PUT_I16), n, s->name, n, s->name, index, value);
+-        return;
+-    }
+-    if (s->e2->lo < lo || s->e2->hi > hi) {
+-        put_at(in, "");
+-        put("if (%s < %d || %s > %d) return OK_NARROW;\n", value, lo, value, hi);
+-    }
+-    put_at(in, "");
+-    put("ok_v_%.*s[%s] = (%s)%s;\n", n, s->name, index, elem[s->type].c, value);
+-}
+-
+-static void gen_block(Stmt *s, int in) {
+-    char v[OPND], w[OPND], x[OPND];
++static void gen_block(const Stmt *s, int in) {
++    char v[OPND], w[OPND];
+     for (; s; s = s->next) {
+-        const int n = (int)s->len;
+         gen_expr(s->e, in, v);
+         if (s->e2) gen_expr(s->e2, in, w);
+-        if (s->e3) gen_expr(s->e3, in, x);
++        indent(in);
+         switch (s->kind) {
+         case S_LET: case S_VAR:
+-            put_at(in, "");
+-            if (s->kind == S_LET && s->e->type == TY_INT && is_small(s->e))
+-                put("const int32_t ok_v_%.*s = (int32_t)%s;\n", n, s->name, v);
+-            else
+-                put("%s%sok_v_%.*s = %s;\n", c_type[s->e->type], s->kind == S_LET ? "const " : "", n, s->name, v);
+-            put_at(in, "");
+-            put("(void)ok_v_%.*s;\n", n, s->name);
++            printf("%s%sok_v_%.*s = %s;\n", c_type[s->e->type], s->kind == S_LET ? "const " : "", (int)s->len, s->name, v);
++            indent(in);
++            printf("(void)ok_v_%.*s;\n", (int)s->len, s->name);
+             break;
+         case S_RETURN:
+-            put_at(in, "");
+-            put("*ok_out = %s;\n", v);
+-            put_at(in, "return OK_OK;\n");
++            printf("*ok_out = %s;\n", v);
++            indent(in);
++            puts("return OK_OK;");
+             break;
+         case S_IF:
+-            put_at(in, "");
+-            put("if (%s) {\n", v);
++            printf("if (%s) {\n", v);
+             gen_block(s->then_body, in + 1);
++            indent(in);
+             if (s->has_else) {
+-                put_at(in, "} else {\n");
++                puts("} else {");
+                 gen_block(s->else_body, in + 1);
++                indent(in);
+             }
+-            put_at(in, "}\n");
++            puts("}");
+             break;
+         case S_ASSIGN:
+-            put_at(in, "");
+-            put("ok_v_%.*s = %s;\n", n, s->name, v);
++            printf("ok_v_%.*s = %s;\n", (int)s->len, s->name, v);
+             break;
+         case S_STORE:
+-            gen_store(s, v, w, in);
++            printf("if ((ok_e = ok_put_%s(ok_v_%.*s, ok_n_%.*s, %s, %s)) != OK_OK) return ok_e;\n", c_elem[s->type],
++                   (int)s->len, s->name, (int)s->len, s->name, v, w);
+             break;
+-        case S_FOR:
+-            gen_for(s, v, w, x, in);
++        case S_FOR: /* the end is copied because the body may assign a var in it */
++            ntmp++;
++            printf("const int64_t ok_t%d = %s;\n", ntmp, w);
++            indent(in);
++            printf("for (int64_t ok_v_%.*s = %s; ok_v_%.*s < ok_t%d; ok_v_%.*s++) {\n", (int)s->len, s->name, v,
++                   (int)s->len, s->name, ntmp, (int)s->len, s->name);
++            gen_block(s->then_body, in + 1);
++            indent(in);
++            puts("}");
+             break;
+@@ -1930,4 +1144,2 @@
+ 
+-/* ---------- C file ---------- */
+-
+ static void print_signature(void) {
+@@ -2004,6 +1216,3 @@
+          "    if (status != OK_OK) {\n"
+-         "        fprintf(stderr, \"runtime error: %s\\n\", status == OK_OVERFLOW ? \"Int overflow\"");
+-    if (used.step) puts("                : status == OK_STEP ? \"loop step is not positive\"");
+-    if (used.clamp) puts("                : status == OK_CLAMP ? \"clamp with lo above hi\"");
+-    puts("                : \"division by zero\");\n"
++         "        fprintf(stderr, \"runtime error: %s\\n\", status == OK_OVERFLOW ? \"Int overflow\" : \"division by zero\");\n"
+          "        return 3;\n"
+@@ -2016,8 +1225,47 @@
+ 
++/* Checked buffer access and file operations, as far as the function uses them. */
++static void emit_borrowed(void) {
++    static const struct { const char *type; int lo, hi; } elem[] = {
++        [TY_BYTES] = { "uint8_t", 0, 255 }, [TY_SAMPLES] = { "int16_t", -32768, 32767 }
++    };
++    for (int t = TY_BYTES; t <= TY_SAMPLES; t++) {
++        const char *c = elem[t].type;
++        if (used_get[t])
++            printf("static int ok_get_%s(const %s *p, int64_t n, int64_t i, int64_t *r) {\n"
++                   "    if (i < 0 || i >= n) return OK_INDEX;\n"
++                   "    *r = p[i];\n"
++                   "    return OK_OK;\n"
++                   "}\n\n", c_elem[t], c);
++        if (used_put[t])
++            printf("static int ok_put_%s(%s *p, int64_t n, int64_t i, int64_t v) {\n"
++                   "    if (i < 0 || i >= n) return OK_INDEX;\n"
++                   "    if (v < %d || v > %d) return OK_NARROW;\n"
++                   "    p[i] = (%s)v;\n"
++                   "    return OK_OK;\n"
++                   "}\n\n", c_elem[t], c, elem[t].lo, elem[t].hi, c);
++    }
++    for (int f = B_READ_AT; f <= B_WRITE_AT; f++)
++        if (used_call[f])
++            printf("/* One positional %s of count bytes at p[0]; EINTR is the only retry. */\n"
++                   "static int ok_%s(int fd, %suint8_t *p, int64_t n, int64_t offset, int64_t count, int64_t *r) {\n"
++                   "    ssize_t done;\n"
++                   "    if (offset < 0 || count < 0 || count > n) return OK_TRANSFER;\n"
++                   "    do done = %s(fd, p, (size_t)count, (off_t)offset); while (done < 0 && errno == EINTR);\n"
++                   "    *r = done < 0 ? -1 : (int64_t)done;\n"
++                   "    return OK_OK;\n"
++                   "}\n\n", f == B_READ_AT ? "read" : "write", builtins[f].name, f == B_READ_AT ? "" : "const ",
++                   f == B_READ_AT ? "pread" : "pwrite");
++    if (used_call[B_SYNC])
++        puts("static int64_t ok_sync(int fd) {\n"
++             "    int e;\n"
++             "    do e = fsync(fd); while (e < 0 && errno == EINTR);\n"
++             "    return e < 0 ? -1 : 0;\n"
++             "}\n");
++}
++
+ static void emit_file(void) {
+     bool borrowed = false; /* has a Bytes, Samples or File parameter */
++    bool files = used_call[B_READ_AT] || used_call[B_WRITE_AT] || used_call[B_SYNC];
+     for (int i = 0; i < fn.nparams; i++)
+         if (!is_scalar(fn.params[i].type)) borrowed = true;
+-    gen_block(fn.body, 1);
+-    const bool files = used.helper[H_READ_AT] || used.helper[H_WRITE_AT] || used.helper[H_SYNC];
+     puts("/* Generated by OkLang (ok emit). Do not edit. */");
+@@ -2036,11 +1284,39 @@
+              "#define OK_TRANSFER 5 /* offset or count of read_at or write_at out of range */");
+-    if (used.step) puts("#define OK_STEP 6     /* loop step is not positive */");
+-    if (used.clamp) puts("#define OK_CLAMP 7    /* clamp with lo above hi */");
+     puts("");
+     if (files) puts("_Static_assert(sizeof(off_t) == 8, \"OkLang needs 64-bit file offsets\");\n");
+-    for (int h = 0; h < NHELPERS; h++)
+-        if (used.helper[h]) puts(helpers[h].code);
++    if (used[T_PLUS])
++        puts("static int ok_add(int64_t a, int64_t b, int64_t *r) {\n"
++             "    if (b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b) return OK_OVERFLOW;\n"
++             "    *r = a + b;\n"
++             "    return OK_OK;\n"
++             "}\n");
++    if (used[T_MINUS])
++        puts("static int ok_sub(int64_t a, int64_t b, int64_t *r) {\n"
++             "    if (b > 0 ? a < INT64_MIN + b : a > INT64_MAX + b) return OK_OVERFLOW;\n"
++             "    *r = a - b;\n"
++             "    return OK_OK;\n"
++             "}\n");
++    if (used[T_STAR])
++        puts("static int ok_mul(int64_t a, int64_t b, int64_t *r) {\n"
++             "    if (a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a)\n"
++             "              : (b > 0 ? a < INT64_MIN / b : a != 0 && b < INT64_MAX / a)) return OK_OVERFLOW;\n"
++             "    *r = a * b;\n"
++             "    return OK_OK;\n"
++             "}\n");
++    if (used[T_SLASH])
++        puts("static int ok_div(int64_t a, int64_t b, int64_t *r) {\n"
++             "    if (b == 0) return OK_DIV_ZERO;\n"
++             "    if (a == INT64_MIN && b == -1) return OK_OVERFLOW;\n"
++             "    *r = a / b;\n"
++             "    return OK_OK;\n"
++             "}\n");
++    if (used[T_PERCENT])
++        puts("static int ok_mod(int64_t a, int64_t b, int64_t *r) {\n"
++             "    if (b == 0) return OK_DIV_ZERO;\n"
++             "    *r = b == -1 ? 0 : a % b; /* INT64_MIN % -1 would trap */\n"
++             "    return OK_OK;\n"
++             "}\n");
++    emit_borrowed();
+     puts("/* The function itself. Returns OK_OK and stores the result in *ok_out, or");
+-    puts(borrowed || used.step || used.clamp
+-                  ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
++    puts(borrowed ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
+                     " * data written before that stay written. ok_n_ is a length in elements. */"
+@@ -2056,3 +1332,3 @@
+     }
+-    fwrite(body, 1, body_len, stdout);
++    gen_block(fn.body, 1);
+     puts("}");

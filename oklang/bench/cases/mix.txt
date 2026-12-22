@@ -1,0 +1,22 @@
+# id|expected|length|hasFrom|start|hasTo|end
+both-absent-extremes|14|14|false|9223372036854775807|false|-9223372036854775808
+start-absent|3|10|false|-9223372036854775808|true|3
+end-absent|3|10|true|7|false|9223372036854775807
+both-present|7|12|true|2|true|9
+one-frame|1|12|true|11|true|12
+explicit-full|10|10|true|0|true|10
+empty-default|-1|0|false|7|false|-3
+empty-at-end|-1|10|true|10|false|-9223372036854775808
+empty-at-zero|-1|10|false|9223372036854775807|true|0
+empty-in-middle|-1|10|true|5|true|5
+reversed|-1|10|true|8|true|2
+negative-start|-1|10|true|-1|true|5
+negative-end|-1|10|false|0|true|-1
+end-above-length|-1|10|true|4|true|11
+start-above-length|-1|10|true|11|false|0
+negative-length|-1|-1|true|0|true|1
+minimum-length|-1|-9223372036854775808|false|-9223372036854775808|false|9223372036854775807
+maximum-full|9223372036854775807|9223372036854775807|false|-9223372036854775808|false|9223372036854775807
+maximum-one-frame|1|9223372036854775807|true|9223372036854775806|true|9223372036854775807
+extreme-out-of-bounds|-1|9223372036854775807|true|-9223372036854775808|true|9223372036854775807
+extreme-reversed|-1|9223372036854775807|true|9223372036854775807|true|-9223372036854775808

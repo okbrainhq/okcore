@@ -1,0 +1,15 @@
+fn admit(free: Int, size: Int, inbox: Int, reserve: Int) -> Text {
+    if free < 0 or size < 0 { return "fatal"; }
+
+    // Both are nonnegative, so the subtraction cannot overflow.
+    let left = free - size;
+    if reserve > 0 {
+        if left >= reserve { return "copy"; }
+    } else if left >= 20000000000 {
+        return "copy";
+    }
+
+    if inbox < 0 { return "fatal"; }
+    if inbox == 0 { return "no_space"; }
+    return "wait";
+}

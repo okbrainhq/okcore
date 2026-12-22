@@ -1,0 +1,21 @@
+# id|expected|free|size|inbox|reserve
+negative-free|fatal|-1|0|0|1
+minimum-free-overrides-fit|fatal|-9223372036854775808|0|7|-9223372036854775808
+minimum-size-overrides-fit|fatal|9223372036854775807|-9223372036854775808|0|1
+negative-size|fatal|9223372036854775807|-1|-1|1
+default-exact-zero-inbox|copy|20000000001|1|0|0
+default-exact-unknown-inbox|copy|20000000000|0|-9223372036854775808|0
+default-short-zero-inbox|no_space|20000000000|1|0|0
+default-short-unknown-inbox|fatal|19999999999|0|-1|0
+negative-reserve-falls-back|wait|19999999999|0|9223372036854775807|-9223372036854775808
+negative-reserve-exact|copy|20000000123|123|-1|-1
+small-custom-reserve|copy|12|10|-9223372036854775808|2
+small-custom-short|wait|11|10|1|2
+large-custom-reserve|no_space|20000000002|0|0|20000000003
+max-free-and-reserve-exact|copy|9223372036854775807|0|-9223372036854775808|9223372036854775807
+max-reserve-plus-one|no_space|9223372036854775807|1|0|9223372036854775807
+max-size-plus-one|wait|9223372036854775807|9223372036854775807|1|1
+max-size-and-reserve|fatal|9223372036854775807|9223372036854775807|-9223372036854775808|9223372036854775807
+size-exceeds-free|no_space|0|9223372036854775807|0|9223372036854775807
+max-free-fits-with-one-left|copy|9223372036854775807|9223372036854775806|-1|1
+zero-free-and-size|wait|0|0|1|0

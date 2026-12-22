@@ -1,0 +1,12 @@
+fn mix(a: Samples, b: Samples, dst: Samples) -> Int {
+    if len(a) != len(b) or len(a) != len(dst) {
+        return -1;
+    }
+    for i in 0..len(dst) {
+        let weighted = 3 * a[i] + 2 * b[i];
+        let average = weighted / 4;
+        let clipped = if average < -32768 then -32768 else if average > 32767 then 32767 else average;
+        dst[i] = clipped;
+    }
+    return len(dst);
+}

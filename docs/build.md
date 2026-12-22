@@ -70,7 +70,10 @@ Incremental and parallel-safe:
   `.DELETE_ON_ERROR` is set.
 
 Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
-`make run [PORT=N] [ARGS=...]`, `make clean`, `make help`.
+`make run [PORT=N] [ARGS=...]`, `make oklang` (opt-in: stage `build/sdk` and build
+`oklang/ok`, `oklang/ok-opt` and `oklang/okcore/` examples against it),
+`make oklang-check` (opt-in: run OkLang default/optimized, `platform/`, `demo/`
+and `okcore/` SDK checks), `make clean`, `make help`.
 
 ## Test suites
 
@@ -87,7 +90,8 @@ switching to another `curl`/`node` re-runs the suites that use it. `check.sh`
 exports `CURL` and `NODE`, so the tests use exactly the tool that was fingerprinted.
 
 Ignored (never trigger tests): `docs/`, top-level `*.md`, `.gitignore`,
-`.gitattributes`, `.idea/`, `.vscode/`, and anywhere `.DS_Store`, `*~`, `.*.sw[a-p]`,
+`.gitattributes`, `.idea/`, `.vscode/`, `oklang/` (tested via opt-in
+`make oklang-check`), and anywhere `.DS_Store`, `*~`, `.*.sw[a-p]`,
 `#*#`, `.#*`, plus `build/`, `.git`.
 Any other file not matched above is **unknown** and conservatively affects every suite.
 

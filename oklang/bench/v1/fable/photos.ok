@@ -1,0 +1,19 @@
+// photos.ok: may a photo of `size` bytes be copied with `free` bytes available?
+fn admit(free: Int, size: Int, inbox: Int, reserve: Int) -> Text {
+    if free < 0 or size < 0 {
+        return "fatal";
+    }
+    // Both operands are >= 0 here, so the subtraction cannot overflow.
+    let left = free - size;
+    // Amount to keep: reserve if positive, otherwise 20,000,000,000.
+    if (reserve > 0 and left >= reserve) or (reserve <= 0 and left >= 20000000000) {
+        return "copy";
+    }
+    if inbox < 0 {
+        return "fatal";
+    }
+    if inbox == 0 {
+        return "no_space";
+    }
+    return "wait";
+}

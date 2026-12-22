@@ -1,0 +1,268 @@
+// test_bridge.ok - OkLang v0.7 integration/isolation/trap/bridge test module.
+// Uses ONLY `ok_plat` (pure declarations) plus a domain-specific
+// `host fn dom_record_event` so this root module links cleanly alongside
+// `app_main.ok` in the same binary (proving multi-root sharing of `ok_plat`).
+use ok_plat;
+
+host fn dom_record_event(ctx: Host, code: Int, val: Int) -> Int;
+
+fn t_inner_trap(ctx: Host, mode: Int, denom: Int) -> Int {
+    let tmp = plat_mem_alloc(ctx, 24);
+    if tmp < 0 { return tmp; }
+    if mode == 1 {
+        return 100 / denom;
+    }
+    if mode == 2 {
+        return 9223372036854775807 + denom;
+    }
+    if mode == 3 {
+        // Trigger effectful host calls until host injects trap 8 or hard-cancels.
+        for i in 0..8 {
+            let b = plat_mem_alloc(ctx, 8);
+            if b < 0 { return b; }
+            let fr = plat_mem_free(ctx, b);
+            if fr < 0 { return fr; }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// Opens MEM, LIST, FILE, DIR inside nested scopes, then delegates to `t_inner_trap`
+// so traps (div-zero=2, overflow=1, host-trap=8) unwind across multiple .ok frames.
+fn t_trap_after_alloc(ctx: Host, mode: Int, denom: Int) -> Int {
+    let s1 = plat_scope_enter(ctx);
+    if s1 < 0 { return s1; }
+    let m1 = plat_mem_alloc(ctx, 64);
+    let l1 = plat_list_new(ctx, 8);
+    let f1 = plat_file_create(ctx, "trap_probe.tmp");
+    let d1 = plat_dir_open(ctx, "");
+    if m1 < 0 or l1 < 0 or f1 < 0 or d1 < 0 { return -99; }
+    let p1 = plat_list_push(ctx, l1, 42);
+    let p2 = plat_list_push(ctx, l1, 99);
+    if p1 < 0 or p2 < 0 { return -98; }
+
+    let s2 = plat_scope_enter(ctx);
+    if s2 < 0 { return s2; }
+    let m2 = plat_mem_alloc(ctx, 32);
+    if m2 < 0 { return -97; }
+
+    let res = t_inner_trap(ctx, mode, denom);
+    let e2 = plat_scope_exit(ctx);
+    let e1 = plat_scope_exit(ctx);
+    if e2 < 0 or e1 < 0 { return -96; }
+    return res;
+}
+
+// Verifies domain adapter + platform adapters + borrowed Bytes <-> MEM on one Host.
+fn t_domain_and_plat(ctx: Host, io_buf: Bytes) -> Int {
+    let sc = plat_scope_enter(ctx);
+    if sc < 0 { return sc; }
+    let n = len(io_buf);
+    let mem = plat_mem_alloc(ctx, n);
+    if mem < 0 {
+        let e1 = plat_scope_exit(ctx);
+        if e1 < 0 { return mem; }
+        return mem;
+    }
+    let c1 = plat_mem_from_bytes(ctx, mem, 0, io_buf, 0, n);
+    if c1 != n {
+        let e2 = plat_scope_exit(ctx);
+        if e2 < 0 { return -101; }
+        return -101;
+    }
+    var up = 0;
+    for i in 0..n {
+        let b = plat_mem_get(ctx, mem, i);
+        if b < 0 {
+            let e3 = plat_scope_exit(ctx);
+            if e3 < 0 { return b; }
+            return b;
+        }
+        if b >= 97 and b <= 122 {
+            let sr = plat_mem_set(ctx, mem, i, b - 32);
+            if sr < 0 {
+                let e3b = plat_scope_exit(ctx);
+                if e3b < 0 { return sr; }
+                return sr;
+            }
+            up = up + 1;
+        }
+    }
+    let c2 = plat_mem_to_bytes(ctx, mem, 0, io_buf, 0, n);
+    if c2 != n {
+        let e4 = plat_scope_exit(ctx);
+        if e4 < 0 { return -102; }
+        return -102;
+    }
+    let ev = dom_record_event(ctx, 7, up);
+    let ex = plat_scope_exit(ctx);
+    if ex < 0 { return ex; }
+    return ev;
+}
+
+// Proves tokens allocated in an inner scope become invalid after scope exit
+// even after slot 0 is immediately reused in the outer scope (generation + scope check).
+fn t_scope_escape_check(ctx: Host) -> Int {
+    let sc = plat_scope_enter(ctx);
+    if sc < 0 { return -100; }
+    let inner_mem = plat_mem_alloc(ctx, 16);
+    let inner_list = plat_list_new(ctx, 4);
+    if inner_mem <= 0 or inner_list <= 0 { return -101; }
+    let ex = plat_scope_exit(ctx);
+    if ex != 0 { return -102; }
+
+    // Escaped tokens must fail with ERR_HANDLE (-1).
+    if plat_mem_len(ctx, inner_mem) != -1 { return -103; }
+    if plat_mem_free(ctx, inner_mem) != -1 { return -104; }
+    if plat_list_len(ctx, inner_list) != -1 { return -105; }
+    if plat_list_free(ctx, inner_list) != -1 { return -106; }
+
+    // Reallocate in outer scope (reusing slot 0) and confirm old tokens STILL fail (ABA).
+    let fresh_mem = plat_mem_alloc(ctx, 16);
+    let fresh_list = plat_list_new(ctx, 4);
+    if fresh_mem <= 0 or fresh_list <= 0 { return -107; }
+    if fresh_mem == inner_mem or fresh_list == inner_list { return -108; }
+    if plat_mem_len(ctx, inner_mem) != -1 { return -109; }
+    if plat_list_len(ctx, inner_list) != -1 { return -110; }
+
+    // Wrong-type cross-use must fail with ERR_HANDLE (-1).
+    if plat_list_len(ctx, fresh_mem) != -1 { return -111; }
+    if plat_mem_len(ctx, fresh_list) != -1 { return -112; }
+    if plat_file_size(ctx, fresh_mem) != -1 { return -113; }
+    if plat_dir_close(ctx, fresh_list) != -1 { return -114; }
+
+    let f1 = plat_mem_free(ctx, fresh_mem);
+    let f2 = plat_list_free(ctx, fresh_list);
+    if f1 != 0 or f2 != 0 { return -115; }
+    return 0;
+}
+
+// Proves tokens minted on a different Host are rejected for all four resource types.
+fn t_cross_host_probe(ctx: Host, foreign_mem: Int, foreign_list: Int,
+                      foreign_file: Int, foreign_dir: Int) -> Int {
+    if plat_mem_len(ctx, foreign_mem) != -1 { return -201; }
+    if plat_mem_free(ctx, foreign_mem) != -1 { return -202; }
+    if plat_list_len(ctx, foreign_list) != -1 { return -203; }
+    if plat_list_push(ctx, foreign_list, 1) != -1 { return -204; }
+    if plat_file_size(ctx, foreign_file) != -1 { return -205; }
+    if plat_file_close(ctx, foreign_file) != -1 { return -206; }
+    if plat_dir_close(ctx, foreign_dir) != -1 { return -207; }
+    return 0;
+}
+
+// Verifies full 64-bit signed Int fidelity in dynamic lists (incl. -1 and INT64_MIN).
+fn t_negative_list_values(ctx: Host) -> Int {
+    let lst = plat_list_new(ctx, 2);
+    if lst < 0 { return -301; }
+    let p1 = plat_list_push(ctx, lst, -1);
+    let p2 = plat_list_push(ctx, lst, -13);
+    let p3 = plat_list_push(ctx, lst, -9223372036854775808);
+    let p4 = plat_list_push(ctx, lst, 0);
+    let p5 = plat_list_push(ctx, lst, 9223372036854775807);
+    if p1 != 1 or p2 != 2 or p3 != 3 or p4 != 4 or p5 != 5 { return -302; }
+
+    let g0 = plat_list_get(ctx, lst, 0);
+    let g2 = plat_list_get(ctx, lst, 2);
+    let g4 = plat_list_get(ctx, lst, 4);
+    if g0.status != 0 or g0.value != -1 { return -303; }
+    if g2.status != 0 or g2.value != -9223372036854775808 { return -304; }
+    if g4.status != 0 or g4.value != 9223372036854775807 { return -305; }
+
+    let sr = plat_list_set(ctx, lst, 1, -777);
+    if sr != 0 { return -306; }
+    let g1 = plat_list_get(ctx, lst, 1);
+    if g1.status != 0 or g1.value != -777 { return -307; }
+
+    // Out-of-bounds get/set must return ERR_INVAL (-2).
+    let gbad = plat_list_get(ctx, lst, 5);
+    if gbad.status != -2 { return -308; }
+    if plat_list_set(ctx, lst, -1, 0) != -2 { return -309; }
+
+    let pop5 = plat_list_pop(ctx, lst);
+    let pop4 = plat_list_pop(ctx, lst);
+    let pop3 = plat_list_pop(ctx, lst);
+    let pop2 = plat_list_pop(ctx, lst);
+    let pop1 = plat_list_pop(ctx, lst);
+    if pop5.status != 0 or pop5.value != 9223372036854775807 { return -310; }
+    if pop4.status != 0 or pop4.value != 0 { return -311; }
+    if pop3.status != 0 or pop3.value != -9223372036854775808 { return -312; }
+    if pop2.status != 0 or pop2.value != -777 { return -313; }
+    if pop1.status != 0 or pop1.value != -1 { return -314; }
+
+    let pop_empty = plat_list_pop(ctx, lst);
+    if pop_empty.status != -13 { return -315; }
+    if plat_list_len(ctx, lst) != 0 { return -316; }
+
+    let fr = plat_list_free(ctx, lst);
+    if fr != 0 { return -317; }
+    return 0;
+}
+
+// Graceful & hard cancellation loop driven in .ok.
+fn t_cancel_loop(ctx: Host, max_iters: Int, touch_mem: Bool) -> Int {
+    var i = 0;
+    while i < max_iters and not plat_is_cancelled(ctx) {
+        let ev = dom_record_event(ctx, 1, i);
+        if ev < 0 { return ev; }
+        if touch_mem {
+            let b = plat_mem_alloc(ctx, 8);
+            if b < 0 { return b; }
+            let fr = plat_mem_free(ctx, b);
+            if fr < 0 { return fr; }
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+// Path confinement & no-overwrite checks driven directly from .ok.
+fn t_path_confinement(ctx: Host) -> Int {
+    if plat_file_open(ctx, "/etc/passwd", 1) != -4 { return -401; }
+    if plat_file_open(ctx, "../outside.txt", 1) != -4 { return -402; }
+    if plat_file_open(ctx, "inbox/../outside.txt", 1) != -4 { return -403; }
+    if plat_file_open(ctx, "inbox//a.dat", 1) != -4 { return -404; }
+    if plat_file_open(ctx, ".", 1) != -4 { return -405; }
+    if plat_file_open(ctx, "", 1) != -4 { return -406; }
+    if plat_file_open(ctx, "link_file", 1) != -4 { return -407; }
+    if plat_file_open(ctx, "link_dir/secret.txt", 1) != -4 { return -408; }
+    if plat_dir_open(ctx, "../") != -4 { return -409; }
+    if plat_dir_open(ctx, "/tmp") != -4 { return -410; }
+    if plat_dir_open(ctx, "link_dir") != -4 { return -411; }
+    // Accidental overwrite prevention: creating an existing file MUST return ERR_EXISTS (-6).
+    if plat_file_create(ctx, "inbox/existing.dat") != -6 { return -412; }
+    // Dangling symlink create MUST also return ERR_EXISTS (-6) or ERR_PATH (-4), never create outside!
+    let dlink = plat_file_create(ctx, "dangling_link");
+    if dlink != -6 and dlink != -4 { return -413; }
+    // Embedded NUL byte in MEM path must return ERR_PATH (-4).
+    let pb = plat_mem_alloc(ctx, 8);
+    if pb < 0 { return -414; }
+    let w = plat_mem_write_text(ctx, pb, 0, "inbox/a");
+    if w != 7 { return -415; }
+    // Byte 7 is 0 (NUL) from zero-initialization; passing len 8 includes NUL.
+    if plat_file_open_mem(ctx, pb, 0, 8, 1) != -4 { return -416; }
+    let fr = plat_mem_free(ctx, pb);
+    if fr != 0 { return -417; }
+    return 0;
+}
+
+// Called inside an isolated C scope: proves outer tokens are hidden,
+// popping below the C-established scope floor is rejected (-2), and local
+// handles can be created (to be reaped when C exits the isolated scope).
+fn t_isolated_callback(ctx: Host, outer_mem: Int) -> Int {
+    if plat_mem_len(ctx, outer_mem) != -1 { return -501; }
+    if plat_mem_free(ctx, outer_mem) != -1 { return -502; }
+    // Attempting to pop the isolated floor itself must fail with ERR_INVAL (-2).
+    if plat_scope_exit(ctx) != -2 { return -503; }
+    // Nested scope inside the isolated callback works normally.
+    let sub = plat_scope_enter(ctx);
+    if sub < 0 { return -504; }
+    let inner = plat_mem_alloc(ctx, 16);
+    if inner <= 0 { return -505; }
+    if plat_scope_exit(ctx) != 0 { return -506; }
+    if plat_mem_len(ctx, inner) != -1 { return -507; }
+    // Leave one handle live in the isolated scope; C will verify it is reaped on exit.
+    let leaked_in_cb = plat_mem_alloc(ctx, 48);
+    if leaked_in_cb <= 0 { return -508; }
+    return leaked_in_cb;
+}

@@ -1,0 +1,29 @@
+fn shrink(src: Bytes, dst: Bytes, width: Int, height: Int) -> Int {
+    if width < 0 or width > 32768 or height < 0 or height > 32768 {
+        return -1;
+    }
+    let out_w = width / 2;
+    let out_h = height / 2;
+    let expected_src = width * height * 3;
+    let expected_dst = out_w * out_h * 3;
+    if len(src) != expected_src or len(dst) != expected_dst {
+        return -1;
+    }
+    let src_stride = width * 3;
+    let dst_stride = out_w * 3;
+    for oy in 0..out_h {
+        let row0 = (oy * 2) * src_stride;
+        let row1 = row0 + src_stride;
+        let drow = oy * dst_stride;
+        for ox in 0..out_w {
+            let sx = ox * 6;
+            let dx = drow + ox * 3;
+            let r0 = row0 + sx;
+            let r1 = row1 + sx;
+            dst[dx] = (src[r0] + src[r0 + 3] + src[r1] + src[r1 + 3] + 2) / 4;
+            dst[dx + 1] = (src[r0 + 1] + src[r0 + 4] + src[r1 + 1] + src[r1 + 4] + 2) / 4;
+            dst[dx + 2] = (src[r0 + 2] + src[r0 + 5] + src[r1 + 2] + src[r1 + 5] + 2) / 4;
+        }
+    }
+    return expected_dst;
+}

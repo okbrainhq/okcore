@@ -1,0 +1,38 @@
+// v5.ok: a v0.5 program. Its C must stay byte for byte what v0.5 gave (run.py
+// has the hash). No word of v0.6 is reserved: 'record' is only a name here.
+fn record(record: Int, field: Bool) -> Int { return if field then record else -record; }
+
+fn header(Edit: Bool, text: Text) -> Text {
+    let record: Bool = not Edit;
+    if Edit { return text; }
+    if record { return "a.b"; } else { return "?"; }
+}
+
+fn sums(a: Bytes, s: Samples, n: Int, k: Int) -> Int {
+    var record = 0;
+    for i in 0..n {
+        let at = i * 3 + k;
+        s[i] = clamp(a[at] - a[at + 1], -32768, 32767);
+        record = record + min(a[at + 2], s[i]) % 7;
+    }
+    for i in n / 2..n step k { record = record - a[i / 2] / 3; }
+    for record2 in 0..4 { record = record + record2; }
+    return record;
+}
+
+fn stamp(file: File, record: Bytes, offset: Int) -> Int {
+    let last = len(record) - 1;
+    if last < 0 or not add_fits(offset, last) { return -1; }
+    if read_at(file, record, offset, len(record)) != len(record) { return -1; }
+    var sum = 0;
+    for i in 0..last { sum = sum + record[i]; }
+    record[last] = sum % 256;
+    if write_at(file, record, offset, len(record)) != len(record) { return -1; }
+    return sync(file);
+}
+
+fn last(a: Int, b: Int, t: Text) -> Text {
+    let x = record(a, b > 0 and a / b > 2);
+    if x == 0 { return t; } else if x < 0 { return header(true, t); }
+    return "x\t\"\\";
+}

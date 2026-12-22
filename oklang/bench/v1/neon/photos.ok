@@ -1,0 +1,16 @@
+fn admit(free: Int, size: Int, inbox: Int, reserve: Int) -> Text {
+    if free < 0 or size < 0 {
+        return "fatal";
+    }
+    let after = free - size;
+    if (reserve > 0 and after >= reserve) or (reserve <= 0 and after >= 20000000000) {
+        return "copy";
+    }
+    if inbox < 0 {
+        return "fatal";
+    }
+    if inbox == 0 {
+        return "no_space";
+    }
+    return "wait";
+}

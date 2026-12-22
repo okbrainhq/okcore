@@ -1,0 +1,27 @@
+// disk.ok: copy a byte range between files in scratch-sized chunks, then sync
+fn copy(input: File, output: File, scratch: Bytes, start: Int, count: Int) -> Int {
+    let cap = len(scratch);
+    if start < 0 or count < 0 or cap == 0 {
+        return -1;
+    }
+    // start >= 0 here, so this subtraction cannot overflow
+    if count > 9223372036854775807 - start {
+        return -1;
+    }
+    let chunks = count / cap + (if count % cap == 0 then 0 else 1);
+    for i in 0..chunks {
+        let done = i * cap;
+        let remaining = count - done;
+        let chunk = if remaining < cap then remaining else cap;
+        if read_at(input, scratch, start + done, chunk) != chunk {
+            return -2;
+        }
+        if write_at(output, scratch, done, chunk) != chunk {
+            return -2;
+        }
+    }
+    if sync(output) != 0 {
+        return -3;
+    }
+    return count;
+}

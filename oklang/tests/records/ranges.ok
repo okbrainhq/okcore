@@ -1,0 +1,98 @@
+// ranges.ok: checked arithmetic, and calls of functions whose results have a known range. run.py
+// compares what both builds of the compiler make of it (differ.py), for edge values and random ones.
+fn add(a: Int, b: Int) -> Int { return a + b; }
+fn sub(a: Int, b: Int) -> Int { return a - b; }
+fn mul(a: Int, b: Int) -> Int { return a * b; }
+fn neg(a: Int) -> Int { return -a; }
+fn mixed(a: Int, b: Int, c: Int) -> Int { return (a * b - c) * (a + 1) + b * -256 - (7 - c) * (b - 1); }
+
+// Ranges: one value, a few, around the ends of int32_t, and at the ends of Int.
+fn three() -> Int { return 3; }
+fn top() -> Int { return 9223372036854775807; }
+fn bottom() -> Int { return -9223372036854775808; }
+fn byte(x: Int) -> Int { return clamp(x, 0, 255); }
+fn sign(x: Int) -> Int { if x < 0 { return -1; } return if x == 0 then 0 else 1; }
+fn digit(x: Int) -> Int { let d = x % 10; return if d < 0 then 0 else d; }
+fn small(x: Int) -> Int { return clamp(x, -2147483648, 2147483647); }
+fn above(x: Int) -> Int { return clamp(x, 2147483646, 2147483650); }
+fn below(x: Int) -> Int { return clamp(x, -2147483650, -2147483646); }
+fn high(x: Int) -> Int { return clamp(x, 9223372036854775800, 9223372036854775807); }
+fn low(x: Int) -> Int { return clamp(x, -9223372036854775808, -9223372036854775800); }
+fn any(x: Int) -> Int { if x > 5 { return x; } return 1; }
+fn falling(x: Int) -> Int { if x > 100 { return 2147483648; } else if x > 3 { return 300; } return -1; }
+fn rising(x: Int) -> Int {
+    if x > 100 { return -2147483649; }
+    for i in 0..byte(x) { if i == 7 { return -1; } }
+    return byte(x);
+}
+fn half(x: Int) -> Int { return min(x, 100) / 2; }
+fn never(x: Int) -> Int { return top() + 1 + x * 0; }           // always a runtime error
+fn nested(x: Int) -> Int { return byte(x) * 3 + digit(x) - sign(x); }
+
+// Operations that can and that cannot fail with such results.
+fn end_up(x: Int) -> Int { return top() - byte(x) + digit(x); }
+fn end_down(x: Int) -> Int { return bottom() + byte(x) - digit(x); }
+fn products(x: Int, y: Int) -> Int { return above(x) * below(y) + small(x) * small(y) - small(y) * three(); }
+fn too_much(x: Int, y: Int) -> Int { return high(x) + digit(y) + low(y); }
+fn turned(x: Int) -> Int { return -small(x) - -below(x) + -above(x); }
+fn turned_low(x: Int) -> Int { return -low(x); }
+fn divide(x: Int, y: Int) -> Int { return x / sign(y); }
+fn remain(x: Int, y: Int) -> Int { return x % sign(y) + digit(x) % three() + byte(y) / three(); }
+fn compared(x: Int, y: Int) -> Bool {
+    return small(x) < 2147483648 and above(x) > below(y) and (sign(x) == digit(y) or byte(x) >= any(y)) and high(x) != 7;
+}
+fn limits(x: Int, y: Int) -> Int { return clamp(x, digit(y), byte(y)) + clamp(x, sign(y), three()) + clamp(y, three(), byte(x)); }
+fn after_error(x: Int, y: Int) -> Int { let a = never(x); return a / y; }
+
+// Results as indexes, stored values, loop bounds and steps.
+fn pick(buf: Bytes, x: Int) -> Int { return buf[digit(x)] + buf[half(x)]; }
+fn place(buf: Bytes, i: Int, x: Int) -> Int { buf[i] = byte(x); buf[i + 1] = above(x); return 0; }
+fn place16(buf: Samples, n: Int, x: Int) -> Int {
+    for i in 0..n { buf[i] = byte(x) * 128 - digit(i); buf[digit(i + x)] = sign(x) * 32768; }
+    return len(buf);
+}
+fn place_falling(buf: Bytes, n: Int, x: Int) -> Int {
+    for i in 0..n { buf[i] = falling(x + i); }
+    return falling(x) * 2 - falling(n);
+}
+fn place_rising(buf: Bytes, n: Int, x: Int) -> Int {
+    for i in 0..n { buf[i] = rising(x - i) + 0 * buf[rising(n)]; }
+    return rising(x) * 2 + rising(n);
+}
+fn table(buf: Bytes, map: Bytes, n: Int) -> Int {
+    var sum = 0;
+    for i in 0..n {
+        let at = digit(i) * three() + digit(sum);
+        buf[i] = byte(map[at] + i);
+        sum = sum + map[at + 1] * any(i);
+    }
+    return sum;
+}
+fn stepped(buf: Bytes, n: Int, by: Int) -> Int {
+    for i in 0..n step three() { buf[i] = digit(i); }
+    for i in digit(n)..len(buf) step digit(by) { buf[i] = 200 + digit(i); }
+    for i in three()..three() * digit(n) step sign(by) { buf[i] = buf[i - three()]; }
+    return byte(n);
+}
+
+// A result with one possible value: the call still happens, with its writes and errors.
+fn touch(buf: Bytes, at: Int) -> Int { buf[at] = 1 + buf[at] / 2; return 5; }
+fn effects(buf: Bytes, n: Int) -> Int {
+    for i in 0..n { buf[touch(buf, i)] = byte(i) - touch(buf, i / 2) * sign(i) + 5; }
+    return touch(buf, n);
+}
+fn lazy(buf: Bytes, at: Int, b: Bool) -> Bool {
+    return (b and touch(buf, at) == 5) or (not b and at > 3 and touch(buf, at - 1) > 5);
+}
+fn chosen(buf: Bytes, at: Int, b: Bool) -> Int { return if b then touch(buf, at) else three() / sign(at); }
+
+// Two names for one buffer: what one call stores, the next one reads.
+fn first(buf: Bytes) -> Int { return buf[0]; }
+fn both(a: Bytes, b: Bytes, n: Int) -> Int {
+    var sum = first(a);
+    for i in 0..n {
+        b[i] = byte(a[i] + first(b) + 1);
+        sum = sum * 3 + first(a) - b[first(a) % 8];
+    }
+    return sum;
+}

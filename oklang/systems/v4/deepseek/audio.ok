@@ -1,0 +1,12 @@
+// audio.ok: mix two sample buffers with weights 3:2, clamp to PCM16
+fn mix(a: Samples, b: Samples, dst: Samples) -> Int {
+    if len(a) != len(dst) or len(b) != len(dst) {
+        return -1;
+    }
+    let n = len(dst);
+    for i in 0..n {
+        let v = (3 * a[i] + 2 * b[i]) / 4;
+        dst[i] = clamp(v, -32768, 32767);
+    }
+    return n;
+}

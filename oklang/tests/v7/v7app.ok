@@ -1,0 +1,195 @@
+// Every function here is called by host.c, which knows the results.
+use v7rules;
+use v7flow;
+use v7types;
+
+record Sum { count: Int, total: Int, stopped: Bool }
+
+// ---------- the C interface
+
+fn v7_pass(ctx: Host, n: Int, yes: Bool, name: Text, bytes: Bytes, samples: Samples, file: File, item: Item) -> Int {
+    return v7_all(ctx, n, yes, name, bytes, samples, file, item);
+}
+
+fn v7_literals(ctx: Host, bytes: Bytes, samples: Samples, file: File) -> Int {
+    return v7_all(ctx, -7, 1 < 2, "a\"b", bytes, samples, file, Item { id: 9, last: false });
+}
+
+// The Host need not come first, and there can be two.
+fn v7_places(n: Int, other: Host, ctx: Host) -> Int { return v7_two(ctx, other, n) + v7_two(other, ctx, n + 1); }
+
+fn v7_same_buffer(ctx: Host, bytes: Bytes, samples: Samples, file: File) -> Int {
+    bytes[0] = 5;
+    let n = v7_all(ctx, 1, true, "", bytes, samples, file, Item { id: 1, last: true });
+    return bytes[0] * 1000 + n; // the host function has changed bytes[0]
+}
+
+fn v7_first(ctx: Host, a: Pair) -> Pair { return v7_swap(ctx, a); }
+
+// ---------- order of effects
+
+fn v7_order(ctx: Host, yes: Bool) -> Int {
+    let sum = v7_log(ctx, 1) + v7_log(ctx, 2) * v7_log(ctx, 3);
+    let skipped = yes or v7_flag(ctx, true);
+    let both = v7_flag(ctx, false) and v7_flag(ctx, true);
+    let one = if both then v7_log(ctx, 4) else v7_log(ctx, 5);
+    let item = Item { id: v7_log(ctx, 6), last: v7_flag(ctx, skipped) };
+    let twice = v7_twice(ctx, v7_log(ctx, item.id + 1));
+    return sum * 1000 + one * 100 + twice;
+}
+
+// An unused result does not remove the call.
+fn v7_unused(ctx: Host) -> Int {
+    let a = v7_log(ctx, 1);
+    let b = v7_log(ctx, 1);
+    if v7_flag(ctx, true) { }
+    return 0;
+}
+
+// ---------- errors
+
+// Level 3 of 3: writes, then fails in the C program, then would write again.
+fn v7_deep(ctx: Host, bytes: Bytes, status: Int) -> Int {
+    bytes[0] = 11;
+    let n = v7_fail(ctx, status, bytes);
+    bytes[2] = 33;
+    return n;
+}
+
+fn v7_middle(ctx: Host, bytes: Bytes, status: Int) -> Bool { return v7_deep(ctx, bytes, status) == 0 and v7_log(ctx, 1) == 1; }
+
+fn v7_outer(ctx: Host, bytes: Bytes, status: Int) -> Item {
+    for i in 0..3 {
+        while v7_middle(ctx, bytes, status) { return Item { id: i, last: true }; }
+    }
+    return Item { id: -1, last: false };
+}
+
+// Runtime errors of OkLang keep their status next to host functions.
+fn v7_own_error(ctx: Host, bytes: Bytes, kind: Int) -> Int {
+    let n = v7_log(ctx, kind);
+    if kind == 1 { return 9223372036854775807 + n; }
+    if kind == 2 { return 1 / (n - 2); }
+    if kind == 3 { return bytes[n + len(bytes)]; }
+    if kind == 4 { bytes[0] = v7_log(ctx, 256); }
+    if kind == 6 { for i in 0..3 step n - 6 { return i; } }
+    if kind == 7 { return clamp(0, n, 0); }
+    return v7_log(ctx, 100);
+}
+
+// ---------- while
+
+fn v7_count(ctx: Host, limit: Int) -> Int {
+    var n = 0;
+    while v7_log(ctx, n) < limit { n = n + 1; }
+    return n;
+}
+
+fn v7_never(ctx: Host) -> Int {
+    while v7_flag(ctx, false) { return v7_log(ctx, 1); }
+    while false { return 2; }
+    return 0;
+}
+
+fn v7_walk(ctx: Host, limit: Int) -> Sum {
+    var id = 0;
+    var total = 0;
+    var count = 0;
+    while count < limit and not v7_flag(ctx, count == 7) {
+        let item = v7_next(ctx, Item { id: id, last: false });
+        if item.last { return Sum { count: count, total: total, stopped: false }; }
+        id = item.id;
+        total = total + item.id;
+        count = count + 1;
+    }
+    return Sum { count: count, total: total, stopped: true };
+}
+
+fn v7_nested(ctx: Host, n: Int) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < n {
+        var j = 0;
+        while j < i {
+            for k in 0..j { total = total + v7_log(ctx, k); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// ---------- loops that are written twice, with and without index checks
+
+// No host call in the loop, but a 'while', and variables that it assigns.
+fn v7_runs(ctx: Host, bytes: Bytes, count: Int, from: Int) -> Int {
+    var total = 0;
+    for i in 0..count {
+        var k = 0;
+        while k < 3 and bytes[from + i] > 0 {
+            bytes[from + i] = bytes[from + i] - 1;
+            total = total + bytes[from + i] * k;
+            k = k + 1;
+        }
+    }
+    return total;
+}
+
+// The index uses a variable that only the inner loop changes.
+fn v7_moving(ctx: Host, bytes: Bytes, count: Int) -> Int {
+    var at = 0;
+    for i in 0..count {
+        while at < i * 2 { at = at + 1; }
+        bytes[at] = i % 256;
+    }
+    return at;
+}
+
+// A preflight inside a 'while' sees the variable as it is on that pass.
+fn v7_windows(ctx: Host, bytes: Bytes, width: Int) -> Int {
+    var start = 0;
+    while v7_flag(ctx, start < 100) {
+        for i in 0..width { bytes[start + i] = (bytes[start + i] + 1) % 256; }
+        start = start + width;
+    }
+    return start;
+}
+
+// The host changes elements between two reads.
+fn v7_reread(ctx: Host, bytes: Bytes) -> Int {
+    var total = 0;
+    for i in 0..len(bytes) {
+        let before = bytes[i];
+        let n = v7_call(ctx, 3, i);
+        total = total + (bytes[i] - before) * n;
+    }
+    return total;
+}
+
+// The result of a host function can be any Int, also for a compiler that knows ranges.
+fn v7_any(ctx: Host, value: Int) -> Int { return v7_log(ctx, value); }
+
+fn v7_store(ctx: Host, bytes: Bytes, at: Int, value: Int) -> Int {
+    bytes[v7_any(ctx, at)] = v7_any(ctx, value);
+    return bytes[at];
+}
+
+// ---------- callbacks, registered by tag
+
+fn v7_on_double(ctx: Host, value: Int) -> Int { return 2 * v7_log(ctx, value); }
+fn v7_on_error(ctx: Host, value: Int) -> Int { return v7_log(ctx, value) / 0; }
+
+fn v7_callbacks(ctx: Host, tag: Int, value: Int) -> Int { return v7_call(ctx, tag, value) + v7_log(ctx, -1); }
+
+// ---------- a loop that never ends
+
+fn v7_spin(ctx: Host) -> Int {
+    while true { }
+    return 0;
+}
+
+fn app_main(ctx: Host) -> Int {
+    var passes = 0;
+    while not v7_flag(ctx, passes == 5) { passes = passes + 1; }
+    return passes;
+}

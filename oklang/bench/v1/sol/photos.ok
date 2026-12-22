@@ -1,0 +1,19 @@
+fn admit(free: Int, size: Int, inbox: Int, reserve: Int) -> Text {
+    if free < 0 or size < 0 {
+        return "fatal";
+    }
+
+    // The difference of two nonnegative Ints fits even if the copy is too big.
+    let remaining = free - size;
+    if (reserve > 0 and remaining >= reserve) or
+       (reserve <= 0 and remaining >= 20000000000) {
+        return "copy";
+    }
+    if inbox < 0 {
+        return "fatal";
+    }
+    if inbox == 0 {
+        return "no_space";
+    }
+    return "wait";
+}

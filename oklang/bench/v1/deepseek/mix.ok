@@ -1,0 +1,32 @@
+// mix.ok: frame count of a half-open range within [0, length]
+fn frames(length: Int, hasFrom: Bool, start: Int, hasTo: Bool, end: Int) -> Int {
+    if hasFrom {
+        if start < 0 {
+            return -1;
+        }
+        if hasTo {
+            // set bounds are already split across [0, ...] and [..., length]
+            if end > length or end <= start {
+                return -1;
+            }
+            return end - start;
+        }
+        // upper endpoint is length; ignore end
+        if length <= start {
+            return -1;
+        }
+        return length - start;
+    }
+    if hasTo {
+        // lower endpoint is 0; ignore start
+        if end <= 0 or end > length {
+            return -1;
+        }
+        return end;
+    }
+    // endpoints are 0 and length; ignore start and end
+    if length <= 0 {
+        return -1;
+    }
+    return length;
+}

@@ -1,0 +1,19 @@
+fn copy(input: File, output: File, scratch: Bytes, start: Int, count: Int) -> Int {
+    let chunk_cap = len(scratch);
+    if start < 0 or count < 0 or chunk_cap == 0 or not add_fits(start, count) {
+        return -1;
+    }
+    for copied in 0..count step chunk_cap {
+        let want = min(chunk_cap, count - copied);
+        if read_at(input, scratch, start + copied, want) != want {
+            return -2;
+        }
+        if write_at(output, scratch, copied, want) != want {
+            return -2;
+        }
+    }
+    if sync(output) != 0 {
+        return -3;
+    }
+    return count;
+}
