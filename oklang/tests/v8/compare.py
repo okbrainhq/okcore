@@ -105,9 +105,8 @@ class Recorded(v7.Tests):
         want = output(self.tmp / f"v7-{name}", command, path)
         for ok in self.ok, ROOT / EMITTERS[name]:
             base.check(output(ok, command, path) == want, f"{ok} {command} {path}: differs from v0.7\n  v0.7: {want[0]} {want[2][:300]!r}")
-        self.programs.add((name, pathlib.Path(path).parent.name, *(p.read_bytes() for p in sorted(pathlib.Path(path).parent.glob("*.ok"))
-                                                                     if p.is_file() and path.parent != self.tmp),
-                           path.read_bytes() if path.is_file() else b""))
+        files = [path] if path.parent == self.tmp else sorted(path.parent.glob("*.ok"))
+        self.programs.add(tuple((p.name, p.read_bytes()) for p in files if p.is_file()))
         return r
 
     def run_all(self):
@@ -116,7 +115,7 @@ class Recorded(v7.Tests):
             self.use(name)
             for step in super(v7.Tests, self).errors, self.valid, self.errors, self.files, self.graphs:
                 step()
-        return len(self.programs) // len(EMITTERS)
+        return len(self.programs)
 
 
 # ---------------------------------------------------------------- programs at the limits
@@ -134,8 +133,9 @@ def special_programs():
     def visible(n):
         return fn("f(n: Int) -> Int", *(f"let a{k} = n;" for k in range(n - 1)), f"return a{n - 2};")
 
-    def operations(n):  # one more level per operation
-        return fn("f(n: Int) -> Int", "return " + "n" + " + n" * n + ";")
+    def operations(first, n):  # one more level per operation
+        return "record R { x: Int }\n" + fn("g(n: Int) -> Int", "return n;") + \
+            fn("f(b: Bytes, r: R, n: Int) -> Int", "return " + first + " + n" * n + ";")
 
     def subscripts(n):
         return fn("f(b: Bytes) -> Int", "return " + "b[" * n + "0" + "]" * n + ";")
@@ -153,7 +153,9 @@ def special_programs():
     yield "assigned-again", True, fn("f(b: Bytes, n: Int) -> Int", "for i in 0..n {", *("if i == 1 { var a = 1; a = 2; b[a] = 1; }", "if i == 2 { var a = 3; b[a] = 1; }") * 600,
                                      "b[i] = 1;", "}", "return n;")
     yield from ((f"visible-{n}", n <= 1024, visible(n)) for n in (1023, 1024, 1025))
-    yield from ((f"operations-{n}", n <= 100, operations(n)) for n in (99, 100, 101))
+    # An expression can be 100 levels high, and this is how high its deepest operand is.
+    for first, levels in ("n", 0), ("r.x", 0), ("b[0]", 1), ("b[r.x]", 1), ("b[b[0]]", 2), ("g(n)", 1), ("g(b[r.x])", 2), ("len(b)", 1), ("-n", 1), ("(if n == n then n else r.x)", 2):
+        yield from ((f"operations-{n}", n + levels <= 100, operations(first, n)) for n in (100 - levels, 101 - levels))
     yield from ((f"subscripts-{n}", n <= 99, subscripts(n)) for n in (50, 98, 99, 100, 101))
     yield from ((f"loops-{n}", n <= 98, loops(n, f"b[i0 + i{n - 1}] = i{n // 2} % 200;")) for n in (2, 3, 20, 98, 99, 100))
     # A 'let' behind a field is not computed by a preflight, one that an index names is.
@@ -161,7 +163,7 @@ def special_programs():
         for loop in "for i in 0..n {", "for i in p.x..p.y step 3 {", "for k in 0..n { for i in k..n step p.x {":
             yield "field", True, "record P { x: Int, y: Int }\n" + fn(
                 "f(b: Bytes, d: Samples, p: P, n: Int) -> Int", "let s = P { x: n + 1, y: 2 };", "var v = n; var w = 3;", loop,
-                "let a = i + n;", "let r = P { x: a * 2, y: a + 1 };", "let c = r.x + 1;", f"b[{index}] = 1; d[{index}] = b[{index}];", "v = v + 1;",
+                "let a = i + n;", "let r = P { x: a * 2, y: a + 1 };", "let c = r.x + 1;", f"b[i] = 2; b[{index}] = 1; d[{index}] = b[{index}];", "v = v + 1;",
                 "}" * loop.count("{"), "return n;")
     yield "long-names", True, record + fn(f"{names[2]}({names[1]}: {names[0]}, {names[3]}: Bytes, {names[4]}: Samples) -> {names[0]}",
                                           f"for {names[5]} in 0..len({names[3]}) step {names[1]}.{'f' * 60}000 {{ {names[3]}[{names[5]} + {names[1]}.{'f' * 60}001] = {names[4]}[{names[5]}]; }}",

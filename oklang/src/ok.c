@@ -2,8 +2,9 @@
  *
  * Pipeline: read -> lex + parse -> type check -> emit. Nothing is emitted
  * until the whole program has passed the checker. The first error is reported as
- * FILE:LINE:COL and ends the process, and memory is never freed: the compiler
- * is a short-lived process working on a few small files.
+ * FILE:LINE:COL and ends the process. Memory is not freed, except the operands of
+ * a statement that has been written: the compiler is a short-lived process working
+ * on a few small files.
  *
  * User text never reaches the C output raw: names get an ok_ prefix, Int
  * literals are re-printed from their value and Text literals are re-escaped.
@@ -67,13 +68,21 @@
 #define MAX_FIELDS 64     /* fields in a record */
 #define MAX_DEPTH 100     /* nesting of blocks and expressions */
 #define MAX_SYMS 1024     /* names visible at once */
+#define MAX_ASSIGNED 1024 /* names that a loop assigns, for it to get a preflight */
 #define MAX_ARGS 4        /* arguments of a built-in function */
 #define INT_RANGE_MSG "Int literal is out of range (the largest Int is 9223372036854775807)"
+
+#if defined(__GNUC__) || defined(__clang__) /* parameter f is a format for printf, a is the first argument for it */
+#define FORMAT(f, a) __attribute__((format(printf, f, a)))
+#else
+#define FORMAT(f, a)
+#endif
 
 /* ---------- diagnostics ---------- */
 
 static const char *g_path;
 
+FORMAT(3, 4)
 static _Noreturn void fail(int line, int col, const char *fmt, ...) {
     va_list ap;
     fprintf(stderr, "%s:%d:%d: error: ", g_path, line, col);
@@ -89,10 +98,71 @@ static _Noreturn void fail_file(const char *msg) {
     exit(1);
 }
 
+/* ---------- memory ---------- */
+
 static void *alloc(size_t n) {
     void *p = calloc(1, n);
     if (!p) fail_file("out of memory");
     return p;
+}
+
+static void *resize(void *p, size_t n) {
+    p = realloc(p, n);
+    if (!p) fail_file("out of memory");
+    return p;
+}
+
+/* A table grows in blocks that never move, because the syntax tree points into them.
+ * It has no limit itself: the parser has one for everything, with a message. */
+#define BLOCK 16
+typedef struct {
+    size_t size;        /* of an entry */
+    int count, nblocks;
+    char **blocks;
+} Table;
+#define TABLE(type) { .size = sizeof(type) }
+
+static void *entry(const Table *t, int i) { return t->blocks[i / BLOCK] + (size_t)(i % BLOCK) * t->size; }
+
+/* The place for one more entry, all zero in a table that has only grown. The
+ * table has it once count goes up; before that, nobody finds it. */
+static void *new_entry(Table *t) {
+    if (t->count == t->nblocks * BLOCK) {
+        t->blocks = resize(t->blocks, (size_t)(t->nblocks + 1) * sizeof *t->blocks);
+        t->blocks[t->nblocks++] = alloc(BLOCK * t->size);
+    }
+    return entry(t, t->count);
+}
+
+/* Text of any length that is written piece by piece. */
+typedef struct {
+    char *s;
+    size_t len, cap;
+} Buf;
+
+FORMAT(2, 0)
+static void vadd(Buf *b, const char *fmt, va_list ap) {
+    for (;;) {
+        va_list again;
+        va_copy(again, ap);
+        const int n = vsnprintf(b->s ? b->s + b->len : NULL, b->cap - b->len, fmt, again);
+        va_end(again);
+        if (n < 0) fail_file("cannot format the output");
+        if ((size_t)n < b->cap - b->len) {
+            b->len += (size_t)n;
+            return;
+        }
+        b->cap = 2 * b->cap + (size_t)n + 64;
+        b->s = resize(b->s, b->cap);
+    }
+}
+
+FORMAT(2, 3)
+static void add(Buf *b, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vadd(b, fmt, ap);
+    va_end(ap);
 }
 
 /* ---------- lexer ---------- */
@@ -272,62 +342,142 @@ static void next(void) {
 
 /* ---------- syntax tree ---------- */
 
-/* Bytes, Samples and File are borrowed: only a parameter can have such a type,
- * and only indexing and calls accept it. So is Host, which only calls accept. The
- * type of records[i] is TY_RECORD + i. */
+/* C functions that the generated one can call; their text is in "helpers" below. */
 typedef enum {
-    TY_INT, TY_TEXT, TY_BOOL, TY_BYTES, TY_SAMPLES, TY_FILE, TY_HOST, TY_RECORD, TY_END = TY_RECORD + MAX_ALL_RECORDS
+    H_ADD, H_SUB, H_MUL, H_DIV, H_MOD, H_ADD_FITS, H_MIN, H_MIN32, H_CLAMP, H_CLAMP32, H_COUNT, H_LAST,
+    H_GET_U8, H_GET_I16, H_PUT_U8, H_PUT_I16, H_READ_AT, H_WRITE_AT, H_SYNC,
+    H_ADD_RANGE, H_SUB_RANGE, H_MUL_RANGE, H_DIV_RANGE, H_MOD_RANGE, H_MIN_RANGE, H_MAX_RANGE, H_JOIN_RANGE,
+    NHELPERS
+} Helper;
+
+/* Every type exists once, so types are compared by address. Those of the language
+ * are the ty_ constants, those that a program makes are in the table 'types'.
+ *
+ * Bytes, Samples and File are borrowed: only a parameter can have such a type,
+ * and only indexing and calls accept it. So is Host, which only calls accept.
+ *
+ * TK_STORED is the form of a value in memory. No expression has such a type: an
+ * element is read as a 'value', and has to fit lo..hi when it is stored. */
+typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED } TypeKind;
+
+typedef struct Type {
+    TypeKind kind;
+    const char *name;
+    const char *c;               /* the C type, up to the name that it declares */
+    const struct Record *record; /* TK_RECORD */
+    const struct Type *elem;     /* TK_BUFFER: the TK_STORED type of its elements */
+    const struct Type *value;    /* these are for TK_STORED */
+    const char *cast;
+    int64_t lo, hi;
+    Helper get, put;             /* checked access to an element */
 } Type;
 
-static bool is_scalar(Type t) { return t <= TY_BOOL; }
-static bool is_buffer(Type t) { return t == TY_BYTES || t == TY_SAMPLES; }
-static bool is_record(Type t) { return t >= TY_RECORD; }
-static bool is_borrowed(Type t) { return !is_scalar(t) && !is_record(t); }
+static const Type ty_int = { .kind = TK_INT, .name = "Int", .c = "int64_t " };
+static const Type ty_text = { .kind = TK_TEXT, .name = "Text", .c = "const char *" };
+static const Type ty_bool = { .kind = TK_BOOL, .name = "Bool", .c = "bool " };
+static const Type ty_u8 = { .kind = TK_STORED, .name = "U8", .value = &ty_int, .cast = "(uint8_t)", .lo = 0, .hi = 255,
+                            .get = H_GET_U8, .put = H_PUT_U8 };
+static const Type ty_i16 = { .kind = TK_STORED, .name = "I16", .value = &ty_int, .cast = "(int16_t)", .lo = -32768, .hi = 32767,
+                             .get = H_GET_I16, .put = H_PUT_I16 };
+static const Type ty_bytes = { .kind = TK_BUFFER, .name = "Bytes", .c = "uint8_t *", .elem = &ty_u8 };
+static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int16_t *", .elem = &ty_i16 };
+static const Type ty_file = { .kind = TK_FILE, .name = "File", .c = "int " };
+static const Type ty_host = { .kind = TK_HOST, .name = "Host", .c = "ok_host *" };
 
-/* A record is a flat value that never changes. */
+static Table types = TABLE(Type);
+
+static bool is_buffer(const Type *t) { return t->kind == TK_BUFFER; }
+static bool is_record(const Type *t) { return t->kind == TK_RECORD; }
+static bool is_borrowed(const Type *t) { return is_buffer(t) || t->kind == TK_FILE || t->kind == TK_HOST; }
+
+/* A file of the program. The given one is the first. */
+typedef struct {
+    const char *name;   /* NAME, for the file NAME.ok */
+    const char *path;
+    Table uses;         /* of const Module *: those that it names, and no others, are visible in it */
+    int nfns, nrecords;
+    bool loaded;        /* false while it, or a module that it uses, is parsed */
+} Module;
+
+static Table modules = TABLE(Module);
+static Module *module;  /* the current one */
+
+static bool is_visible(const Module *m) {
+    for (int i = 0; i < module->uses.count; i++)
+        if (*(const Module **)entry(&module->uses, i) == m) return true;
+    return m == module;
+}
+
+/* A field of a record, or a parameter of a function. */
 typedef struct {
     Token name;
-    Token fields[MAX_FIELDS];
-    Type types[MAX_FIELDS]; /* TY_INT or TY_BOOL */
-    int nfields;
-    const char *type_name; /* NAME */
-    const char *c_type;    /* ok_rec_NAME and a space */
+    const Type *type;
+} Member;
+
+static Member *member(const Table *t, int i) { return entry(t, i); }
+static void add_member(Table *t, Token name, const Type *type) {
+    *(Member *)new_entry(t) = (Member){ name, type };
+    t->count++;
+}
+
+/* A record is a flat value that never changes. */
+typedef struct Record {
+    Token name;
+    Table fields;          /* of Member: Int or Bool */
+    const Type *type;
     const char *usage;     /* NAME { FIELD: TYPE, ... } */
     uint64_t shape;        /* hash of the usage */
-    int module;            /* where it is declared */
+    const Module *module;  /* where it is declared */
 } Record;
 
-static Record records[MAX_ALL_RECORDS];
-static int nrecords;
-
-static const char *type_name(Type t) {
-    static const char *const names[] = { "Int", "Text", "Bool", "Bytes", "Samples", "File", "Host" };
-    return is_record(t) ? records[t - TY_RECORD].type_name : names[t];
-}
+static Table records = TABLE(Record);
+static Record *record_at(int i) { return entry(&records, i); }
 
 typedef enum { B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, NBUILTINS } Builtin;
 static const struct {
     const char *name, *usage;
-    Type result;
+    const Type *result;
     int nargs;
-    Type args[MAX_ARGS]; /* len takes any buffer */
+    const Type *args[MAX_ARGS]; /* len takes any buffer */
 } builtins[NBUILTINS] = {
-    { "len", "len(buffer)", TY_INT, 1, { TY_BYTES } },
-    { "read_at", "read_at(file, bytes, offset, count)", TY_INT, 4, { TY_FILE, TY_BYTES, TY_INT, TY_INT } },
-    { "write_at", "write_at(file, bytes, offset, count)", TY_INT, 4, { TY_FILE, TY_BYTES, TY_INT, TY_INT } },
-    { "sync", "sync(file)", TY_INT, 1, { TY_FILE } },
-    { "add_fits", "add_fits(x, y)", TY_BOOL, 2, { TY_INT, TY_INT } },
-    { "min", "min(a, b)", TY_INT, 2, { TY_INT, TY_INT } },
-    { "clamp", "clamp(x, lo, hi)", TY_INT, 3, { TY_INT, TY_INT, TY_INT } },
+    { "len", "len(buffer)", &ty_int, 1, { &ty_bytes } },
+    { "read_at", "read_at(file, bytes, offset, count)", &ty_int, 4, { &ty_file, &ty_bytes, &ty_int, &ty_int } },
+    { "write_at", "write_at(file, bytes, offset, count)", &ty_int, 4, { &ty_file, &ty_bytes, &ty_int, &ty_int } },
+    { "sync", "sync(file)", &ty_int, 1, { &ty_file } },
+    { "add_fits", "add_fits(x, y)", &ty_bool, 2, { &ty_int, &ty_int } },
+    { "min", "min(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
+    { "clamp", "clamp(x, lo, hi)", &ty_int, 3, { &ty_int, &ty_int, &ty_int } },
 };
 
-/* The elements of a buffer, by buffer type. */
-static const struct { const char *c, *suffix; int lo, hi; } elem[] = {
-    [TY_BYTES] = { "uint8_t", "u8", 0, 255 }, [TY_SAMPLES] = { "int16_t", "i16", -32768, 32767 }
-};
+/* What a loop preflight knows about an Int; see "loop preflight". */
+typedef struct {
+    bool ok;             /* the range is known */
+    bool fixed;          /* and is the constants min..max */
+    int64_t min, max;
+    const char *lo, *hi; /* C operands */
+} Range;
 
-/* E_CALL calls a built-in function, E_FN_CALL a function of the file. E_FIELD
- * is NAME.FIELD and E_RECORD a record literal. */
+/* A name in a function. It is never moved and never used again for another name. */
+typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX } SymKind;
+
+typedef struct Sym {
+    Token name;
+    const Type *type;
+    SymKind kind;
+    int64_t lo, hi;     /* Int: range of its values */
+    struct Stmt *let;   /* K_LET */
+    struct Sym *outer;  /* the one before it that is still visible */
+    int visible;        /* how many are visible, this one included */
+    int loop;           /* the last preflight of a loop that contains the definition */
+    Range range;        /* what that preflight knows about its value */
+} Sym;
+
+/* E_CALL calls a built-in function, E_FN_CALL a function of the file. E_RECORD is a
+ * record literal.
+ *
+ * A place is a name (E_VAR), PLACE[index] (E_INDEX) or PLACE.FIELD (E_FIELD). It can
+ * be read; the target of an assignment is one too. The parser allows only a name
+ * before the '[' or the '.'. */
 typedef enum {
     E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD
 } EKind;
@@ -335,44 +485,46 @@ typedef enum {
 typedef struct Expr {
     EKind kind;
     Tok op;             /* E_BIN */
-    Type type;          /* set by the checker */
+    const Type *type;   /* set by the checker */
     int line, col;      /* where the expression starts */
     int oline, ocol;    /* where its operator is (E_NEG, E_NOT, E_BIN) */
-    int depth;          /* height of the tree below this node */
+    int depth;          /* height of the tree below this node; the place before a '[' or '.' does not count */
     int64_t ival;       /* E_INT value, E_BOOL 0/1 */
-    const char *s;      /* E_TEXT bytes, E_VAR name, E_INDEX buffer name, E_FIELD name of the record value */
+    const char *s;      /* E_TEXT bytes */
     size_t len;
-    struct Expr *a, *b, *c; /* E_IF: condition, then, else; E_INDEX: index in a */
-    Type buf;           /* E_INDEX: type of the buffer, set by the checker */
+    Token name;         /* E_VAR; E_FIELD: that of the field */
+    Sym *sym;           /* E_VAR: what the name means, set by the checker */
+    struct Expr *a, *b, *c; /* E_IF: condition, then, else; E_INDEX: a[b]; E_FIELD: a.name */
     Builtin fn;         /* E_CALL */
     const struct Fn *callee; /* E_FN_CALL */
     const Record *record; /* E_RECORD */
-    Token field;        /* E_FIELD */
     struct Expr **args; /* E_CALL, E_FN_CALL; E_RECORD: one per field */
     int nargs;
     int64_t lo, hi;     /* Int: every value this expression can give is in lo..hi */
     bool safe;          /* Int: the ranges of the operands prove that the operation itself cannot trap */
-    int proven;         /* the last loop preflight whose success proves the same (or that the index is valid) */
-    bool is_var;        /* E_VAR: the name of a 'var' */
-    struct Stmt *let;   /* E_VAR: its 'let', if any */
+    int proven;         /* the last loop preflight whose success proves the same; E_INDEX: that the index is valid */
 } Expr;
 
-typedef enum { S_LET, S_IF, S_RETURN, S_VAR, S_ASSIGN, S_STORE, S_FOR, S_WHILE } SKind;
+/* The name that a place starts with. */
+static const Expr *root(const Expr *place) {
+    while (place->kind != E_VAR) place = place->a;
+    return place;
+}
+
+typedef enum { S_LET, S_IF, S_RETURN, S_VAR, S_ASSIGN, S_FOR, S_WHILE } SKind;
 
 typedef struct Stmt {
     SKind kind;
     int line, col;
-    const char *name;   /* defined name, or the target of S_ASSIGN and S_STORE */
-    size_t len;
-    int nline, ncol;    /* where the name is */
-    bool has_type;      /* S_LET, S_VAR: annotated */
-    Type type;          /* the annotation; S_STORE: type of the buffer */
-    Expr *e;            /* value, condition or result; S_STORE index; S_FOR start */
-    Expr *e2;           /* S_STORE value; S_FOR end */
+    Token name;         /* S_LET, S_VAR, S_FOR: the defined name */
+    Sym *sym;           /* and what the checker makes of it */
+    const Type *type;   /* S_LET, S_VAR: the annotation, or NULL */
+    Expr *target;       /* S_ASSIGN: a place */
+    Expr *e;            /* value, condition or result; S_FOR start */
+    Expr *e2;           /* S_FOR end */
     Expr *e3;           /* S_FOR step, or NULL */
     int64_t lo, hi;     /* S_FOR: range of the loop index */
     bool never;         /* S_FOR: the ranges prove that the body never runs */
-    int proven;         /* S_STORE: like Expr.proven, for the index */
     bool indexes;       /* S_LET: an index or the bound of a loop depends on it */
     struct Stmt *prev;  /* S_LET: the one before it in the source */
     struct Stmt *then_body, *else_body; /* S_IF, S_FOR, S_WHILE; else-if is a one-statement body */
@@ -380,54 +532,22 @@ typedef struct Stmt {
     struct Stmt *next;
 } Stmt;
 
-typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX } SymKind;
-
-typedef struct {
-    const char *name;
-    size_t len;
-    Type type;
-    int line, col;
-    SymKind kind;
-    int64_t lo, hi;     /* Int: range of its values */
-    Stmt *let;          /* K_LET */
-} Sym;
-
 typedef struct Fn {
     Token name;
-    Sym params[MAX_PARAMS];
-    int nparams;
+    Table params;       /* of Member */
     const char *usage;  /* NAME(PARAM: TYPE, ...) */
-    Type ret;
+    const Type *ret;
     int64_t lo, hi;     /* Int: every result is in lo..hi; set by the checker */
     Stmt *body;
     int end_line, end_col; /* the closing brace */
     size_t code, code_len; /* where the emitter has put the C of the body */
     bool host;          /* defined by the C program: there is no body */
-    int module;         /* where it is */
+    const Module *module; /* where it is */
 } Fn;
 
-static Fn fns[MAX_ALL_FNS]; /* in source order, modules first */
-static int nfns;        /* how many are complete; only these can be called */
-static Fn *fn = fns;    /* the current one; after the checker, the last one of the given file */
-
-/* A file of the program. The given one is modules[0]. */
-typedef struct {
-    const char *name;   /* NAME, for the file NAME.ok */
-    const char *path;
-    int uses[MAX_MODULES], nuses; /* the modules that it names, and no others, are visible in it */
-    int nfns, nrecords;
-    bool loaded;        /* false while it, or a module that it uses, is parsed */
-} Module;
-
-static Module modules[MAX_MODULES];
-static int nmodules;
-static int module;      /* the current one */
-
-static bool is_visible(int m) {
-    for (int i = 0; i < modules[module].nuses; i++)
-        if (modules[module].uses[i] == m) return true;
-    return m == module;
-}
+static Table fns = TABLE(Fn); /* the complete ones, in source order, modules first; only these can be called */
+static Fn *fn_at(int i) { return entry(&fns, i); }
+static Fn *fn;          /* the current one; after the checker, the last one of the given file */
 
 /* ---------- parser ---------- */
 
@@ -455,8 +575,8 @@ static bool same_name(const Token *a, const Token *b) { return a->len == b->len 
 
 /* A record of any module: their names are unique in a program. */
 static const Record *find_any_record(const Token *name) {
-    for (const Record *r = records; r < records + nrecords; r++)
-        if (same_name(&r->name, name)) return r;
+    for (int i = 0; i < records.count; i++)
+        if (same_name(&record_at(i)->name, name)) return record_at(i);
     return NULL;
 }
 
@@ -466,15 +586,15 @@ static const Record *find_record(const Token *name) {
 }
 
 /* Explains why a name that exists cannot be used here. */
-static void fail_if_hidden(const char *what, const Token *name, int m) {
+static void fail_if_hidden(const char *what, const Token *name, const Module *m) {
     if (!is_visible(m))
         fail(name->line, name->col, "%s '%.*s' is in module '%s'; to name it here, add: use %s;", what, (int)name->len, name->s,
-             modules[m].name, modules[m].name);
+             m->name, m->name);
 }
 
 static int find_field(const Record *r, const Token *name) {
     int i = 0;
-    while (i < r->nfields && !same_name(&r->fields[i], name)) i++;
+    while (i < r->fields.count && !same_name(&member(&r->fields, i)->name, name)) i++;
     return i;
 }
 
@@ -489,23 +609,31 @@ static Token expect_new_name(const char *what) {
 
 static bool host_type; /* whether the program has a parameter of the built-in type Host */
 
-static Type parse_type(bool param) {
-    Type t = TY_INT;
-    if (tok.kind == T_KTEXT) t = TY_TEXT;
-    else if (tok.kind == T_KBOOL) t = TY_BOOL;
+/* The borrowed type of that name, or NULL. */
+static const Type *find_borrowed(const Token *name) {
+    static const Type *const all[] = { &ty_bytes, &ty_samples, &ty_file, &ty_host };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+        if (is_name(name, all[i]->name)) return all[i];
+    return NULL;
+}
+
+static const Type *parse_type(bool param) {
+    const Type *t = &ty_int;
+    if (tok.kind == T_KTEXT) t = &ty_text;
+    else if (tok.kind == T_KBOOL) t = &ty_bool;
     else if (tok.kind != T_KINT) {
         const Record *r = tok.kind == T_NAME ? find_any_record(&tok) : NULL; /* also one named Host, as in v0.6 */
-        for (t = TY_BYTES; t <= TY_HOST && !is_name(&tok, type_name(t)); t++) {}
+        t = find_borrowed(&tok);
         if (r) fail_if_hidden("record", &tok, r->module);
-        if (r) t = (Type)(TY_RECORD + (r - records));
-        else if (v1 || t > TY_HOST)
+        if (r) t = r->type;
+        else if (v1 || !t)
             fail(tok.line, tok.col, "expected a type (%s) but found %s%s",
                  v1 ? "Int, Text or Bool" : param ? "Int, Text, Bool, Bytes, Samples, File or a record declared above"
                                                   : "Int, Text, Bool or a record declared above", describe(),
                  !v1 && param ? "; a context of the C program is a Host" : "");
         else if (!param)
-            fail(tok.line, tok.col, "only a parameter can have type %s; use Int, Text, Bool or a record here", type_name(t));
-        if (t == TY_HOST) host_type = true;
+            fail(tok.line, tok.col, "only a parameter can have type %s; use Int, Text, Bool or a record here", t->name);
+        if (t == &ty_host) host_type = true;
     }
     next();
     return t;
@@ -573,8 +701,8 @@ static int find_builtin(const Token *name) {
 
 /* A function of any module: their names are unique in a program. */
 static const Fn *find_fn(const Token *name) {
-    for (const Fn *f = fns; f < fns + nfns; f++)
-        if (f->name.len == name->len && memcmp(f->name.s, name->s, name->len) == 0) return f;
+    for (int i = 0; i < fns.count; i++)
+        if (same_name(&fn_at(i)->name, name)) return fn_at(i);
     return NULL;
 }
 
@@ -585,14 +713,14 @@ static Expr *parse_call(Token name) {
     const int len = (int)name.len;
     if (v1) fail(tok.line, tok.col, "function calls are not supported");
     if (f == NBUILTINS && !callee) {
-        if (fn->name.len == name.len && memcmp(fn->name.s, name.s, name.len) == 0)
+        if (same_name(&fn->name, &name))
             fail(tok.line, tok.col, "function '%.*s' cannot call itself; there is no recursion", len, name.s);
         fail(tok.line, tok.col, "unknown function '%.*s'; only len, read_at, write_at, sync, add_fits, min, clamp "
                                 "and functions defined earlier in this file can be called%s", len, name.s,
-             modules[module].nuses ? ", or in a module that it uses" : "");
+             module->uses.count ? ", or in a module that it uses" : "");
     }
     if (callee) fail_if_hidden("function", &name, callee->module);
-    const int nargs = callee ? callee->nparams : builtins[f].nargs;
+    const int nargs = callee ? callee->params.count : builtins[f].nargs;
     const char *usage = callee ? callee->usage : builtins[f].usage;
     Expr *e = new_expr(callee ? E_FN_CALL : E_CALL, name.line, name.col);
     e->fn = (Builtin)f;
@@ -616,16 +744,16 @@ static Expr *parse_call(Token name) {
 static Expr *parse_literal(Token name, const Record *r) {
     Expr *e = new_expr(E_RECORD, name.line, name.col);
     e->record = r;
-    e->args = alloc((size_t)r->nfields * sizeof *e->args);
+    e->args = alloc((size_t)r->fields.count * sizeof *e->args);
     enter();
     next();
-    for (; e->nargs < r->nfields; e->nargs++) {
-        const Token *want = &r->fields[e->nargs];
+    for (; e->nargs < r->fields.count; e->nargs++) {
+        const Token *want = &member(&r->fields, e->nargs)->name;
         if (tok.kind == T_RBRACE)
             fail(tok.line, tok.col, "field '%.*s' is missing; a literal gives every field: %s", (int)want->len, want->s, r->usage);
         if (e->nargs > 0) expect(T_COMMA, "',' and the next field");
         const Token got = expect_name("a field name");
-        if (find_field(r, &got) == r->nfields)
+        if (find_field(r, &got) == r->fields.count)
             fail(got.line, got.col, "there is no field '%.*s' in %s", (int)got.len, got.s, r->usage);
         if (!same_name(&got, want))
             fail(got.line, got.col, "expected field '%.*s' but found '%.*s'; a literal gives every field once, in this order: %s",
@@ -655,6 +783,30 @@ static bool at_literal(void) {
     line = l;
     col = c;
     return found;
+}
+
+static Expr *new_name(Token name) {
+    Expr *e = new_expr(E_VAR, name.line, name.col);
+    e->name = name;
+    return e;
+}
+
+/* place "[" expr "]"; the current token is the "[" */
+static Expr *parse_element(Expr *place) {
+    Expr *e = new_expr(E_INDEX, place->line, place->col);
+    e->a = place;
+    e->b = parse_subscript();
+    e->depth = e->b->depth + 1;
+    return e;
+}
+
+/* place "." NAME; the current token is the "." */
+static Expr *parse_field(Expr *place) {
+    Expr *e = new_expr(E_FIELD, place->line, place->col);
+    next();
+    e->a = place;
+    e->name = expect_name("a field name after '.'");
+    return e;
 }
 
 static Expr *parse_operand(void) {
@@ -688,18 +840,8 @@ static Expr *parse_operand(void) {
             if (literal && r) fail_if_hidden("record", &name, r->module);
             if (literal) fail(l, c, "unknown record '%.*s'; it must be declared above", (int)name.len, name.s);
         }
-        e = new_expr(tok.kind == T_LBRACKET ? E_INDEX : tok.kind == T_DOT ? E_FIELD : E_VAR, l, c);
-        e->s = name.s;
-        e->len = name.len;
-        if (e->kind == E_FIELD) {
-            next();
-            e->field = expect_name("a field name after '.'");
-        }
-        if (e->kind == E_INDEX) {
-            e->a = parse_subscript();
-            e->depth = e->a->depth + 1;
-        }
-        return e;
+        e = new_name(name);
+        return tok.kind == T_LBRACKET ? parse_element(e) : tok.kind == T_DOT ? parse_field(e) : e;
     case T_LPAREN:
         enter();
         next();
@@ -835,19 +977,11 @@ static Stmt *new_stmt(SKind kind) {
     return s;
 }
 
-static void set_name(Stmt *s, Token name) {
-    s->name = name.s;
-    s->len = name.len;
-    s->nline = name.line;
-    s->ncol = name.col;
-}
-
 /* The rest of a let or var statement, from the name on. */
 static Stmt *parse_binding(Stmt *s, const char *what) {
-    set_name(s, expect_new_name(what));
+    s->name = expect_new_name(what);
     if (tok.kind == T_COLON) {
         next();
-        s->has_type = true;
         s->type = parse_type(false);
     }
     expect(T_ASSIGN, "'='");
@@ -879,7 +1013,7 @@ static Stmt *parse_if(void) {
 
 /* The rest of a loop after "for": NAME "in" expr ".." expr [ "step" expr ] block */
 static Stmt *parse_for(Stmt *s) {
-    set_name(s, expect_new_name("a name after 'for'"));
+    s->name = expect_new_name("a name after 'for'");
     if (!is_name(&tok, "in"))
         fail(tok.line, tok.col, "expected 'in' but found %s; a loop is: for i in 0..n { ... }", describe());
     next();
@@ -900,8 +1034,8 @@ static Stmt *parse_for(Stmt *s) {
  * only for functions that get a Host: those can wait, and ask when to stop. */
 static Stmt *parse_while(Stmt *s) {
     int i = 0;
-    while (i < fn->nparams && fn->params[i].type != TY_HOST) i++;
-    if (i == fn->nparams)
+    while (i < fn->params.count && member(&fn->params, i)->type != &ty_host) i++;
+    if (i == fn->params.count)
         fail(s->line, s->col, "there is no 'while'; a loop is: for i in 0..n { ... } "
                               "(only a function with a Host parameter can use 'while')");
     s->e = parse_expr();
@@ -915,11 +1049,11 @@ static Stmt *parse_name_stmt(void) {
     Stmt *s;
     next();
     if (tok.kind == T_ASSIGN || tok.kind == T_LBRACKET) {
-        s = stmt_at(tok.kind == T_ASSIGN ? S_ASSIGN : S_STORE, name);
-        set_name(s, name);
-        if (s->kind == S_STORE) s->e = parse_subscript();
+        s = stmt_at(S_ASSIGN, name);
+        s->target = new_name(name);
+        if (tok.kind == T_LBRACKET) s->target = parse_element(s->target);
         expect(T_ASSIGN, "'='");
-        *(s->kind == S_STORE ? &s->e2 : &s->e) = parse_expr();
+        s->e = parse_expr();
         expect(T_SEMI, "';'");
         return s;
     }
@@ -984,31 +1118,32 @@ static Stmt *parse_block(void) {
 
 /* The name of a function in a program with several. A program with only one can
  * use the name of a built-in function, as it always could. */
-static void check_fn_name(const Token *name, int m) {
+static void check_fn_name(const Token *name, const Module *m) {
     if (find_builtin(name) == NBUILTINS) return;
-    g_path = modules[m].path;
+    g_path = m->path;
     fail(name->line, name->col, "'%.*s' is a built-in function; in a %s with several functions, none can have its name",
-         (int)name->len, name->s, nmodules > 1 ? "program" : "file");
+         (int)name->len, name->s, modules.count > 1 ? "program" : "file");
 }
 
 /* what is "function" or "record"; how is what the old one is. */
-static _Noreturn void fail_duplicate(const char *what, const char *how, const Token *name, const Token *old, int m) {
+static _Noreturn void fail_duplicate(const char *what, const char *how, const Token *name, const Token *old, const Module *m) {
     if (m == module)
         fail(name->line, name->col, "%s '%.*s' is already %s at line %d, column %d", what, (int)name->len, name->s, how,
              old->line, old->col);
     fail(name->line, name->col, "%s '%.*s' is already %s in module '%s' (%s:%d:%d); the names of %ss are unique in a program",
-         what, (int)name->len, name->s, how, modules[m].name, modules[m].path, old->line, old->col, what);
+         what, (int)name->len, name->s, how, m->name, m->path, old->line, old->col, what);
 }
 
-static const char *make_usage(const Fn *f) {
-    const size_t cap = (size_t)(f->nparams + 1) * (2 * MAX_NAME + 16); /* a name and a type each */
-    char *s = alloc(cap);
-    int n = snprintf(s, cap, "%.*s(", (int)f->name.len, f->name.s);
-    for (int i = 0; i < f->nparams; i++)
-        n += snprintf(s + n, cap - (size_t)n, "%s%.*s: %s", i ? ", " : "", (int)f->params[i].len, f->params[i].name,
-                      type_name(f->params[i].type));
-    snprintf(s + n, cap - (size_t)n, ")");
-    return s;
+/* start, then "NAME: TYPE" for each member, then end. */
+static const char *make_usage(const char *start, const Table *members, const char *end) {
+    Buf b = { 0 };
+    add(&b, "%s", start);
+    for (int i = 0; i < members->count; i++) {
+        const Member *m = member(members, i);
+        add(&b, "%s%.*s: %s", i ? ", " : "", (int)m->name.len, m->name.s, m->type->name);
+    }
+    add(&b, "%s", end);
+    return b.s;
 }
 
 /* FNV-1a, continued from h. */
@@ -1018,20 +1153,18 @@ static uint64_t hash(uint64_t h, const char *s) {
 }
 #define HASH_START UINT64_C(0xcbf29ce484222325)
 
+/* Names the record and its type, once the fields are known. */
 static void name_record(Record *r) {
-    const size_t cap = (size_t)(r->nfields + 1) * (MAX_NAME + 16);
-    char *name = alloc(MAX_NAME + 1), *c = alloc(MAX_NAME + 16), *s = alloc(cap);
-    snprintf(name, MAX_NAME + 1, "%.*s", (int)r->name.len, r->name.s);
-    snprintf(c, MAX_NAME + 16, "ok_rec_%s ", name);
-    int n = snprintf(s, cap, "%s {", name);
-    for (int i = 0; i < r->nfields; i++)
-        n += snprintf(s + n, cap - (size_t)n, "%s %.*s: %s", i ? "," : "", (int)r->fields[i].len, r->fields[i].s,
-                      type_name(r->types[i]));
-    snprintf(s + n, cap - (size_t)n, " }");
-    r->type_name = name;
-    r->c_type = c;
-    r->usage = s;
-    r->shape = hash(HASH_START, s);
+    Type *t = new_entry(&types);
+    Buf name = { 0 }, c = { 0 }, start = { 0 };
+    add(&name, "%.*s", (int)r->name.len, r->name.s);
+    add(&c, "ok_rec_%s ", name.s);
+    add(&start, "%s { ", name.s);
+    *t = (Type){ .kind = TK_RECORD, .name = name.s, .c = c.s, .record = r };
+    types.count++;
+    r->type = t;
+    r->usage = make_usage(start.s, &r->fields, " }");
+    r->shape = hash(HASH_START, r->usage);
 }
 
 static bool at_record(void) { return !v1 && is_name(&tok, "record"); }
@@ -1040,66 +1173,69 @@ static bool at_use(void) { return !v1 && is_name(&tok, "use"); }
 
 /* "record" NAME "{" NAME ":" TYPE { "," NAME ":" TYPE } "}" */
 static void parse_record(void) {
-    if (modules[module].nrecords++ == MAX_RECORDS) fail(tok.line, tok.col, "more than %d records", MAX_RECORDS);
-    if (nrecords == MAX_ALL_RECORDS) fail(tok.line, tok.col, "more than %d records in the program", MAX_ALL_RECORDS);
-    Record *r = &records[nrecords];
+    if (module->nrecords++ == MAX_RECORDS) fail(tok.line, tok.col, "more than %d records", MAX_RECORDS);
+    if (records.count == MAX_ALL_RECORDS) fail(tok.line, tok.col, "more than %d records in the program", MAX_ALL_RECORDS);
+    Record *r = new_entry(&records);
     next();
     r->module = module;
+    r->fields = (Table)TABLE(Member);
     r->name = expect_name("a record name");
     const Record *old = find_any_record(&r->name);
     if (old) fail_duplicate("record", "declared", &r->name, &old->name, old->module);
-    for (Type t = TY_BYTES; t <= (host_type ? TY_HOST : TY_FILE); t++) /* a v0.6 program can have a record Host */
-        if (is_name(&r->name, type_name(t))) fail(r->name.line, r->name.col, "'%s' is a built-in type", type_name(t));
+    const Type *t = find_borrowed(&r->name);
+    if (t && (t != &ty_host || host_type)) /* a v0.6 program can have a record Host */
+        fail(r->name.line, r->name.col, "'%s' is a built-in type", t->name);
     expect(T_LBRACE, "'{'");
-    while (tok.kind != T_RBRACE || r->nfields == 0) {
-        if (r->nfields > 0) expect(T_COMMA, "',' or '}'");
-        if (r->nfields == MAX_FIELDS) fail(tok.line, tok.col, "more than %d fields", MAX_FIELDS);
+    while (tok.kind != T_RBRACE || r->fields.count == 0) {
+        if (r->fields.count > 0) expect(T_COMMA, "',' or '}'");
+        if (r->fields.count == MAX_FIELDS) fail(tok.line, tok.col, "more than %d fields", MAX_FIELDS);
         const Token name = expect_name("a field name");
-        if (find_field(r, &name) < r->nfields)
+        if (find_field(r, &name) < r->fields.count)
             fail(name.line, name.col, "field '%.*s' is already declared", (int)name.len, name.s);
         expect(T_COLON, "':' and a type after the field name");
         if (tok.kind != T_KINT && tok.kind != T_KBOOL)
             fail(tok.line, tok.col, "a field must be Int or Bool, but found %s", describe());
-        r->types[r->nfields] = tok.kind == T_KINT ? TY_INT : TY_BOOL;
-        r->fields[r->nfields++] = name;
+        add_member(&r->fields, name, tok.kind == T_KINT ? &ty_int : &ty_bool);
         next();
     }
     next();
     name_record(r);
-    nrecords++; /* from here on it can be used */
+    records.count++; /* from here on it can be used */
 }
 
 /* NAME "(" [ NAME ":" TYPE { "," NAME ":" TYPE } ] ")" "->" TYPE, after "fn" */
 static void parse_signature(void) {
     fn->module = module;
     fn->name = expect_name("a function name");
-    if (nfns == 1) check_fn_name(&fns[0].name, fns[0].module);
-    if (nfns > 0) check_fn_name(&fn->name, module);
+    if (fns.count == 1) check_fn_name(&fn_at(0)->name, fn_at(0)->module);
+    if (fns.count > 0) check_fn_name(&fn->name, module);
     const Fn *old = find_fn(&fn->name);
     if (old) fail_duplicate("function", "defined", &fn->name, &old->name, old->module);
     expect(T_LPAREN, "'('");
+    fn->params = (Table)TABLE(Member);
     while (tok.kind != T_RPAREN) {
-        if (fn->nparams > 0) expect(T_COMMA, "',' or ')'");
-        if (fn->nparams == MAX_PARAMS) fail(tok.line, tok.col, "more than %d parameters", MAX_PARAMS);
+        if (fn->params.count > 0) expect(T_COMMA, "',' or ')'");
+        if (fn->params.count == MAX_PARAMS) fail(tok.line, tok.col, "more than %d parameters", MAX_PARAMS);
         Token name = expect_new_name("a parameter name");
         expect(T_COLON, "':' and a type after the parameter name");
-        fn->params[fn->nparams++] = (Sym){ name.s, name.len, parse_type(true), name.line, name.col, K_PARAM,
-                                          INT64_MIN, INT64_MAX, NULL };
-        if (fn->host && fn->params[0].type != TY_HOST)
+        add_member(&fn->params, name, parse_type(true));
+        if (fn->host && member(&fn->params, 0)->type != &ty_host)
             fail(name.line, name.col, "the first parameter of a host function must be a Host");
     }
-    if (fn->host && fn->nparams == 0) fail(tok.line, tok.col, "the first parameter of a host function must be a Host");
+    if (fn->host && fn->params.count == 0) fail(tok.line, tok.col, "the first parameter of a host function must be a Host");
     next();
     expect(T_ARROW, "'->' and a return type");
     if (fn->host && tok.kind == T_KTEXT) fail(tok.line, tok.col, "a host function returns an Int, a Bool or a record, not Text");
     fn->ret = parse_type(false);
-    fn->usage = make_usage(fn);
+    Buf start = { 0 };
+    add(&start, "%.*s(", (int)fn->name.len, fn->name.s);
+    fn->usage = make_usage(start.s, &fn->params, ")");
 }
 
 static void parse_function(void) {
-    if (modules[module].nfns++ == MAX_FNS) fail(tok.line, tok.col, "more than %d functions", MAX_FNS);
-    if (nfns == MAX_ALL_FNS) fail(tok.line, tok.col, "more than %d functions in the program", MAX_ALL_FNS);
-    fn = &fns[nfns];
+    if (module->nfns++ == MAX_FNS) fail(tok.line, tok.col, "more than %d functions", MAX_FNS);
+    if (fns.count == MAX_ALL_FNS) fail(tok.line, tok.col, "more than %d functions in the program", MAX_ALL_FNS);
+    fn = new_entry(&fns);
     fn->host = at_host();
     if (fn->host) next();
     expect(T_FN, fn->host ? "'fn' after 'host'" : "'fn'");
@@ -1110,7 +1246,7 @@ static void parse_function(void) {
         if (tok.kind == T_LBRACE) fail(tok.line, tok.col, "a host function has no body: the C program defines it; end it with ';'");
         expect(T_SEMI, "';'");
     }
-    nfns++; /* from here on it can be called */
+    fns.count++; /* from here on it can be called */
 }
 
 /* ---------- modules ---------- */
@@ -1146,45 +1282,53 @@ static FILE *open_module(const Token *name, const char *path) {
     return f;
 }
 
+static Module *module_at(int i) { return entry(&modules, i); }
+
+static Module *new_module(const char *name, const char *path) {
+    Module *m = new_entry(&modules);
+    *m = (Module){ .name = name, .path = path, .uses = TABLE(const Module *) };
+    modules.count++;
+    return m;
+}
+
 /* The current file uses module m, which is not complete. The modules that are being
- * parsed are, in the order of the array, a chain in which each uses the next one. */
-static _Noreturn void fail_cycle(const Token *name, int m) {
-    static char chain[MAX_MODULES * (MAX_NAME + 4)];
-    size_t n = 0;
-    if (m == module) fail(name->line, name->col, "module '%s' cannot use itself", modules[m].name);
-    for (int i = m; i < nmodules; i++)
-        if (!modules[i].loaded) n += (size_t)snprintf(chain + n, sizeof chain - n, "%s -> ", modules[i].name);
-    fail(name->line, name->col, "modules cannot use each other in a circle: %s%s", chain, modules[m].name);
+ * parsed are, in the order of the table, a chain in which each uses the next one. */
+static _Noreturn void fail_cycle(const Token *name, const Module *m) {
+    if (m == module) fail(name->line, name->col, "module '%s' cannot use itself", m->name);
+    Buf chain = { 0 };
+    bool found = false;
+    for (int i = 0; i < modules.count; i++) {
+        if (module_at(i) == m) found = true;
+        if (found && !module_at(i)->loaded) add(&chain, "%s -> ", module_at(i)->name);
+    }
+    fail(name->line, name->col, "modules cannot use each other in a circle: %s%s", chain.s, m->name);
 }
 
-/* The directory of the given file, with the '/'. */
-static int directory_length(void) {
-    const char *slash = strrchr(modules[0].path, '/');
-    return slash ? (int)(slash + 1 - modules[0].path) : 0;
+/* The length of the directory of a path, with the '/'. */
+static int directory_length(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? (int)(slash + 1 - path) : 0;
 }
 
-static int load_module(const Token *name) {
-    if (nmodules == MAX_MODULES) fail(name->line, name->col, "more than %d files in the program", MAX_MODULES);
-    const int dir = directory_length();
-    const size_t cap = (size_t)dir + name->len + 4;
-    char *path = alloc(cap), *text = alloc(name->len + 1);
-    snprintf(path, cap, "%.*s%.*s.ok", dir, modules[0].path, (int)name->len, name->s);
-    memcpy(text, name->s, name->len);
-    FILE *f = open_module(name, path);
-    const int m = nmodules++;
-    modules[m].name = text;
-    modules[m].path = path;
+static const Module *load_module(const Token *name) {
+    if (modules.count == MAX_MODULES) fail(name->line, name->col, "more than %d files in the program", MAX_MODULES);
+    const char *given = module_at(0)->path;
+    Buf path = { 0 }, text = { 0 };
+    add(&path, "%.*s%.*s.ok", directory_length(given), given, (int)name->len, name->s);
+    add(&text, "%.*s", (int)name->len, name->s);
+    FILE *f = open_module(name, path.s);
+    Module *const m = new_module(text.s, path.s), *const old_module = module;
 
     const unsigned char *const old_src = src;
     const size_t old_len = src_len, old_pos = pos;
-    const int old_line = line, old_col = col, old_module = module;
+    const int old_line = line, old_col = col;
     const Token old_tok = tok;
     module = m;
-    g_path = path;
+    g_path = m->path;
     read_source(f);
     parse_file();
     module = old_module;
-    g_path = modules[module].path;
+    g_path = module->path;
     src = old_src;
     src_len = old_len;
     pos = old_pos;
@@ -1201,12 +1345,14 @@ static void parse_use(void) {
     if (tok.kind == T_DOT || tok.kind == T_SLASH)
         fail(tok.line, tok.col, "a module is only a name, without a path or '.ok'; its file is in the same directory");
     expect(T_SEMI, "';'");
-    int m = 0;
-    while (m < nmodules && !(strlen(modules[m].name) == name.len && memcmp(modules[m].name, name.s, name.len) == 0)) m++;
-    if (m < nmodules && !modules[m].loaded) fail_cycle(&name, m);
-    if (m < nmodules && is_visible(m)) fail(name.line, name.col, "module '%s' is already used in this file", modules[m].name);
-    if (m == nmodules) m = load_module(&name);
-    modules[module].uses[modules[module].nuses++] = m;
+    const Module *m = NULL;
+    for (int i = 0; i < modules.count && !m; i++)
+        if (is_name(&name, module_at(i)->name)) m = module_at(i);
+    if (m && !m->loaded) fail_cycle(&name, m);
+    if (m && is_visible(m)) fail(name.line, name.col, "module '%s' is already used in this file", m->name);
+    if (!m) m = load_module(&name);
+    *(const Module **)new_entry(&module->uses) = m;
+    module->uses.count++;
 }
 
 /* Parses the current module, and first those that it uses. */
@@ -1224,9 +1370,9 @@ static void parse_file(void) {
     if (tok.kind != T_EOF)
         fail(tok.line, tok.col, "expected %s but found %s",
              v1 ? "end of file after the function" : "'fn', 'record' or end of file", describe());
-    if (module == 0 && modules[0].nfns == 0)
+    if (module == module_at(0) && module->nfns == 0)
         fail(tok.line, tok.col, "expected 'fn' but found end of file; a file needs at least one function");
-    modules[module].loaded = true;
+    module->loaded = true;
 }
 
 /* The given file. Its name matters only if a module uses it. */
@@ -1235,14 +1381,12 @@ static void parse_program(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) fail_file(strerror(errno));
     read_source(f);
-    nmodules = 1;
-    modules[0].path = path;
-    const char *base = path + directory_length();
+    const char *base = path + directory_length(path);
     const size_t n = strlen(base);
     const bool ok = n > 3 && strcmp(base + n - 3, ".ok") == 0; /* else no "use" can name it */
-    char *name = alloc(n + 3);
-    snprintf(name, n + 3, ok ? "%.*s" : "(%.*s)", (int)(ok ? n - 3 : n), base);
-    modules[0].name = name;
+    Buf name = { 0 };
+    add(&name, ok ? "%.*s" : "(%.*s)", (int)(ok ? n - 3 : n), base);
+    module = new_module(name.s, path);
     parse_file();
 }
 
@@ -1352,8 +1496,9 @@ static void range_index(Stmt *s) {
 /* Marks the 'let' statements that an index or a loop bound mentions. */
 static void mark_lets(const Expr *e) {
     if (!e || e->kind == E_INDEX) return; /* an index inside an index is marked by its own check */
+    if (e->kind == E_FIELD) return; /* a preflight does not look into the 'let' of a record */
     if (e->kind == E_FN_CALL) return; /* the range of its result does not depend on the arguments */
-    if (e->let) e->let->indexes = true;
+    if (e->kind == E_VAR && e->sym->let) e->sym->let->indexes = true;
     mark_lets(e->a);
     mark_lets(e->b);
     mark_lets(e->c);
@@ -1362,136 +1507,137 @@ static void mark_lets(const Expr *e) {
 
 /* ---------- type checker ---------- */
 
-static Sym syms[MAX_SYMS];
-static int nsyms;
+static Sym *scope;      /* the last name that is visible */
 static Stmt *last_let;
 
-static Sym *lookup(const char *s, size_t len) {
-    for (int i = nsyms - 1; i >= 0; i--)
-        if (syms[i].len == len && memcmp(syms[i].name, s, len) == 0) return &syms[i];
-    return NULL;
+static Sym *lookup(const Token *name) {
+    Sym *s = scope;
+    while (s && !same_name(&s->name, name)) s = s->outer;
+    return s;
 }
 
-static Sym *define(const char *s, size_t len, Type type, SymKind kind, int l, int c) {
-    Sym *old = lookup(s, len);
+static Sym *define(const Token *name, const Type *type, SymKind kind) {
+    const Sym *old = lookup(name);
+    const int visible = scope ? scope->visible : 0;
     if (old)
-        fail(l, c, "'%.*s' is already defined at line %d, column %d; names cannot be redefined or shadowed",
-             (int)len, s, old->line, old->col);
-    if (nsyms == MAX_SYMS) fail(l, c, "more than %d names in scope", MAX_SYMS);
-    syms[nsyms] = (Sym){ s, len, type, l, c, kind, INT64_MIN, INT64_MAX, NULL };
-    return &syms[nsyms++];
+        fail(name->line, name->col, "'%.*s' is already defined at line %d, column %d; names cannot be redefined or shadowed",
+             (int)name->len, name->s, old->name.line, old->name.col);
+    if (visible == MAX_SYMS) fail(name->line, name->col, "more than %d names in scope", MAX_SYMS);
+    Sym *s = alloc(sizeof *s);
+    *s = (Sym){ .name = *name, .type = type, .kind = kind, .lo = INT64_MIN, .hi = INT64_MAX, .outer = scope, .visible = visible + 1 };
+    return scope = s;
 }
 
-static Type check_expr(Expr *e);
+static const Type *check_expr(Expr *e);
 
-/* The type of an expression that may also be the name of a borrowed parameter. */
-static Type check_arg(Expr *e) {
+/* The type of a place or an argument: it may also be the name of a borrowed parameter. */
+static const Type *check_place(Expr *e) {
     if (e->kind != E_VAR) return check_expr(e);
-    Sym *sym = lookup(e->s, e->len);
-    if (!sym) fail(e->line, e->col, "unknown name '%.*s'", (int)e->len, e->s);
-    e->lo = sym->lo;
-    e->hi = sym->hi;
-    e->let = sym->let;
-    e->is_var = sym->kind == K_VAR;
-    return e->type = sym->type;
+    e->sym = lookup(&e->name);
+    if (!e->sym) fail(e->line, e->col, "unknown name '%.*s'", (int)e->name.len, e->name.s);
+    e->lo = e->sym->lo;
+    e->hi = e->sym->hi;
+    return e->type = e->sym->type;
 }
 
-static void check_call(Expr *e) {
+/* The type that argument i of a call must have. */
+static const Type *parameter(const Expr *call, int i) {
+    return call->callee ? member(&call->callee->params, i)->type : builtins[call->fn].args[i];
+}
+
+static const Type *check_call(Expr *e) {
     const Fn *f = e->callee;
     const bool any_buffer = !f && e->fn == B_LEN;
     for (int i = 0; i < e->nargs; i++) {
         Expr *arg = e->args[i];
-        Type got = check_arg(arg), want = f ? f->params[i].type : builtins[e->fn].args[i];
+        const Type *got = check_place(arg), *want = parameter(e, i);
         if (any_buffer ? !is_buffer(got) : got != want)
             fail(arg->line, arg->col, "argument %d of %s must be %s but is %s", i + 1, f ? f->usage : builtins[e->fn].usage,
-                 any_buffer ? "a Bytes or Samples parameter" : type_name(want), type_name(got));
+                 any_buffer ? "a Bytes or Samples parameter" : want->name, got->name);
     }
     if (!f) range_call(e);
-    else if (OKLANG_OPTIMIZE && f->ret == TY_INT) e->lo = f->lo, e->hi = f->hi;
-    e->type = f ? f->ret : builtins[e->fn].result;
+    else if (OKLANG_OPTIMIZE && f->ret == &ty_int) e->lo = f->lo, e->hi = f->hi;
+    return e->type = f ? f->ret : builtins[e->fn].result;
 }
 
-/* NAME.FIELD */
-static Type check_field(Expr *e) {
-    const Sym *sym = lookup(e->s, e->len);
-    if (!sym) fail(e->line, e->col, "unknown name '%.*s'", (int)e->len, e->s);
-    if (!is_record(sym->type))
-        fail(e->line, e->col, "'%.*s' is %s; only a record has fields", (int)e->len, e->s, type_name(sym->type));
-    const Record *r = &records[sym->type - TY_RECORD];
-    const int i = find_field(r, &e->field);
-    if (i == r->nfields)
-        fail(e->field.line, e->field.col, "there is no field '%.*s' in %s", (int)e->field.len, e->field.s, r->usage);
-    return e->type = r->types[i];
+/* PLACE.FIELD */
+static const Type *check_field(Expr *e) {
+    const Type *t = check_place(e->a);
+    const Token *name = &root(e)->name;
+    if (!is_record(t))
+        fail(e->line, e->col, "'%.*s' is %s; only a record has fields", (int)name->len, name->s, t->name);
+    const Record *r = t->record;
+    const int i = find_field(r, &e->name);
+    if (i == r->fields.count)
+        fail(e->name.line, e->name.col, "there is no field '%.*s' in %s", (int)e->name.len, e->name.s, r->usage);
+    return e->type = member(&r->fields, i)->type;
 }
 
-static Type check_literal(Expr *e) {
+static const Type *check_literal(Expr *e) {
     const Record *r = e->record;
     for (int i = 0; i < e->nargs; i++) {
         const Expr *value = e->args[i];
-        const Type t = check_expr(e->args[i]);
-        if (t != r->types[i])
-            fail(value->line, value->col, "field '%.*s' of %s is %s, but this value is %s", (int)r->fields[i].len,
-                 r->fields[i].s, r->type_name, type_name(r->types[i]), type_name(t));
+        const Member *m = member(&r->fields, i);
+        const Type *t = check_expr(e->args[i]);
+        if (t != m->type)
+            fail(value->line, value->col, "field '%.*s' of %s is %s, but this value is %s", (int)m->name.len, m->name.s,
+                 r->type->name, m->type->name, t->name);
     }
-    return e->type = (Type)(TY_RECORD + (r - records));
+    return e->type = r->type;
 }
 
-/* NAME[index] for a read or a write; returns the type of the buffer. */
-static Type check_element(const char *s, size_t len, int l, int c, Expr *index) {
-    Sym *sym = lookup(s, len);
-    if (!sym) fail(l, c, "unknown name '%.*s'", (int)len, s);
-    if (!is_buffer(sym->type))
-        fail(l, c, "'%.*s' is %s; only Bytes and Samples have elements", (int)len, s, type_name(sym->type));
-    Type t = check_expr(index);
-    if (t != TY_INT) fail(index->line, index->col, "an index must be Int but is %s", type_name(t));
-    mark_lets(index);
-    return sym->type;
+/* PLACE[index], for a read or a write. */
+static const Type *check_element(Expr *e) {
+    const Type *t = check_place(e->a);
+    const Token *name = &root(e)->name;
+    if (!is_buffer(t))
+        fail(e->line, e->col, "'%.*s' is %s; only Bytes and Samples have elements", (int)name->len, name->s, t->name);
+    const Type *index = check_expr(e->b);
+    if (index != &ty_int) fail(e->b->line, e->b->col, "an index must be Int but is %s", index->name);
+    mark_lets(e->b);
+    e->lo = t->elem->lo;
+    e->hi = t->elem->hi;
+    return e->type = t->elem->value;
 }
 
-static Type check_expr(Expr *e) {
+static const Type *check_expr(Expr *e) {
     static const Expr zero = { .kind = E_INT };
-    Type a, b, want;
+    const Type *a, *b, *want;
     switch (e->kind) {
     case E_INT:
         e->lo = e->hi = e->ival;
-        return e->type = TY_INT;
-    case E_TEXT: return e->type = TY_TEXT;
-    case E_BOOL: return e->type = TY_BOOL;
+        return e->type = &ty_int;
+    case E_TEXT: return e->type = &ty_text;
+    case E_BOOL: return e->type = &ty_bool;
     case E_VAR:
-        a = check_arg(e);
+        a = check_place(e);
         if (is_borrowed(a))
-            fail(e->line, e->col, a == TY_HOST ? "'%.*s' is a Host; it can only be passed to a function"
-                                : a == TY_FILE ? "'%.*s' is a File; it can only be passed to a function"
-                                               : "'%.*s' is a buffer; use an element of it, its len, or pass it to a function",
-                 (int)e->len, e->s);
+            fail(e->line, e->col, a->kind == TK_HOST ? "'%.*s' is a Host; it can only be passed to a function"
+                                : a->kind == TK_FILE ? "'%.*s' is a File; it can only be passed to a function"
+                                                     : "'%.*s' is a buffer; use an element of it, its len, or pass it to a function",
+                 (int)e->name.len, e->name.s);
         return a;
-    case E_INDEX:
-        e->buf = check_element(e->s, e->len, e->line, e->col, e->a);
-        e->lo = elem[e->buf].lo;
-        e->hi = elem[e->buf].hi;
-        return e->type = TY_INT;
-    case E_CALL: case E_FN_CALL:
-        check_call(e);
-        return e->type;
+    case E_INDEX: return check_element(e);
+    case E_CALL: case E_FN_CALL: return check_call(e);
     case E_FIELD: return check_field(e);
     case E_RECORD: return check_literal(e);
     case E_NEG:
         a = check_expr(e->a);
-        if (a != TY_INT) fail(e->oline, e->ocol, "unary '-' needs an Int operand but got %s", type_name(a));
+        if (a != &ty_int) fail(e->oline, e->ocol, "unary '-' needs an Int operand but got %s", a->name);
         range_arith(e, T_MINUS, &zero, e->a);
-        return e->type = TY_INT;
+        return e->type = &ty_int;
     case E_NOT:
         a = check_expr(e->a);
-        if (a != TY_BOOL) fail(e->oline, e->ocol, "'not' needs a Bool operand but got %s", type_name(a));
-        return e->type = TY_BOOL;
+        if (a != &ty_bool) fail(e->oline, e->ocol, "'not' needs a Bool operand but got %s", a->name);
+        return e->type = &ty_bool;
     case E_IF:
         a = check_expr(e->a);
-        if (a != TY_BOOL) fail(e->a->line, e->a->col, "'if' condition must be Bool but is %s", type_name(a));
+        if (a != &ty_bool) fail(e->a->line, e->a->col, "'if' condition must be Bool but is %s", a->name);
         a = check_expr(e->b);
         b = check_expr(e->c);
         if (a != b)
             fail(e->c->line, e->c->col, "both branches of a conditional expression must have the same type, "
-                                        "but 'then' gives %s and 'else' gives %s", type_name(a), type_name(b));
+                                        "but 'then' gives %s and 'else' gives %s", a->name, b->name);
         e->lo = min64(e->b->lo, e->c->lo);
         e->hi = max64(e->b->hi, e->c->hi);
         return e->type = a;
@@ -1503,139 +1649,136 @@ static Type check_expr(Expr *e) {
     if (e->op == T_EQ || e->op == T_NE) {
         if (a != b)
             fail(e->oline, e->ocol, "'%s' needs both sides to have the same type, but the left is %s and the right is %s",
-                 tok_text[e->op], type_name(a), type_name(b));
+                 tok_text[e->op], a->name, b->name);
         if (is_record(a)) fail(e->oline, e->ocol, "records cannot be compared; compare their fields");
-        return e->type = TY_BOOL;
+        return e->type = &ty_bool;
     }
-    want = e->op == T_AND || e->op == T_OR ? TY_BOOL : TY_INT;
+    want = e->op == T_AND || e->op == T_OR ? &ty_bool : &ty_int;
     if (a != want || b != want) {
-        Type got = a != want ? a : b;
+        const Type *got = a != want ? a : b;
         const char *hint = "";
-        if (got == TY_TEXT && e->op == T_PLUS) hint = " (Text cannot be concatenated)";
-        else if (got == TY_TEXT && is_compare(e->op)) hint = " (Text supports only == and !=)";
+        if (got == &ty_text && e->op == T_PLUS) hint = " (Text cannot be concatenated)";
+        else if (got == &ty_text && is_compare(e->op)) hint = " (Text supports only == and !=)";
         fail(e->oline, e->ocol, "'%s' needs %s operands, but the %s side is %s%s", tok_text[e->op],
-             type_name(want), a != want ? "left" : "right", type_name(got), hint);
+             want->name, a != want ? "left" : "right", got->name, hint);
     }
     if (is_arith(e->op)) range_arith(e, e->op, e->a, e->b);
-    return e->type = want == TY_BOOL || is_compare(e->op) ? TY_BOOL : TY_INT;
+    return e->type = want == &ty_bool || is_compare(e->op) ? &ty_bool : &ty_int;
 }
 
 static bool check_block(Stmt *s);
 
-/* The target of an assignment must be a visible var. */
-static void check_target(const Stmt *s) {
+/* A name as the target of an assignment must be a visible var. */
+static void check_target(Expr *e) {
     static const char *const what[] = { "a parameter", "a 'let'", "a 'var'", "a loop index" };
-    const Sym *sym = lookup(s->name, s->len);
-    if (!sym) fail(s->nline, s->ncol, "unknown name '%.*s'; define it first with 'var'", (int)s->len, s->name);
+    const Token *name = &e->name;
+    const Sym *sym = lookup(name);
+    if (!sym) fail(e->line, e->col, "unknown name '%.*s'; define it first with 'var'", (int)name->len, name->s);
     if (is_buffer(sym->type))
-        fail(s->nline, s->ncol, "'%.*s' is a buffer and cannot be assigned as a whole; assign its elements",
-             (int)s->len, s->name);
+        fail(e->line, e->col, "'%.*s' is a buffer and cannot be assigned as a whole; assign its elements", (int)name->len, name->s);
     if (sym->kind != K_VAR)
-        fail(s->nline, s->ncol, "'%.*s' is %s and cannot be assigned; only a 'var' can", (int)s->len, s->name,
-             what[sym->kind]);
+        fail(e->line, e->col, "'%.*s' is %s and cannot be assigned; only a 'var' can", (int)name->len, name->s, what[sym->kind]);
+    check_place(e);
 }
 
-static void check_for(Stmt *s, Type start) {
-    int mark = nsyms;
-    Type end = check_expr(s->e2), step = s->e3 ? check_expr(s->e3) : TY_INT;
-    if (start != TY_INT) fail(s->e->line, s->e->col, "a loop bound must be Int but is %s", type_name(start));
-    if (end != TY_INT) fail(s->e2->line, s->e2->col, "a loop bound must be Int but is %s", type_name(end));
-    if (step != TY_INT) fail(s->e3->line, s->e3->col, "a loop step must be Int but is %s", type_name(step));
+static void check_assign(Stmt *s) {
+    const bool element = s->target->kind == E_INDEX;
+    if (element) check_element(s->target);
+    else check_target(s->target);
+    const Type *t = check_expr(s->e), *want = s->target->type;
+    const Token *name = &root(s->target)->name;
+    if (t != want)
+        fail(s->e->line, s->e->col, "%s'%.*s' is %s, but this value is %s", element ? "an element of " : "", (int)name->len, name->s,
+             want->name, t->name);
+}
+
+static void check_for(Stmt *s, const Type *start) {
+    Sym *const old = scope;
+    const Type *end = check_expr(s->e2), *step = s->e3 ? check_expr(s->e3) : &ty_int;
+    if (start != &ty_int) fail(s->e->line, s->e->col, "a loop bound must be Int but is %s", start->name);
+    if (end != &ty_int) fail(s->e2->line, s->e2->col, "a loop bound must be Int but is %s", end->name);
+    if (step != &ty_int) fail(s->e3->line, s->e3->col, "a loop step must be Int but is %s", step->name);
     mark_lets(s->e);
     mark_lets(s->e2);
     mark_lets(s->e3);
     range_index(s);
-    Sym *index = define(s->name, s->len, TY_INT, K_INDEX, s->nline, s->ncol);
-    index->lo = s->lo;
-    index->hi = s->hi;
+    s->sym = define(&s->name, &ty_int, K_INDEX);
+    s->sym->lo = s->lo;
+    s->sym->hi = s->hi;
     check_block(s->then_body); /* it may run zero times, so its returns do not count */
-    nsyms = mark;
+    scope = old;
 }
 
 /* Returns true when every path through the block ends in a return. */
 static bool check_block(Stmt *s) {
-    int mark = nsyms;
-    Sym *sym;
+    Sym *const old = scope;
     bool returned = false;
     for (; s; s = s->next) {
         if (returned)
             fail(s->line, s->col, "unreachable statement: every path before it has already returned");
-        if (s->kind == S_ASSIGN) check_target(s);
-        if (s->kind == S_STORE) {
-            s->type = check_element(s->name, s->len, s->nline, s->ncol, s->e);
-            Type value = check_expr(s->e2);
-            if (value != TY_INT)
-                fail(s->e2->line, s->e2->col, "an element of '%.*s' is Int, but this value is %s", (int)s->len,
-                     s->name, type_name(value));
+        if (s->kind == S_ASSIGN) {
+            check_assign(s);
             continue;
         }
-        Type t = check_expr(s->e);
+        const Type *t = check_expr(s->e);
         switch (s->kind) {
         case S_LET: case S_VAR:
-            if (s->has_type && s->type != t)
-                fail(s->e->line, s->e->col, "'%.*s' is declared %s but its value is %s", (int)s->len, s->name,
-                     type_name(s->type), type_name(t));
-            if (s->kind == S_VAR && t != TY_INT)
-                fail(s->e->line, s->e->col, "a 'var' holds an Int, but this value is %s; use 'let'", type_name(t));
-            sym = define(s->name, s->len, t, s->kind == S_VAR ? K_VAR : K_LET, s->nline, s->ncol);
+            if (s->type && s->type != t)
+                fail(s->e->line, s->e->col, "'%.*s' is declared %s but its value is %s", (int)s->name.len, s->name.s,
+                     s->type->name, t->name);
+            if (s->kind == S_VAR && t != &ty_int)
+                fail(s->e->line, s->e->col, "a 'var' holds an Int, but this value is %s; use 'let'", t->name);
+            s->sym = define(&s->name, t, s->kind == S_VAR ? K_VAR : K_LET);
             if (s->kind == S_VAR) break; /* any Int: a loop can assign it later */
-            sym->lo = s->e->lo;
-            sym->hi = s->e->hi;
-            sym->let = s;
+            s->sym->lo = s->e->lo;
+            s->sym->hi = s->e->hi;
+            s->sym->let = s;
             s->prev = last_let;
             last_let = s;
             break;
-        case S_ASSIGN:
-            if (t != TY_INT)
-                fail(s->e->line, s->e->col, "'%.*s' is Int, but this value is %s", (int)s->len, s->name, type_name(t));
+        case S_ASSIGN: /* done above */
             break;
         case S_FOR:
             check_for(s, t);
             break;
-        case S_STORE: /* done above */
-            break;
         case S_RETURN:
             if (t != fn->ret)
                 fail(s->e->line, s->e->col, "function '%.*s' returns %s, but this value is %s", (int)fn->name.len,
-                     fn->name.s, type_name(fn->ret), type_name(t));
+                     fn->name.s, fn->ret->name, t->name);
             fn->lo = min64(fn->lo, s->e->lo);
             fn->hi = max64(fn->hi, s->e->hi);
             returned = true;
             break;
         case S_IF:
-            if (t != TY_BOOL)
-                fail(s->e->line, s->e->col, "'if' condition must be Bool but is %s", type_name(t));
+            if (t != &ty_bool)
+                fail(s->e->line, s->e->col, "'if' condition must be Bool but is %s", t->name);
             returned = check_block(s->then_body);
             if (!s->has_else || !check_block(s->else_body)) returned = false;
             break;
         case S_WHILE:
-            if (t != TY_BOOL)
-                fail(s->e->line, s->e->col, "'while' condition must be Bool but is %s", type_name(t));
+            if (t != &ty_bool)
+                fail(s->e->line, s->e->col, "'while' condition must be Bool but is %s", t->name);
             check_block(s->then_body); /* it may run zero times, so its returns do not count */
             break;
         }
     }
-    nsyms = mark; /* names defined in the block go out of scope */
+    scope = old; /* names defined in the block go out of scope */
     return returned;
 }
 
 static void check_file(void) {
     Fn *last = NULL;
-    for (int f = 0; f < nfns; f++) {
-        fn = &fns[f];
-        module = fn->module;
-        g_path = modules[module].path;
-        if (module == 0 && (!last || last->host || !fn->host)) last = fn;
+    for (int f = 0; f < fns.count; f++) {
+        fn = fn_at(f);
+        g_path = fn->module->path;
+        if (fn->module == module_at(0) && (!last || last->host || !fn->host)) last = fn;
         fn->lo = fn->host ? INT64_MIN : INT64_MAX; /* a host function can give any Int; of others, no 'return' seen yet */
         fn->hi = fn->host ? INT64_MAX : INT64_MIN;
-        nsyms = 0;
-        for (int i = 0; i < fn->nparams; i++) {
-            Sym *p = &fn->params[i];
-            define(p->name, p->len, p->type, K_PARAM, p->line, p->col);
-        }
+        scope = NULL;
+        for (int i = 0; i < fn->params.count; i++) define(&member(&fn->params, i)->name, member(&fn->params, i)->type, K_PARAM);
         if (!fn->host && !check_block(fn->body))
             fail(fn->end_line, fn->end_col, "function '%.*s' can reach its end without a 'return'; every path must return %s",
-                 (int)fn->name.len, fn->name.s, type_name(fn->ret));
+                 (int)fn->name.len, fn->name.s, fn->ret->name);
     }
     for (const Stmt *s = last_let; s; s = s->prev) /* a 'let' mentions only earlier ones */
         if (s->indexes) mark_lets(s->e);
@@ -1644,29 +1787,29 @@ static void check_file(void) {
 
 /* ---------- C emitter ---------- */
 
-#define OPND 160 /* a C operand: prefixed name, field of one, Int constant or temporary */
-
-/* A buffer parameter is ok_v_NAME plus its length in elements, ok_n_NAME. A
- * record parameter is a pointer, ok_p_NAME. The function first copies what is
- * behind it to ok_v_NAME, so that no store to a buffer can change it. */
-static const char *c_type(Type t) {
-    static const char *const types[] = { "int64_t ", "const char *", "bool ", "uint8_t *", "int16_t *", "int ", "ok_host *" };
-    return is_record(t) ? records[t - TY_RECORD].c_type : types[t];
-}
 static int ntmp;
 
-/* C functions that the generated one can call; only the used ones are printed.
- * The _range functions compute, for loop preflights, the range of a op b from
- * the ranges al..ah and bl..bh, or fail if a op b can trap. They must accept
- * anything: a range is 0..0 after a failure, and has al > ah in an inner loop
- * that never runs. */
-typedef enum {
-    H_ADD, H_SUB, H_MUL, H_DIV, H_MOD, H_ADD_FITS, H_MIN, H_MIN32, H_CLAMP, H_CLAMP32, H_COUNT, H_LAST,
-    H_GET_U8, H_GET_I16, H_PUT_U8, H_PUT_I16, H_READ_AT, H_WRITE_AT, H_SYNC,
-    H_ADD_RANGE, H_SUB_RANGE, H_MUL_RANGE, H_DIV_RANGE, H_MOD_RANGE, H_MIN_RANGE, H_MAX_RANGE, H_JOIN_RANGE,
-    NHELPERS
-} Helper;
+/* What a generated function can return. The number is the place in this list. The C
+ * always defines the first three, and the others if something in the program can give them. */
+typedef enum { ST_OK, ST_OVERFLOW, ST_DIV_ZERO, ST_INDEX, ST_NARROW, ST_TRANSFER, ST_STEP, ST_CLAMP, ST_HOST, NSTATUSES } Status;
+static const struct { const char *name, *text; } statuses[NSTATUSES] = {
+    [ST_OK] = { "OK_OK", NULL },
+    [ST_OVERFLOW] = { "OK_OVERFLOW", "Int overflow" },
+    [ST_DIV_ZERO] = { "OK_DIV_ZERO", "division by zero" },
+    [ST_INDEX] = { "OK_INDEX", "buffer index out of range" },
+    [ST_NARROW] = { "OK_NARROW", "value does not fit the buffer element" },
+    [ST_TRANSFER] = { "OK_TRANSFER", "offset or count of read_at or write_at out of range" },
+    [ST_STEP] = { "OK_STEP", "loop step is not positive" },
+    [ST_CLAMP] = { "OK_CLAMP", "clamp with lo above hi" },
+    [ST_HOST] = { "OK_HOST", "a function of the C program failed" },
+};
 
+/* ---------- helpers ---------- */
+
+/* Only the used ones are printed. The _range functions compute, for loop preflights,
+ * the range of a op b from the ranges al..ah and bl..bh, or fail if a op b can
+ * trap. They must accept anything: a range is 0..0 after a failure, and has
+ * al > ah in an inner loop that never runs. */
 #define GET(suffix, type) \
     "static int ok_get_" suffix "(const " type " *p, int64_t n, int64_t i, int64_t *r) {\n" \
     "    if (i < 0 || i >= n) return OK_INDEX;\n" \
@@ -1819,7 +1962,7 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
 
 typedef struct {
     bool helper[NHELPERS];
-    bool step, clamp, host; /* the status codes OK_STEP, OK_CLAMP and OK_HOST */
+    bool status[NSTATUSES];
 } Used;
 static Used used;
 
@@ -1827,34 +1970,33 @@ static Used used;
 static const char *use(Helper h) {
     used.helper[h] = true;
     if (h == H_MUL_RANGE) use(H_MUL);
-    if (h == H_CLAMP) used.clamp = true;
+    if (h == H_CLAMP) used.status[ST_CLAMP] = true;
     return helpers[h].name;
 }
 
+/* ---------- writing C ---------- */
+
 /* The bodies are written to memory first: the helpers they turn out to need come
  * before them in the C file, and a loop preflight that does not pay is dropped. */
-static char *body;
-static size_t body_len, body_cap;
+static Buf body;
 
+FORMAT(1, 2)
 static void put(const char *fmt, ...) {
-    for (;;) {
-        va_list ap;
-        va_start(ap, fmt);
-        int n = vsnprintf(body ? body + body_len : NULL, body_cap - body_len, fmt, ap);
-        va_end(ap);
-        if (n < 0) fail_file("cannot format the output");
-        if ((size_t)n < body_cap - body_len) {
-            body_len += (size_t)n;
-            return;
-        }
-        body_cap = 2 * body_cap + (size_t)n + 4096;
-        body = realloc(body, body_cap);
-        if (!body) fail_file("out of memory");
-    }
+    va_list ap;
+    va_start(ap, fmt);
+    vadd(&body, fmt, ap);
+    va_end(ap);
 }
 
 /* Indentation, then the text. */
-static void put_at(int in, const char *text) { put("%*s%s", 4 * in, "", text); }
+FORMAT(2, 3)
+static void put_at(int in, const char *fmt, ...) {
+    va_list ap;
+    put("%*s", 4 * in, "");
+    va_start(ap, fmt);
+    vadd(&body, fmt, ap);
+    va_end(ap);
+}
 
 static void put_text(const char *s, size_t len) {
     put("\"");
@@ -1867,15 +2009,96 @@ static void put_text(const char *s, size_t len) {
     put("\"");
 }
 
-static void int_constant(int64_t v, char *out) {
-    if (v == INT64_MIN) snprintf(out, OPND, "INT64_MIN");
-    else if (v < 0) snprintf(out, OPND, "(-INT64_C(%" PRId64 "))", -v);
-    else snprintf(out, OPND, "INT64_C(%" PRId64 ")", v);
+/* The only place that writes a way out of a generated function; the three below use it.
+ * status is a name of the list above, or ok_e for what a call has just given. */
+static void put_exit(const char *status) { put("return %s;\n", status); }
+
+/* The end of a function that has computed its result. */
+static void put_return(int in, const char *result) {
+    put_at(in, "*ok_out = %s;\n%*s", result, 4 * in, "");
+    put_exit(statuses[ST_OK].name);
 }
 
-static void field_operand(const Expr *e, char *out) {
-    snprintf(out, OPND, "ok_v_%.*s.f_%.*s", (int)e->len, e->s, (int)e->field.len, e->field.s);
+/* Leaves the function with a status if the C condition holds. */
+FORMAT(3, 4)
+static void put_trap(Status status, int in, const char *condition, ...) {
+    va_list ap;
+    used.status[status] = true;
+    put_at(in, "if (");
+    va_start(ap, condition);
+    vadd(&body, condition, ap);
+    va_end(ap);
+    put(") ");
+    put_exit(statuses[status].name);
 }
+
+/* Calls a C function that returns one of our statuses, and passes on any but OK_OK. */
+FORMAT(2, 3)
+static void put_checked(int in, const char *call, ...) {
+    va_list ap;
+    put_at(in, "if ((ok_e = ");
+    va_start(ap, call);
+    vadd(&body, call, ap);
+    va_end(ap);
+    put(") != OK_OK) ");
+    put_exit("ok_e");
+}
+
+/* ---------- operands ---------- */
+
+/* An operand is a piece of C without side effects: a constant, a place or a temporary.
+ * It can have any length. The memory of the operands made since a mark is given back when
+ * what they are for has been written: a statement, or a preflight that was dropped. */
+typedef struct Operand {
+    struct Operand *older;
+    char s[];
+} Operand;
+static Operand *operands; /* the last one; a mark is a copy of this */
+
+FORMAT(1, 2)
+static const char *text(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) fail_file("cannot format the output");
+    Operand *o = alloc(sizeof *o + (size_t)n + 1);
+    va_start(ap, fmt);
+    vsnprintf(o->s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    o->older = operands;
+    operands = o;
+    return o->s;
+}
+
+static void release(Operand *mark) {
+    while (operands != mark) {
+        Operand *o = operands;
+        operands = o->older;
+        free(o);
+    }
+}
+
+static const char *new_temp(void) { return text("ok_t%d", ++ntmp); }
+
+static const char *int_constant(int64_t v) {
+    if (v == INT64_MIN) return "INT64_MIN";
+    return v < 0 ? text("(-INT64_C(%" PRId64 "))", -v) : text("INT64_C(%" PRId64 ")", v);
+}
+
+/* A buffer parameter is ok_v_NAME plus its length in elements, ok_n_NAME. A
+ * record parameter is a pointer, ok_p_NAME. The function first copies what is
+ * behind it to ok_v_NAME, so that no store to a buffer can change it. */
+static const char *variable(const Token *name) { return text("ok_v_%.*s", (int)name->len, name->s); }
+
+/* A name, or a field of a place. Reading an element is a checked operation: see gen_expr. */
+static const char *place(const Expr *e) {
+    if (e->kind == E_FIELD) return text("%s.f_%.*s", place(e->a), (int)e->name.len, e->name.s);
+    return variable(&e->name);
+}
+
+/* The length of the buffer that is at a place. */
+static const char *length(const Expr *e) { return text("ok_n_%.*s", (int)e->name.len, e->name.s); }
 
 /* Values that always fit are computed in int32_t: C compilers vectorize that
  * far better than int64_t. */
@@ -1906,33 +2129,20 @@ static bool is_small(const Expr *e) { return e->lo >= INT32_MIN && e->hi <= INT3
  * computed. Otherwise the inner loops are tried on their own. An innermost loop
  * may keep the checks of some of its indexes. */
 
-typedef struct {
-    bool ok;            /* the range is known */
-    bool fixed;         /* and is the constants min..max */
-    int64_t min, max;
-    char lo[OPND], hi[OPND]; /* C operands */
-} Range;
-
 static struct {
     int id;             /* of the current or last preflight; what it proves is marked with it */
     int flag;           /* number of its ok_f */
     int proven, open;   /* indexes that it covers and does not cover */
     bool nested, files; /* the loop contains another loop, a file operation or a call of the host */
-    struct { const char *name; size_t len; Range range; } names[MAX_SYMS]; /* defined in the loop */
-    int nnames;
-    struct { const char *name; size_t len; } assigned[MAX_SYMS]; /* each 'var' that it assigns */
-    int nassigned;
-} pre;
+    Table assigned;     /* of Token: each name of a 'var' that the loop assigns */
+} pre = { .assigned = TABLE(Token) };
 static int fast;        /* writing the fast copy after this preflight */
 static bool checked;    /* writing the copy with all checks: no more preflights */
 
 static Range no_range(void) { return (Range){ .ok = false }; }
 
 static Range constants(int64_t lo, int64_t hi) {
-    Range r = { .ok = true, .fixed = true, .min = lo, .max = hi };
-    int_constant(lo, r.lo);
-    int_constant(hi, r.hi);
-    return r;
+    return (Range){ .ok = true, .fixed = true, .min = lo, .max = hi, .lo = int_constant(lo), .hi = int_constant(hi) };
 }
 
 /* What the checker knows about e, if that is a limit on both sides. */
@@ -1940,54 +2150,45 @@ static Range static_range(int64_t lo, int64_t hi) {
     return lo > INT64_MIN && hi < INT64_MAX ? constants(lo, hi) : no_range();
 }
 
-static Range operand_range(const char *prefix, const char *s, size_t len) {
-    Range r = { .ok = true };
-    snprintf(r.lo, OPND, "%s%.*s", prefix, (int)len, s);
-    snprintf(r.hi, OPND, "%s", r.lo);
-    return r;
-}
+/* Of something that has one value during the whole loop. */
+static Range operand_range(const char *operand) { return (Range){ .ok = true, .lo = operand, .hi = operand }; }
 
 /* The two operands of a new range variable. */
 static Range new_range(void) {
-    Range r = { .ok = true };
     ntmp++;
-    snprintf(r.lo, OPND, "ok_l%d", ntmp);
-    snprintf(r.hi, OPND, "ok_h%d", ntmp);
-    return r;
+    return (Range){ .ok = true, .lo = text("ok_l%d", ntmp), .hi = text("ok_h%d", ntmp) };
 }
 
 static Range combine(Helper h, const Range *a, const Range *b, int in) {
     Range r = new_range();
-    put_at(in, "");
-    put("int64_t %s = 0, %s = 0;\n", r.lo, r.hi);
-    put_at(in, "");
-    put("ok_f%d &= ok_%s(%s, %s, %s, %s, &%s, &%s) == OK_OK;\n", pre.flag, use(h), a->lo, a->hi, b->lo, b->hi, r.lo, r.hi);
+    put_at(in, "int64_t %s = 0, %s = 0;\n", r.lo, r.hi);
+    put_at(in, "ok_f%d &= ok_%s(%s, %s, %s, %s, &%s, &%s) == OK_OK;\n", pre.flag, use(h), a->lo, a->hi, b->lo, b->hi, r.lo, r.hi);
     return r;
 }
 
-static void define_range(const char *name, size_t len, Range r) {
-    pre.names[pre.nnames].name = name; /* the checker has limited the visible names to MAX_SYMS */
-    pre.names[pre.nnames].len = len;
-    pre.names[pre.nnames++].range = r;
+/* The name is defined in the loop, with this range. */
+static void define_range(Sym *sym, Range r) {
+    sym->loop = pre.id;
+    sym->range = r;
+}
+
+/* Where 'name' is in pre.assigned; its count if it is not there. */
+static int find_name(const Token *name) {
+    int i = 0;
+    while (i < pre.assigned.count && !same_name(entry(&pre.assigned, i), name)) i++;
+    return i;
 }
 
 /* A field never changes, so its value is known unless the loop makes the record. */
 static Range field_range(const Expr *e) {
-    Range r = { .ok = true };
-    for (int i = 0; i < pre.nnames; i++)
-        if (pre.names[i].len == e->len && memcmp(pre.names[i].name, e->s, e->len) == 0) return no_range();
-    field_operand(e, r.lo);
-    field_operand(e, r.hi);
-    return r;
+    return root(e)->sym->loop == pre.id ? no_range() : operand_range(place(e));
 }
 
 static Range name_range(const Expr *e) {
-    for (int i = pre.nnames - 1; i >= 0; i--)
-        if (pre.names[i].len == e->len && memcmp(pre.names[i].name, e->s, e->len) == 0) return pre.names[i].range;
+    if (e->sym->loop == pre.id) return e->sym->range;
     if (is_constant(e)) return constants(e->lo, e->hi);
-    for (int i = 0; e->is_var && i < pre.nassigned; i++)
-        if (pre.assigned[i].len == e->len && memcmp(pre.assigned[i].name, e->s, e->len) == 0) return no_range();
-    return operand_range("ok_v_", e->s, e->len);
+    if (e->sym->kind == K_VAR && find_name(&e->name) < pre.assigned.count) return no_range();
+    return operand_range(place(e));
 }
 
 /* Whether the range r of e starts below min, or most likely will: the checker
@@ -1996,19 +2197,18 @@ static bool starts_below(const Expr *e, const Range *r, int min) {
     return r->fixed ? r->min < min : e->lo >= INT32_MIN && e->lo < min;
 }
 
-/* Tests that the index e with range i is valid for the buffer; false if that is
- * not possible or not worth trying. */
-static bool prove_index(const Expr *e, const Range *i, const char *buffer, size_t len, int in) {
-    if (!i->ok || starts_below(e, i, 0)) {
+/* Tests that the index of the element e, with range i, is valid, and marks e if so.
+ * That may not be possible, or not worth trying. */
+static void prove_index(Expr *e, const Range *i, int in) {
+    if (!i->ok || starts_below(e->b, i, 0)) {
         pre.open++;
-        return false;
+        return;
     }
     pre.proven++;
-    put_at(in, "");
-    put("ok_f%d &= ", pre.flag);
+    e->proven = pre.id;
+    put_at(in, "ok_f%d &= ", pre.flag);
     if (!i->fixed && strcmp(i->lo, "INT64_C(0)") != 0) put("%s >= 0 && ", i->lo);
-    put("%s < ok_n_%.*s;\n", i->hi, (int)len, buffer);
-    return true;
+    put("%s < %s;\n", i->hi, length(e->a));
 }
 
 /* Covers the indexes in e. If wanted, also computes the range of e itself, and
@@ -2024,8 +2224,8 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
     case E_VAR:
         return wanted ? name_range(e) : no_range();
     case E_INDEX:
-        a = preflight_expr(e->a, true, in);
-        if (prove_index(e->a, &a, e->s, e->len, in)) e->proven = pre.id;
+        a = preflight_expr(e->b, true, in);
+        prove_index(e, &a, in);
         return constants(e->lo, e->hi);
     case E_NOT:
         preflight_expr(e->a, false, in);
@@ -2042,7 +2242,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         h = H_JOIN_RANGE;
         break;
     case E_CALL:
-        if (e->fn == B_LEN) return operand_range("ok_n_", e->args[0]->s, e->args[0]->len);
+        if (e->fn == B_LEN) return operand_range(length(e->args[0]));
         if (e->fn == B_READ_AT || e->fn == B_WRITE_AT || e->fn == B_SYNC) {
             pre.files = true;
             return no_range();
@@ -2080,7 +2280,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         h = e->op == T_PLUS ? H_ADD_RANGE : e->op == T_MINUS ? H_SUB_RANGE : e->op == T_STAR ? H_MUL_RANGE
           : e->op == T_SLASH ? H_DIV_RANGE : H_MOD_RANGE;
     }
-    if (!wanted || e->type != TY_INT) return no_range();
+    if (!wanted || e->type != &ty_int) return no_range();
     if (!a.ok || !b.ok || (a.fixed && b.fixed)) return static_range(e->lo, e->hi);
     if ((h == H_DIV_RANGE || h == H_MOD_RANGE) && starts_below(e->b, &b, 1)) return static_range(e->lo, e->hi);
     e->proven = pre.id;
@@ -2099,39 +2299,31 @@ static void preflight_inner(Stmt *s, int in) {
         i = static_range(s->lo, s->hi);
     } else {
         i = new_range();
-        put_at(in, "");
-        put("int64_t %s = 0;\n", i.hi);
-        put_at(in, "");
-        if (c.ok) {
-            put("ok_f%d &= ok_%s(%s, %s, %s, %s, %s, %s, &%s) == OK_OK;\n", pre.flag, use(H_LAST), a.lo, a.hi, b.lo, b.hi,
-                c.lo, c.hi, i.hi);
-        } else {
-            put("ok_f%d &= ok_%s(%s, INT64_C(1), &%s) == OK_OK;\n", pre.flag, use(H_SUB), b.hi, i.hi);
-        }
-        snprintf(i.lo, OPND, "%s", a.lo);
+        put_at(in, "int64_t %s = 0;\n", i.hi);
+        if (c.ok)
+            put_at(in, "ok_f%d &= ok_%s(%s, %s, %s, %s, %s, %s, &%s) == OK_OK;\n", pre.flag, use(H_LAST), a.lo, a.hi, b.lo, b.hi,
+                   c.lo, c.hi, i.hi);
+        else
+            put_at(in, "ok_f%d &= ok_%s(%s, INT64_C(1), &%s) == OK_OK;\n", pre.flag, use(H_SUB), b.hi, i.hi);
+        i.lo = a.lo;
     }
-    define_range(s->name, s->len, i);
+    define_range(s->sym, i);
     preflight_block(s->then_body, in);
-    pre.nnames--;
 }
 
 static void preflight_block(Stmt *s, int in) {
-    const int mark = pre.nnames;
     for (; s && !pre.files; s = s->next) {
-        Range r;
         switch (s->kind) {
         case S_LET:
-            r = preflight_expr(s->e, s->indexes && s->e->type == TY_INT, in);
-            define_range(s->name, s->len, r);
+            define_range(s->sym, preflight_expr(s->e, s->indexes && s->e->type == &ty_int, in));
             break;
         case S_VAR:
             preflight_expr(s->e, false, in);
-            define_range(s->name, s->len, no_range());
+            define_range(s->sym, no_range());
             break;
-        case S_STORE:
-            r = preflight_expr(s->e, true, in);
-            if (prove_index(s->e, &r, s->name, s->len, in)) s->proven = pre.id;
-            preflight_expr(s->e2, false, in);
+        case S_ASSIGN:
+            preflight_expr(s->target, false, in);
+            preflight_expr(s->e, false, in);
             break;
         case S_IF:
             preflight_expr(s->e, false, in);
@@ -2146,350 +2338,293 @@ static void preflight_block(Stmt *s, int in) {
             preflight_expr(s->e, false, in);
             preflight_block(s->then_body, in);
             break;
-        case S_RETURN: case S_ASSIGN:
+        case S_RETURN:
             preflight_expr(s->e, false, in);
             break;
         }
     }
-    pre.nnames = mark;
 }
 
-/* Lists the names assigned in s; false if there are too many. */
+/* Lists the names assigned in s; false if there are too many. The table could take
+ * more, but the limit decides which C comes out, so it is the one of v0.7. */
 static bool find_assigned(const Stmt *s) {
     for (; s; s = s->next) {
         if (!find_assigned(s->then_body) || !find_assigned(s->else_body)) return false;
-        if (s->kind != S_ASSIGN) continue;
-        int i = 0;
-        while (i < pre.nassigned && !(pre.assigned[i].len == s->len && memcmp(pre.assigned[i].name, s->name, s->len) == 0)) i++;
-        if (i == MAX_SYMS) return false;
-        pre.assigned[i].name = s->name;
-        pre.assigned[i].len = s->len;
-        if (i == pre.nassigned) pre.nassigned++;
+        if (s->kind != S_ASSIGN || s->target->kind != E_VAR) continue;
+        const int i = find_name(&s->target->name);
+        if (i == MAX_ASSIGNED) return false;
+        if (i < pre.assigned.count) continue;
+        *(Token *)new_entry(&pre.assigned) = s->target->name;
+        pre.assigned.count++;
     }
     return true;
 }
 
+/* The operands of a loop. Without a step, count and step are NULL. */
+typedef struct {
+    const char *start, *end, *step;
+    const char *count;  /* how many passes */
+} Loop;
+
 /* Writes the preflight of loop s, unless a fast copy is not worth it: then it
- * writes nothing and returns false. The operands are those of the loop; count
- * is NULL for a loop without a step. */
-static bool preflight(Stmt *s, const char *start, const char *end, const char *step, const char *count, int in) {
+ * writes nothing and returns false. */
+static bool preflight(Stmt *s, const Loop *l, int in) {
     if (s->never || (uint64_t)s->hi - (uint64_t)s->lo < 8) return false; /* a few passes at most */
-    pre.proven = pre.open = pre.nnames = pre.nassigned = 0;
+    pre.proven = pre.open = pre.assigned.count = 0;
     pre.nested = pre.files = false;
     if (!find_assigned(s->then_body)) return false;
-    const size_t old_len = body_len;
+    const size_t old_len = body.len;
     const int old_tmp = ntmp;
     const Used old_used = used;
+    Operand *const mark = operands;
     Range index = new_range();
     pre.id++;
     pre.flag = ntmp;
-    put_at(in, "");
-    put("bool ok_f%d = %s < %s; /* whether no index in this loop can be out of range */\n", pre.flag, start, end);
-    put_at(in, "");
-    put("if (ok_f%d) {\n", pre.flag);
+    put_at(in, "bool ok_f%d = %s < %s; /* whether no index in this loop can be out of range */\n", pre.flag, l->start, l->end);
+    put_at(in, "if (ok_f%d) {\n", pre.flag);
     if (is_constant(s->e) && is_constant(s->e2) && (!s->e3 || is_constant(s->e3))) {
         index = constants(s->lo, s->hi);
     } else {
-        put_at(in + 1, "");
-        if (count) put("const int64_t %s = (int64_t)((uint64_t)%s + (%s - 1) * (uint64_t)%s);\n", index.hi, start, count, step);
-        else put("const int64_t %s = %s - 1;\n", index.hi, end);
-        put_at(in + 1, "");
-        put("(void)%s;\n", index.hi);
-        snprintf(index.lo, OPND, "%s", start);
+        if (l->count) put_at(in + 1, "const int64_t %s = (int64_t)((uint64_t)%s + (%s - 1) * (uint64_t)%s);\n", index.hi, l->start, l->count, l->step);
+        else put_at(in + 1, "const int64_t %s = %s - 1;\n", index.hi, l->end);
+        put_at(in + 1, "(void)%s;\n", index.hi);
+        index.lo = l->start;
     }
-    define_range(s->name, s->len, index);
+    define_range(s->sym, index);
     preflight_block(s->then_body, in + 1);
     put_at(in, "}\n");
     if (pre.proven > 0 && !pre.files && !(pre.nested && pre.open > 0)) return true;
-    body_len = old_len;
+    body.len = old_len;
     ntmp = old_tmp;
     used = old_used;
+    release(mark);
     return false;
 }
 
 /* ---------- statements and expressions ---------- */
 
-static void gen_expr(const Expr *e, int in, char *out);
+static const char *gen_expr(const Expr *e, int in);
 
-static void gen_call(const Expr *e, int in, char *out) {
-    char arg[3][OPND];
-    const Expr *const *args = (const Expr *const *)e->args;
-    if (e->fn == B_LEN) {
-        snprintf(out, OPND, "ok_n_%.*s", (int)args[0]->len, args[0]->s);
-        return;
-    }
-    const bool file = e->fn == B_READ_AT || e->fn == B_WRITE_AT || e->fn == B_SYNC;
-    for (int i = file ? 2 : 0; i < builtins[e->fn].nargs; i++) gen_expr(args[i], in, arg[file ? i - 2 : i]);
-    const int t = ++ntmp;
-    const int n = file && e->fn != B_SYNC ? (int)args[1]->len : 0;
-    put_at(in, "");
+/* An argument as it stands in the C call. The type is that of the parameter. A record
+ * is always in a C variable, and the callee only reads it. */
+static const char *gen_arg(const Expr *e, const Type *type, int in) {
+    if (is_buffer(type)) return text("%s, %s", place(e), length(e));
+    if (is_borrowed(type)) return place(e);
+    const char *value = gen_expr(e, in);
+    return is_record(type) ? text("&%s", value) : value;
+}
+
+static const char *gen_call(const Expr *e, int in) {
+    if (e->fn == B_LEN) return length(e->args[0]);
+    const char *arg[MAX_ARGS];
+    for (int i = 0; i < e->nargs; i++) arg[i] = gen_arg(e->args[i], parameter(e, i), in);
+    const char *t = new_temp();
     switch (e->fn) {
     case B_SYNC:
-        put("const int64_t ok_t%d = ok_%s(ok_v_%.*s);\n", t, use(H_SYNC), (int)args[0]->len, args[0]->s);
+        put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SYNC), arg[0]);
         break;
     case B_ADD_FITS:
-        put("const bool ok_t%d = ok_%s(%s, %s);\n", t, use(H_ADD_FITS), arg[0], arg[1]);
+        put_at(in, "const bool %s = ok_%s(%s, %s);\n", t, use(H_ADD_FITS), arg[0], arg[1]);
         break;
     case B_MIN:
-        if (is_small(args[0]) && is_small(args[1]))
-            put("const int32_t ok_t%d = ok_%s((int32_t)%s, (int32_t)%s);\n", t, use(H_MIN32), arg[0], arg[1]);
+        if (is_small(e->args[0]) && is_small(e->args[1]))
+            put_at(in, "const int32_t %s = ok_%s((int32_t)%s, (int32_t)%s);\n", t, use(H_MIN32), arg[0], arg[1]);
         else
-            put("const int64_t ok_t%d = ok_%s(%s, %s);\n", t, use(H_MIN), arg[0], arg[1]);
+            put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(H_MIN), arg[0], arg[1]);
         break;
     case B_CLAMP:
-        if (e->safe && is_small(args[0]) && is_small(args[1]) && is_small(args[2])) {
-            put("const int32_t ok_t%d = ok_%s((int32_t)%s, (int32_t)%s, (int32_t)%s);\n", t, use(H_CLAMP32), arg[0], arg[1], arg[2]);
+        if (e->safe && is_small(e->args[0]) && is_small(e->args[1]) && is_small(e->args[2])) {
+            put_at(in, "const int32_t %s = ok_%s((int32_t)%s, (int32_t)%s, (int32_t)%s);\n", t, use(H_CLAMP32), arg[0], arg[1], arg[2]);
             break;
         }
-        put("int64_t ok_t%d;\n", t);
-        put_at(in, "");
-        put("if ((ok_e = ok_%s(%s, %s, %s, &ok_t%d)) != OK_OK) return ok_e;\n", use(H_CLAMP), arg[0], arg[1], arg[2], t);
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(H_CLAMP), arg[0], arg[1], arg[2], t);
         break;
     default: /* read_at, write_at */
-        put("int64_t ok_t%d;\n", t);
-        put_at(in, "");
-        put("if ((ok_e = ok_%s(ok_v_%.*s, ok_v_%.*s, ok_n_%.*s, %s, %s, &ok_t%d)) != OK_OK) return ok_e;\n",
-            use(e->fn == B_READ_AT ? H_READ_AT : H_WRITE_AT), (int)args[0]->len, args[0]->s, n, args[1]->s, n, args[1]->s,
-            arg[0], arg[1], t);
-    }
-    snprintf(out, OPND, "ok_t%d", t);
-}
-
-/* A call of an earlier function, which has the same C interface for everyone.
- * Nothing is assumed about what it does; the operands are constants, names and
- * temporaries, so it cannot change those that are already computed. A record is
- * always in a C variable, and the callee only reads it. The status of a host
- * function is not one of ours: whatever it is, if not 0, the caller gives OK_HOST. */
-static void gen_fn_call(const Expr *e, int in, char *out) {
-    char arg[MAX_PARAMS][OPND];
-    const Fn *f = e->callee;
-    for (int i = 0; i < e->nargs; i++)
-        if (!is_borrowed(f->params[i].type)) gen_expr(e->args[i], in, arg[i]);
-    const int t = ++ntmp;
-    put_at(in, "");
-    put("%sok_t%d = %s;\n", c_type(f->ret), t, is_record(f->ret) ? "{ 0 }" : "0");
-    put_at(in, "");
-    put(f->host ? "if (ok_host_%.*s(" : "if ((ok_e = ok_fn_%.*s(", (int)f->name.len, f->name.s);
-    for (int i = 0; i < e->nargs; i++) {
-        const Expr *a = e->args[i];
-        if (!is_borrowed(f->params[i].type)) put("%s%s, ", is_record(f->params[i].type) ? "&" : "", arg[i]);
-        else put("ok_v_%.*s, ", (int)a->len, a->s);
-        if (is_buffer(f->params[i].type)) put("ok_n_%.*s, ", (int)a->len, a->s);
-    }
-    if (f->host) used.host = true;
-    put(f->host ? "&ok_t%d) != 0) return OK_HOST;\n" : "&ok_t%d)) != OK_OK) return ok_e;\n", t);
-    snprintf(out, OPND, "ok_t%d", t);
-}
-
-static void gen_literal(const Expr *e, int in, char *out) {
-    char value[MAX_FIELDS][OPND];
-    for (int i = 0; i < e->nargs; i++) gen_expr(e->args[i], in, value[i]);
-    const int t = ++ntmp;
-    put_at(in, "");
-    put("const %sok_t%d = {", c_type(e->type), t);
-    for (int i = 0; i < e->nargs; i++)
-        put("%s .f_%.*s = %s", i ? "," : "", (int)e->record->fields[i].len, e->record->fields[i].s, value[i]);
-    put(" };\n");
-    snprintf(out, OPND, "ok_t%d", t);
-}
-
-/* A new temporary = a op b, where e is the operation and x and y are its
- * operands; x is NULL for a = 0. The only place that writes raw C arithmetic. */
-static int gen_arith(const Expr *e, Tok op, const Expr *x, const char *a, const Expr *y, const char *b, int in) {
-    static const Helper by_op[] = { H_ADD, H_SUB, H_MUL, H_DIV, H_MOD };
-    const int t = ++ntmp;
-    put_at(in, "");
-    if (e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) {
-        if (x) put("const int32_t ok_t%d = (int32_t)%s %s (int32_t)%s;\n", t, a, tok_text[op], b);
-        else put("const int32_t ok_t%d = -(int32_t)%s;\n", t, b);
-    } else if (e->safe || (fast && e->proven == fast && op != T_SLASH && op != T_PERCENT)) {
-        /* The operands may be int32_t, but the result may not fit it. A division
-         * is too slow for a check to matter, unless the divisor is a constant. */
-        if (x) put("const int64_t ok_t%d = (int64_t)%s %s (int64_t)%s;\n", t, a, tok_text[op], b);
-        else put("const int64_t ok_t%d = -(int64_t)%s;\n", t, b);
-    } else {
-        put("int64_t ok_t%d;\n", t);
-        put_at(in, "");
-        put("if ((ok_e = ok_%s(%s, %s, &ok_t%d)) != OK_OK) return ok_e;\n", use(by_op[op - T_PLUS]), a, b, t);
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, %s, %s, %s, &%s)", use(e->fn == B_READ_AT ? H_READ_AT : H_WRITE_AT), arg[0], arg[1], arg[2], arg[3], t);
     }
     return t;
 }
 
-/* Replaces an int32_t operand by an int64_t one. */
-static void widen(char *operand, int in) {
-    put_at(in, "");
-    put("const int64_t ok_t%d = %s;\n", ++ntmp, operand);
-    snprintf(operand, OPND, "ok_t%d", ntmp);
+/* A call of an earlier function, which has the same C interface for everyone.
+ * Nothing is assumed about what it does; the operands are constants, names and
+ * temporaries, so it cannot change those that are already computed. The status of a host
+ * function is not one of ours: whatever it is, if not 0, the caller gives OK_HOST. */
+static const char *gen_fn_call(const Expr *e, int in) {
+    const Fn *f = e->callee;
+    const char *args = "";
+    for (int i = 0; i < e->nargs; i++) args = text("%s%s, ", args, gen_arg(e->args[i], parameter(e, i), in));
+    const char *t = new_temp();
+    const int len = (int)f->name.len;
+    put_at(in, "%s%s = %s;\n", f->ret->c, t, is_record(f->ret) ? "{ 0 }" : "0");
+    if (f->host) put_trap(ST_HOST, in, "ok_host_%.*s(%s&%s) != 0", len, f->name.s, args, t);
+    else put_checked(in, "ok_fn_%.*s(%s&%s)", len, f->name.s, args, t);
+    return t;
 }
 
-/* Emits the statements that compute e and writes the operand holding its
- * value to out. Operators become one statement each, in evaluation order, so
+static const char *gen_literal(const Expr *e, int in) {
+    const char *value[MAX_FIELDS];
+    for (int i = 0; i < e->nargs; i++) value[i] = gen_expr(e->args[i], in);
+    const char *t = new_temp();
+    put_at(in, "const %s%s = {", e->type->c, t);
+    for (int i = 0; i < e->nargs; i++) {
+        const Token *field = &member(&e->record->fields, i)->name;
+        put("%s .f_%.*s = %s", i ? "," : "", (int)field->len, field->s, value[i]);
+    }
+    put(" };\n");
+    return t;
+}
+
+/* A new temporary = a op b, where e is the operation and x and y are its
+ * operands; x is NULL for a = 0. The only place that writes raw C arithmetic. */
+static const char *gen_arith(const Expr *e, Tok op, const Expr *x, const char *a, const Expr *y, const char *b, int in) {
+    static const Helper by_op[] = { H_ADD, H_SUB, H_MUL, H_DIV, H_MOD };
+    const char *t = new_temp();
+    if (e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) {
+        if (x) put_at(in, "const int32_t %s = (int32_t)%s %s (int32_t)%s;\n", t, a, tok_text[op], b);
+        else put_at(in, "const int32_t %s = -(int32_t)%s;\n", t, b);
+    } else if (e->safe || (fast && e->proven == fast && op != T_SLASH && op != T_PERCENT)) {
+        /* The operands may be int32_t, but the result may not fit it. A division
+         * is too slow for a check to matter, unless the divisor is a constant. */
+        if (x) put_at(in, "const int64_t %s = (int64_t)%s %s (int64_t)%s;\n", t, a, tok_text[op], b);
+        else put_at(in, "const int64_t %s = -(int64_t)%s;\n", t, b);
+    } else {
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, %s, &%s)", use(by_op[op - T_PLUS]), a, b, t);
+    }
+    return t;
+}
+
+/* An int64_t operand for an int32_t one. */
+static const char *widen(const char *operand, int in) {
+    const char *t = new_temp();
+    put_at(in, "const int64_t %s = %s;\n", t, operand);
+    return t;
+}
+
+/* Emits the statements that compute e and returns the operand that holds its
+ * value. Operators become one statement each, in evaluation order, so
  * that a runtime error can return early and and/or can skip their right side.
  * Arithmetic and buffer accesses go through the checked helpers, except where
  * a range or a preflight has proven that the check cannot fail. An operand
  * naming a var stays valid for the whole expression because only statements
  * assign. Int operands can be int32_t or int64_t. */
-static void gen_expr(const Expr *e, int in, char *out) {
-    char a[OPND], b[OPND];
-    const char *cast = "";
-    int t;
+static const char *gen_expr(const Expr *e, int in) {
+    const char *a, *b, *t, *cast = "";
     switch (e->kind) {
-    case E_INT:
-        int_constant(e->ival, out);
-        return;
-    case E_BOOL:
-        snprintf(out, OPND, "%s", e->ival ? "true" : "false");
-        return;
-    case E_VAR:
-        snprintf(out, OPND, "ok_v_%.*s", (int)e->len, e->s);
-        return;
+    case E_INT: return int_constant(e->ival);
+    case E_BOOL: return e->ival ? "true" : "false";
+    case E_VAR: case E_FIELD: return place(e);
+    case E_CALL: return gen_call(e, in);
+    case E_FN_CALL: return gen_fn_call(e, in);
+    case E_RECORD: return gen_literal(e, in);
     case E_TEXT:
-        t = ++ntmp;
-        put_at(in, "");
-        put("const char *const ok_t%d = ", t);
+        t = new_temp();
+        put_at(in, "const char *const %s = ", t);
         put_text(e->s, e->len);
         put(";\n");
-        break;
+        return t;
     case E_NEG:
-        gen_expr(e->a, in, a);
-        t = gen_arith(e, T_MINUS, NULL, "INT64_C(0)", e->a, a, in);
-        break;
+        a = gen_expr(e->a, in);
+        return gen_arith(e, T_MINUS, NULL, "INT64_C(0)", e->a, a, in);
     case E_NOT:
-        gen_expr(e->a, in, a);
-        t = ++ntmp;
-        put_at(in, "");
-        put("const bool ok_t%d = !%s;\n", t, a);
-        break;
+        a = gen_expr(e->a, in);
+        t = new_temp();
+        put_at(in, "const bool %s = !%s;\n", t, a);
+        return t;
     case E_IF: /* only the selected branch is evaluated */
-        gen_expr(e->a, in, a);
-        t = ++ntmp;
-        if (e->type == TY_INT && is_small(e)) cast = "(int32_t)";
-        put_at(in, "");
-        put("%sok_t%d;\n", *cast ? "int32_t " : c_type(e->type), t);
-        put_at(in, "");
-        put("if (%s) {\n", a);
-        gen_expr(e->b, in + 1, b);
-        put_at(in + 1, "");
-        put("ok_t%d = %s%s;\n", t, cast, b);
+        a = gen_expr(e->a, in);
+        t = new_temp();
+        if (e->type == &ty_int && is_small(e)) cast = "(int32_t)";
+        put_at(in, "%s%s;\n", *cast ? "int32_t " : e->type->c, t);
+        put_at(in, "if (%s) {\n", a);
+        b = gen_expr(e->b, in + 1);
+        put_at(in + 1, "%s = %s%s;\n", t, cast, b);
         put_at(in, "} else {\n");
-        gen_expr(e->c, in + 1, b);
-        put_at(in + 1, "");
-        put("ok_t%d = %s%s;\n", t, cast, b);
+        b = gen_expr(e->c, in + 1);
+        put_at(in + 1, "%s = %s%s;\n", t, cast, b);
         put_at(in, "}\n");
-        break;
+        return t;
     case E_INDEX:
-        gen_expr(e->a, in, a);
-        t = ++ntmp;
-        put_at(in, "");
+        b = gen_expr(e->b, in);
+        t = new_temp();
         if (fast && e->proven == fast) {
-            put("const int32_t ok_t%d = ok_v_%.*s[%s];\n", t, (int)e->len, e->s, a);
-            break;
+            put_at(in, "const int32_t %s = %s[%s];\n", t, place(e->a), b);
+            return t;
         }
-        put("int64_t ok_t%d;\n", t);
-        put_at(in, "");
-        put("if ((ok_e = ok_%s(ok_v_%.*s, ok_n_%.*s, %s, &ok_t%d)) != OK_OK) return ok_e;\n",
-            use(e->buf == TY_BYTES ? H_GET_U8 : H_GET_I16), (int)e->len, e->s, (int)e->len, e->s, a, t);
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(e->a->type->elem->get), place(e->a), length(e->a), b, t);
+        return t;
+    case E_BIN:
         break;
-    case E_CALL:
-        gen_call(e, in, out);
-        return;
-    case E_FN_CALL:
-        gen_fn_call(e, in, out);
-        return;
-    case E_FIELD:
-        field_operand(e, out);
-        return;
-    case E_RECORD:
-        gen_literal(e, in, out);
-        return;
-    default: /* E_BIN */
-        gen_expr(e->a, in, a);
-        if (e->op == T_AND || e->op == T_OR) {
-            t = ++ntmp;
-            put_at(in, "");
-            put("bool ok_t%d = %s;\n", t, a);
-            put_at(in, "");
-            put("if (%sok_t%d) {\n", e->op == T_AND ? "" : "!", t);
-            gen_expr(e->b, in + 1, b);
-            put_at(in + 1, "");
-            put("ok_t%d = %s;\n", t, b);
-            put_at(in, "}\n");
-            break;
-        }
-        gen_expr(e->b, in, b);
-        if (is_arith(e->op)) {
-            t = gen_arith(e, e->op, e->a, a, e->b, b, in);
-            break;
-        }
-        if (e->a->type == TY_INT && is_small(e->a) && is_small(e->b)) { /* comparisons */
-            cast = "(int32_t)";
-        } else if (e->a->type == TY_INT) { /* C compilers warn about an int32_t and a constant beyond it */
-            if (is_small(e->a) && e->b->kind == E_INT) widen(a, in);
-            if (is_small(e->b) && e->a->kind == E_INT) widen(b, in);
-        }
-        t = ++ntmp;
-        put_at(in, "");
-        if (e->a->type == TY_TEXT) put("const bool ok_t%d = strcmp(%s, %s) %s 0;\n", t, a, b, tok_text[e->op]);
-        else put("const bool ok_t%d = %s%s %s %s%s;\n", t, cast, a, tok_text[e->op], cast, b);
     }
-    snprintf(out, OPND, "ok_t%d", t);
+    a = gen_expr(e->a, in);
+    if (e->op == T_AND || e->op == T_OR) {
+        t = new_temp();
+        put_at(in, "bool %s = %s;\n", t, a);
+        put_at(in, "if (%s%s) {\n", e->op == T_AND ? "" : "!", t);
+        b = gen_expr(e->b, in + 1);
+        put_at(in + 1, "%s = %s;\n", t, b);
+        put_at(in, "}\n");
+        return t;
+    }
+    b = gen_expr(e->b, in);
+    if (is_arith(e->op)) return gen_arith(e, e->op, e->a, a, e->b, b, in);
+    if (e->a->type == &ty_int && is_small(e->a) && is_small(e->b)) { /* comparisons */
+        cast = "(int32_t)";
+    } else if (e->a->type == &ty_int) { /* C compilers warn about an int32_t and a constant beyond it */
+        if (is_small(e->a) && e->b->kind == E_INT) a = widen(a, in);
+        if (is_small(e->b) && e->a->kind == E_INT) b = widen(b, in);
+    }
+    t = new_temp();
+    if (e->a->type == &ty_text) put_at(in, "const bool %s = strcmp(%s, %s) %s 0;\n", t, a, b, tok_text[e->op]);
+    else put_at(in, "const bool %s = %s%s %s %s%s;\n", t, cast, a, tok_text[e->op], cast, b);
+    return t;
 }
 
 static void gen_block(Stmt *s, int in);
 
 /* One copy of a loop. */
-static void gen_loop(Stmt *s, const char *start, const char *end, const char *step, const char *count, int in) {
-    const int n = (int)s->len;
-    put_at(in, "");
-    if (count) { /* counting passes: the index itself never goes past the last value */
+static void gen_loop(Stmt *s, const Loop *l, int in) {
+    const char *i = variable(&s->name);
+    if (l->count) { /* counting passes: the index itself never goes past the last value */
         const int k = ++ntmp;
-        put("for (uint64_t ok_k%d = 0; ok_k%d < %s; ok_k%d++) {\n", k, k, count, k);
-        put_at(in + 1, "");
-        put("const int64_t ok_v_%.*s = (int64_t)((uint64_t)%s + ok_k%d * (uint64_t)%s);\n", n, s->name, start, k, step);
-        put_at(in + 1, "");
-        put("(void)ok_v_%.*s;\n", n, s->name);
+        put_at(in, "for (uint64_t ok_k%d = 0; ok_k%d < %s; ok_k%d++) {\n", k, k, l->count, k);
+        put_at(in + 1, "const int64_t %s = (int64_t)((uint64_t)%s + ok_k%d * (uint64_t)%s);\n", i, l->start, k, l->step);
+        put_at(in + 1, "(void)%s;\n", i);
     } else {
-        put("for (int64_t ok_v_%.*s = %s; ok_v_%.*s < %s; ok_v_%.*s++) {\n", n, s->name, start, n, s->name, end, n, s->name);
+        put_at(in, "for (int64_t %s = %s; %s < %s; %s++) {\n", i, l->start, i, l->end, i);
     }
     gen_block(s->then_body, in + 1);
     put_at(in, "}\n");
 }
 
-/* start, bound and by are the operands of the start, the end and the step. The
- * loop uses copies because its body may assign a var that they name. */
-static void gen_for(Stmt *s, const char *start, const char *bound, const char *by, int in) {
-    char from[OPND], end[OPND], step[OPND] = "", count_name[OPND], *count = NULL;
-    snprintf(from, OPND, "%s", start);
-    snprintf(end, OPND, "ok_t%d", ++ntmp);
-    put_at(in, "");
-    put("const int64_t %s = %s;\n", end, bound);
+/* The loop uses copies of the start, the end and the step because its body may
+ * assign a var that they name. */
+static void gen_for(Stmt *s, int in) {
+    const char *start = gen_expr(s->e, in), *end = gen_expr(s->e2, in), *step = s->e3 ? gen_expr(s->e3, in) : NULL;
+    Loop l = { .start = start, .end = new_temp() };
+    put_at(in, "const int64_t %s = %s;\n", l.end, end);
     if (s->e3 && !(s->e3->kind == E_INT && s->e3->ival == 1)) {
-        count = count_name;
-        snprintf(from, OPND, "ok_t%d", ++ntmp);
-        snprintf(step, OPND, "ok_t%d", ++ntmp);
-        snprintf(count, OPND, "ok_t%d", ++ntmp);
-        put_at(in, "");
-        put("const int64_t %s = %s, %s = %s;\n", from, start, step, by);
-        if (s->e3->lo <= 0) {
-            used.step = true;
-            put_at(in, "");
-            put("if (%s <= 0) return OK_STEP;\n", step);
-        }
-        put_at(in, "");
-        put("const uint64_t %s = ok_%s(%s, %s, %s);\n", count, use(H_COUNT), from, end, step);
+        l.start = new_temp();
+        l.step = new_temp();
+        l.count = new_temp();
+        put_at(in, "const int64_t %s = %s, %s = %s;\n", l.start, start, l.step, step);
+        if (s->e3->lo <= 0) put_trap(ST_STEP, in, "%s <= 0", l.step);
+        put_at(in, "const uint64_t %s = ok_%s(%s, %s, %s);\n", l.count, use(H_COUNT), l.start, l.end, l.step);
     }
-    if (fast || checked || !preflight(s, from, end, step, count, in)) {
-        gen_loop(s, from, end, step, count, in);
+    if (fast || checked || !preflight(s, &l, in)) {
+        gen_loop(s, &l, in);
         return;
     }
-    put_at(in, "");
-    put("if (ok_f%d) {\n", pre.flag);
+    put_at(in, "if (ok_f%d) {\n", pre.flag);
     fast = pre.id;
-    gen_loop(s, from, end, step, count, in + 1);
+    gen_loop(s, &l, in + 1);
     fast = 0;
     put_at(in, "} else {\n");
     checked = true;
-    gen_loop(s, from, end, step, count, in + 1);
+    gen_loop(s, &l, in + 1);
     checked = false;
     put_at(in, "}\n");
 }
@@ -2497,60 +2632,55 @@ static void gen_for(Stmt *s, const char *start, const char *bound, const char *b
 /* The condition is a series of statements. Without a controlling expression, C
  * compilers cannot assume that the loop ends. */
 static void gen_while(Stmt *s, int in) {
-    char condition[OPND];
     put_at(in, "for (;;) {\n");
-    gen_expr(s->e, in + 1, condition);
-    put_at(in + 1, "");
-    put("if (!%s) break;\n", condition);
+    const char *condition = gen_expr(s->e, in + 1);
+    put_at(in + 1, "if (!%s) break;\n", condition);
     gen_block(s->then_body, in + 1);
     put_at(in, "}\n");
 }
 
-static void gen_store(const Stmt *s, const char *index, const char *value, int in) {
-    const int n = (int)s->len, lo = elem[s->type].lo, hi = elem[s->type].hi;
-    if (!fast || s->proven != fast) {
-        put_at(in, "");
-        put("if ((ok_e = ok_%s(ok_v_%.*s, ok_n_%.*s, %s, %s)) != OK_OK) return ok_e;\n",
-            use(s->type == TY_BYTES ? H_PUT_U8 : H_PUT_I16), n, s->name, n, s->name, index, value);
+/* The index of the target, then the value, then the check of both, then the store. */
+static void gen_assign(const Stmt *s, int in) {
+    const Expr *to = s->target;
+    const char *index = to->kind == E_INDEX ? gen_expr(to->b, in) : NULL, *value = gen_expr(s->e, in);
+    if (!index) {
+        put_at(in, "%s = %s;\n", place(to), value);
         return;
     }
-    if (s->e2->lo < lo || s->e2->hi > hi) {
-        put_at(in, "");
-        put("if (%s < %d || %s > %d) return OK_NARROW;\n", value, lo, value, hi);
+    const Type *elem = to->a->type->elem;
+    if (!fast || to->proven != fast) {
+        put_checked(in, "ok_%s(%s, %s, %s, %s)", use(elem->put), place(to->a), length(to->a), index, value);
+        return;
     }
-    put_at(in, "");
-    put("ok_v_%.*s[%s] = (%s)%s;\n", n, s->name, index, elem[s->type].c, value);
+    if (s->e->lo < elem->lo || s->e->hi > elem->hi)
+        put_trap(ST_NARROW, in, "%s < %" PRId64 " || %s > %" PRId64, value, elem->lo, value, elem->hi);
+    put_at(in, "%s[%s] = %s%s;\n", place(to->a), index, elem->cast, value);
+}
+
+static void gen_let(const Stmt *s, int in) {
+    const char *value = gen_expr(s->e, in), *name = variable(&s->name);
+    if (s->kind == S_LET && s->e->type == &ty_int && is_small(s->e))
+        put_at(in, "const int32_t %s = (int32_t)%s;\n", name, value);
+    else
+        put_at(in, "%s%s%s = %s;\n", s->e->type->c, s->kind == S_LET ? "const " : "", name, value);
+    put_at(in, "(void)%s;\n", name);
 }
 
 static void gen_block(Stmt *s, int in) {
-    char v[OPND], w[OPND], x[OPND];
     for (; s; s = s->next) {
-        const int n = (int)s->len;
-        if (s->kind == S_WHILE) {
-            gen_while(s, in);
-            continue;
-        }
-        gen_expr(s->e, in, v);
-        if (s->e2) gen_expr(s->e2, in, w);
-        if (s->e3) gen_expr(s->e3, in, x);
+        Operand *const mark = operands;
+        const char *value;
         switch (s->kind) {
         case S_LET: case S_VAR:
-            put_at(in, "");
-            if (s->kind == S_LET && s->e->type == TY_INT && is_small(s->e))
-                put("const int32_t ok_v_%.*s = (int32_t)%s;\n", n, s->name, v);
-            else
-                put("%s%sok_v_%.*s = %s;\n", c_type(s->e->type), s->kind == S_LET ? "const " : "", n, s->name, v);
-            put_at(in, "");
-            put("(void)ok_v_%.*s;\n", n, s->name);
+            gen_let(s, in);
             break;
         case S_RETURN:
-            put_at(in, "");
-            put("*ok_out = %s;\n", v);
-            put_at(in, "return OK_OK;\n");
+            value = gen_expr(s->e, in);
+            put_return(in, value);
             break;
         case S_IF:
-            put_at(in, "");
-            put("if (%s) {\n", v);
+            value = gen_expr(s->e, in);
+            put_at(in, "if (%s) {\n", value);
             gen_block(s->then_body, in + 1);
             if (s->has_else) {
                 put_at(in, "} else {\n");
@@ -2559,47 +2689,50 @@ static void gen_block(Stmt *s, int in) {
             put_at(in, "}\n");
             break;
         case S_ASSIGN:
-            put_at(in, "");
-            put("ok_v_%.*s = %s;\n", n, s->name, v);
-            break;
-        case S_STORE:
-            gen_store(s, v, w, in);
+            gen_assign(s, in);
             break;
         case S_FOR:
-            gen_for(s, v, w, x, in);
+            gen_for(s, in);
             break;
-        case S_WHILE: /* done above */
+        case S_WHILE:
+            gen_while(s, in);
             break;
         }
+        release(mark);
     }
 }
 
 /* ---------- C file and header ---------- */
 
-static void print_signature(const Fn *f) { printf("%sfn %s -> %s", f->host ? "host " : "", f->usage, type_name(f->ret)); }
+static void print_signature(const Fn *f) { printf("%sfn %s -> %s", f->host ? "host " : "", f->usage, f->ret->name); }
 
 static void print_c_signature(const Fn *f) {
     printf("int ok_%s_%.*s(", f->host ? "host" : "fn", (int)f->name.len, f->name.s);
-    for (int i = 0; i < f->nparams; i++) {
-        const Sym *p = &f->params[i];
-        if (is_record(p->type)) printf("const %s*ok_p_%.*s, ", c_type(p->type), (int)p->len, p->name);
-        else printf("%sok_v_%.*s, ", c_type(p->type), (int)p->len, p->name);
-        if (is_buffer(p->type)) printf("int64_t ok_n_%.*s, ", (int)p->len, p->name);
+    for (int i = 0; i < f->params.count; i++) {
+        const Member *p = member(&f->params, i);
+        const int len = (int)p->name.len;
+        if (is_record(p->type)) printf("const %s*ok_p_%.*s, ", p->type->c, len, p->name.s);
+        else printf("%sok_v_%.*s, ", p->type->c, len, p->name.s);
+        if (is_buffer(p->type)) printf("int64_t ok_n_%.*s, ", len, p->name.s);
     }
-    printf("%s*ok_out)", c_type(f->ret));
+    printf("%s*ok_out)", f->ret->c);
 }
 
 /* The C types of the records. The host can include the headers of several files,
  * and -include one ahead of the emitted C, so each type is defined only once.
  * Two files can declare the same record, but not one name with other fields. */
 static void print_records(void) {
-    for (const Record *r = records; r < records + nrecords; r++) {
+    for (int k = 0; k < records.count; k++) {
+        const Record *r = record_at(k);
+        const char *name = r->type->name;
         printf("/* record %s */\n#ifndef OK_REC_%s\n#define OK_REC_%s 0x%016" PRIx64 "u\ntypedef struct {\n", r->usage,
-               r->type_name, r->type_name, r->shape);
-        for (int i = 0; i < r->nfields; i++)
-            printf("    %sf_%.*s;\n", c_type(r->types[i]), (int)r->fields[i].len, r->fields[i].s);
-        printf("} ok_rec_%s;\n#elif OK_REC_%s != 0x%016" PRIx64 "u\n", r->type_name, r->type_name, r->shape);
-        printf("#error \"another OkLang file declares record %s with other fields\"\n#endif\n\n", r->type_name);
+               name, name, r->shape);
+        for (int i = 0; i < r->fields.count; i++) {
+            const Member *m = member(&r->fields, i);
+            printf("    %sf_%.*s;\n", m->type->c, (int)m->name.len, m->name.s);
+        }
+        printf("} ok_rec_%s;\n#elif OK_REC_%s != 0x%016" PRIx64 "u\n", name, name, r->shape);
+        printf("#error \"another OkLang file declares record %s with other fields\"\n#endif\n\n", name);
     }
 }
 
@@ -2613,8 +2746,8 @@ static void print_declaration(const Fn *f) {
 }
 
 static bool has_host(void) { /* a host function */
-    for (const Fn *f = fns; f < fns + nfns; f++)
-        if (f->host) return true;
+    for (int i = 0; i < fns.count; i++)
+        if (fn_at(i)->host) return true;
     return false;
 }
 
@@ -2625,8 +2758,8 @@ static void print_host(void) {
     if (!has_host()) return;
     puts("/* The C program defines these. Each returns 0 and stores the result in *ok_out. Any\n"
          " * other status stops the function that called it, which then returns 8 (OK_HOST). */");
-    for (const Fn *f = fns; f < fns + nfns; f++)
-        if (f->host) print_declaration(f);
+    for (int i = 0; i < fns.count; i++)
+        if (fn_at(i)->host) print_declaration(fn_at(i));
     puts("");
 }
 
@@ -2634,8 +2767,11 @@ static void print_host(void) {
  * hides a different one. */
 static void emit_header(void) {
     uint64_t h = HASH_START;
-    for (const Record *r = records; r < records + nrecords; r++) h = hash(h, r->usage);
-    for (const Fn *f = fns; f < fns + nfns; f++) h = hash(hash(hash(h, f->host ? "host " : ""), f->usage), type_name(f->ret));
+    for (int i = 0; i < records.count; i++) h = hash(h, record_at(i)->usage);
+    for (int i = 0; i < fns.count; i++) {
+        const Fn *f = fn_at(i);
+        h = hash(hash(hash(h, f->host ? "host " : ""), f->usage), f->ret->name);
+    }
     puts("/* Generated by OkLang (ok header). Do not edit. */");
     for (int i = 0; i < 2; i++)
         printf("#%s OK_H_%.*s_%016" PRIx64 "\n", i ? "define" : "ifndef", (int)fn->name.len, fn->name.s, h);
@@ -2644,20 +2780,20 @@ static void emit_header(void) {
     print_host();
     puts("/* Each function returns 0 and stores the result in *ok_out, or returns another\n"
          " * status and leaves *ok_out untouched. ok_n_ is a length in elements. */");
-    for (const Fn *f = fns; f < fns + nfns; f++)
-        if (!f->host) print_declaration(f);
+    for (int i = 0; i < fns.count; i++)
+        if (!fn_at(i)->host) print_declaration(fn_at(i));
     puts("\n#ifdef __cplusplus\n}\n#endif\n#endif");
 }
 
 static bool has_borrowed(const Fn *f) { /* a Bytes, Samples, File or Host parameter */
-    for (int i = 0; i < f->nparams; i++)
-        if (is_borrowed(f->params[i].type)) return true;
+    for (int i = 0; i < f->params.count; i++)
+        if (is_borrowed(member(&f->params, i)->type)) return true;
     return false;
 }
 
 static bool has_record(const Fn *f) { /* as a parameter or as the result */
-    for (int i = 0; i < f->nparams; i++)
-        if (is_record(f->params[i].type)) return true;
+    for (int i = 0; i < f->params.count; i++)
+        if (is_record(member(&f->params, i)->type)) return true;
     return is_record(f->ret);
 }
 
@@ -2667,23 +2803,23 @@ static void print_function(const Fn *f) {
     print_c_signature(f);
     puts(" {");
     puts("    int ok_e = OK_OK; /* status of the last checked operation */\n    (void)ok_e;");
-    for (int i = 0; i < f->nparams; i++) {
-        const int len = (int)f->params[i].len;
-        if (is_record(f->params[i].type))
-            printf("    const %sok_v_%.*s = *ok_p_%.*s;\n", c_type(f->params[i].type), len, f->params[i].name, len,
-                   f->params[i].name);
-        printf("    (void)ok_v_%.*s;\n", len, f->params[i].name);
-        if (is_buffer(f->params[i].type)) printf("    (void)ok_n_%.*s;\n", (int)f->params[i].len, f->params[i].name);
+    for (int i = 0; i < f->params.count; i++) {
+        const Member *p = member(&f->params, i);
+        const int len = (int)p->name.len;
+        if (is_record(p->type)) printf("    const %sok_v_%.*s = *ok_p_%.*s;\n", p->type->c, len, p->name.s, len, p->name.s);
+        printf("    (void)ok_v_%.*s;\n", len, p->name.s);
+        if (is_buffer(p->type)) printf("    (void)ok_n_%.*s;\n", len, p->name.s);
     }
-    fwrite(body + f->code, 1, f->code_len, stdout);
+    fwrite(body.s + f->code, 1, f->code_len, stdout);
     puts("}");
 }
 
 /* For the last function, which is the current one. */
 static void emit_main(void) {
     bool int_param = false;
-    for (int i = 0; i < fn->nparams; i++)
-        if (fn->params[i].type == TY_INT) int_param = true;
+    const int nparams = fn->params.count;
+    for (int i = 0; i < nparams; i++)
+        if (member(&fn->params, i)->type == &ty_int) int_param = true;
     puts("\n/* Command-line wrapper: one argument per parameter. -DOK_NO_MAIN leaves it out. */");
     puts("#ifndef OK_NO_MAIN");
     if (int_param)
@@ -2703,46 +2839,49 @@ static void emit_main(void) {
              "    return true;\n"
              "}\n");
     puts("int main(int argc, char **argv) {");
-    printf("    if (argc != %d) {\n        fprintf(stderr, \"usage: %%s", fn->nparams + 1);
-    for (int i = 0; i < fn->nparams; i++)
-        printf(" <%.*s: %s>", (int)fn->params[i].len, fn->params[i].name, type_name(fn->params[i].type));
+    printf("    if (argc != %d) {\n        fprintf(stderr, \"usage: %%s", nparams + 1);
+    for (int i = 0; i < nparams; i++) {
+        const Member *p = member(&fn->params, i);
+        printf(" <%.*s: %s>", (int)p->name.len, p->name.s, p->type->name);
+    }
     puts("\\n\", argc > 0 ? argv[0] : \"prog\");\n        return 2;\n    }");
-    for (int i = 0; i < fn->nparams; i++) {
-        int n = i + 1, len = (int)fn->params[i].len;
-        const char *name = fn->params[i].name;
-        switch (fn->params[i].type) {
-        case TY_INT:
+    for (int i = 0; i < nparams; i++) {
+        const Member *p = member(&fn->params, i);
+        const int n = i + 1, len = (int)p->name.len;
+        const char *name = p->name.s;
+        switch (p->type->kind) {
+        case TK_INT:
             printf("    int64_t ok_a%d;\n    if (!ok_parse_int(argv[%d], &ok_a%d)) {\n", n, n, n);
             printf("        fprintf(stderr, \"error: argument %d (%.*s) must be an Int in the 64-bit range, got '%%s'\\n\", argv[%d]);\n",
                    n, len, name, n);
             puts("        return 2;\n    }");
             break;
-        case TY_BOOL:
+        case TK_BOOL:
             printf("    const bool ok_a%d = strcmp(argv[%d], \"true\") == 0;\n", n, n);
             printf("    if (!ok_a%d && strcmp(argv[%d], \"false\") != 0) {\n", n, n);
             printf("        fprintf(stderr, \"error: argument %d (%.*s) must be true or false, got '%%s'\\n\", argv[%d]);\n",
                    n, len, name, n);
             puts("        return 2;\n    }");
             break;
-        case TY_TEXT:
+        case TK_TEXT:
             printf("    const char *const ok_a%d = argv[%d];\n", n, n);
             break;
         default: /* borrowed: emit_file leaves the wrapper out */
             break;
         }
     }
-    printf("    %sresult;\n    const int status = ok_fn_%.*s(", c_type(fn->ret), (int)fn->name.len, fn->name.s);
-    for (int i = 0; i < fn->nparams; i++) printf("ok_a%d, ", i + 1);
+    printf("    %sresult;\n    const int status = ok_fn_%.*s(", fn->ret->c, (int)fn->name.len, fn->name.s);
+    for (int i = 0; i < nparams; i++) printf("ok_a%d, ", i + 1);
     puts("&result);\n"
          "    if (status != OK_OK) {\n"
          "        fprintf(stderr, \"runtime error: %s\\n\", status == OK_OVERFLOW ? \"Int overflow\"");
-    if (used.step) puts("                : status == OK_STEP ? \"loop step is not positive\"");
-    if (used.clamp) puts("                : status == OK_CLAMP ? \"clamp with lo above hi\"");
+    for (int i = ST_STEP; i < NSTATUSES; i++) /* those before it need a buffer, which this function does not have */
+        if (used.status[i]) printf("                : status == %s ? \"%s\"\n", statuses[i].name, statuses[i].text);
     puts("                : \"division by zero\");\n"
          "        return 3;\n"
          "    }");
-    if (fn->ret == TY_INT) puts("    printf(\"%\" PRId64 \"\\n\", result);");
-    else if (fn->ret == TY_BOOL) puts("    puts(result ? \"true\" : \"false\");");
+    if (fn->ret == &ty_int) puts("    printf(\"%\" PRId64 \"\\n\", result);");
+    else if (fn->ret == &ty_bool) puts("    puts(result ? \"true\" : \"false\");");
     else puts("    printf(\"%s\\n\", result);");
     puts("    return fflush(stdout) == 0 ? 0 : 1;\n}\n#endif");
 }
@@ -2772,17 +2911,19 @@ static void print_helper(Helper h) {
 
 static void emit_file(void) {
     bool borrowed = false;
-    for (Fn *f = fns; f < fns + nfns; f++) {
+    for (int i = 0; i < fns.count; i++) {
+        Fn *f = fn_at(i);
         if (has_borrowed(f)) borrowed = true;
-        f->code = body_len;
+        f->code = body.len;
         gen_block(f->body, 1);
-        f->code_len = body_len - f->code;
+        f->code_len = body.len - f->code;
     }
+    if (borrowed) used.status[ST_INDEX] = used.status[ST_NARROW] = used.status[ST_TRANSFER] = true;
     const bool files = used.helper[H_READ_AT] || used.helper[H_WRITE_AT] || used.helper[H_SYNC];
     puts("/* Generated by OkLang (ok emit). Do not edit. */");
-    for (const Fn *f = fns; f < fns + nfns; f++) {
+    for (int i = 0; i < fns.count; i++) {
         printf("/* ");
-        print_signature(f);
+        print_signature(fn_at(i));
         puts(" */");
     }
     if (files)
@@ -2791,29 +2932,28 @@ static void emit_file(void) {
              "#include <errno.h>\n#include <sys/types.h>\n#include <unistd.h>");
     puts("#include <inttypes.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n");
     puts("#define OK_OK 0\n#define OK_OVERFLOW 1\n#define OK_DIV_ZERO 2");
-    if (borrowed)
-        puts("#define OK_INDEX 3    /* buffer index out of range */\n"
-             "#define OK_NARROW 4   /* value does not fit the buffer element */\n"
-             "#define OK_TRANSFER 5 /* offset or count of read_at or write_at out of range */");
-    if (used.step) puts("#define OK_STEP 6     /* loop step is not positive */");
-    if (used.clamp) puts("#define OK_CLAMP 7    /* clamp with lo above hi */");
-    if (used.host) puts("#define OK_HOST 8     /* a function of the C program failed */");
+    bool more = false; /* than overflow and division by zero */
+    for (int i = ST_INDEX; i < NSTATUSES; i++) {
+        if (!used.status[i]) continue;
+        const int n = printf("#define %s %d", statuses[i].name, i);
+        printf("%*s/* %s */\n", 22 - n, "", statuses[i].text);
+        more = true;
+    }
     puts("");
     if (files) puts("_Static_assert(sizeof(off_t) == 8, \"OkLang needs 64-bit file offsets\");\n");
     for (int h = 0; h < NHELPERS; h++)
         if (used.helper[h]) print_helper((Helper)h);
     print_records();
     print_host();
-    puts(nfns == 1 ? "/* The function itself. Returns OK_OK and stores the result in *ok_out, or"
-                   : "/* The functions. Each returns OK_OK and stores the result in *ok_out, or");
-    puts(borrowed || used.step || used.clamp || used.host
-                  ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
-                    " * data written before that stay written. ok_n_ is a length in elements. */"
-                  : " * returns OK_OVERFLOW / OK_DIV_ZERO and leaves *ok_out untouched. */");
-    for (const Fn *f = fns; f < fns + nfns; f++) {
-        if (f->host) continue;
-        if (f > fns) puts("");
-        print_function(f);
+    puts(fns.count == 1 ? "/* The function itself. Returns OK_OK and stores the result in *ok_out, or"
+                        : "/* The functions. Each returns OK_OK and stores the result in *ok_out, or");
+    puts(more ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
+                " * data written before that stay written. ok_n_ is a length in elements. */"
+              : " * returns OK_OVERFLOW / OK_DIV_ZERO and leaves *ok_out untouched. */");
+    for (int i = 0; i < fns.count; i++) {
+        if (fn_at(i)->host) continue;
+        if (i > 0) puts("");
+        print_function(fn_at(i));
     }
     if (has_host())
         puts("\n/* No command-line wrapper: only native code can define the host functions. */");
