@@ -8,6 +8,7 @@
     against exact numbers, for operands around the ends of 32 and 64 bits,
   - loops that count in int32_t in the narrow copy, from and to numbers around the ends of 32 and 64 bits,
   - elements that are next to each other, which the fast copies read and write through one pointer,
+  - loops in a loop, whose tests are made before it as far as possible, for numbers around the ends of 64 bits,
   - the closer ranges of & | ^ << >> in the fast copies, at their ends,
   - buffers.ok with buffers.c: the types in C, host functions, and loops of audio programs against the same in C,
   - what is in the C, and which loops the C compiler vectorizes,
@@ -210,13 +211,14 @@ int main(void) {
         counted = re.sub(r"^ *if \(ok_f(\d+) && ok_w\1\) \{$", lambda m: m[0] + " rows_ran[0]++;", text, flags=re.M)
         ran = [None, "?", "?"]
         counted = re.sub(r"^ *\} else if \(ok_f\d+\) \{$", lambda m: m[0] + " rows_ran[1]++;", counted, flags=re.M)
-        for about, t in ("", "extern long rows_ran[2];\n" + counted), ("without fast copies", re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", text)), ("without narrow copies", re.sub(r" bool (ok_w\d+) = true", r" bool \1 = false", text)), \
+        counted = re.sub(r"^ *if \(ok_f\d+\) \{(?=\n *for )", lambda m: m[0] + " rows_ran[2]++;", counted, flags=re.M)
+        for about, t in ("", "extern long rows_ran[3];\n" + counted), ("without fast copies", re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", text)), ("without narrow copies", re.sub(r" bool (ok_w\d+) = true", r" bool \1 = false", text)), \
                 ("with the counter of the other C compiler", text.replace("#ifdef __clang__\n    (void)n;", "#ifndef __clang__\n    (void)n;")):
             for mode in self.modes:
                 (self.tmp / "rows.gen.c").write_text(t)
                 build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "rows.run", self.tmp / "rows.c", self.compile_module("rows", mode))
                 r = run(self.tmp / "rows.run", self.tmp / "rows.bin")
-                m = re.fullmatch(rf"{rows} rows, (\d+) narrow, (\d+) wide\n", r.stdout)
+                m = re.fullmatch(rf"{rows} rows, (\d+) narrow, (\d+) wide, (\d+) fast\n", r.stdout)
                 check(r.returncode == 0 and not r.stderr and m and (about or min(int(m[1]), int(m[2])) > least), f"{name} {about} {mode}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}")
                 if not about and m:
                     ran = m
@@ -325,6 +327,81 @@ int main(void) {
         (self.tmp / "rows.c").write_text(NEAR.replace("@CASES@", cases).replace("@MEMORY@", ", ".join(map(str, memory))))
         self.in_all_copies(guarded.guarded(text)[0], len(rows), "neighbours", -1)
         print(f"{self.name()}: {len(self.NEIGHBOURS)} loops with elements next to each other, {len(rows)} calls, {traps} with a runtime error")
+
+    # ---------------------------------------------------------------- tests in a loop
+
+    # A loop without a fast copy, since v changes, around some that have one. d has 24 elements, x 16. The same in Python, and how many names have limits.
+    INNER = [
+        ("var v = a; for p in 0..3 { for i in b..c { d[v + i] = p; } v = wrap_add(v, k); }", 1, "v = a\nfor p in range(3):\n  for i in loop(b, c): put(fit(v + i), p)\n  v = wrap(v + k)"),
+        ("var v = a; for p in 0..3 { for i in 0..c { d[v - b + i] = p; } v = wrap_add(v, k); }", 1, "v = a\nfor p in range(3):\n  for i in loop(0, c): put(fit(fit(v - b) + i), p)\n  v = wrap(v + k)"),
+        ("var v = a; for p in 0..3 { for i in 0..c { for j in i..c { d[(i * b + v) + j] = p; } } v = wrap_add(v, k); }", 1, "v = a\nfor p in range(3):\n  for i in loop(0, c):\n    for j in loop(i, c): put(fit(fit(fit(i * b) + v) + j), p)\n  v = wrap(v + k)"),
+        ("var v = a; var w = b; for p in 0..3 { for i in 0..c { d[i + v] = d[w + i]; } v = wrap_add(v, k); w = wrap_add(w, 1); }", 2,
+         "v, w = a, b\nfor p in range(3):\n  for i in loop(0, c): at = fit(i + v); put(at, get(fit(w + i)))\n  v = wrap(v + k)\n  w = wrap(w + 1)"),
+        # what is not one name plus a range: 0 - v, 2 * v, v + w
+        ("var v = a; for p in 0..3 { let w = min(v, b); for i in 0..c { d[(b - v) + i] = p; d[v + w + i] = i & 3; } v = wrap_add(v, k); }", 0,
+         "v = a\nfor p in range(3):\n  w = min(v, b)\n  for i in loop(0, c): put(fit(fit(b - v) + i), p); put(fit(fit(v + w) + i), i & 3)\n  v = wrap(v + k)"),
+        # an end that changes, and one that is not a name
+        ("var v = a; for p in 0..3 { let e = v; for i in b..e { d[i - k] = p; d[i - b] = 1; } v = wrap_add(v, 1); }", 0, "v = a\nfor p in range(3):\n  for i in loop(b, v): put(fit(i - k), p); put(fit(i - b), 1)\n  v = wrap(v + 1)"),
+        ("var v = a; for p in 0..3 { for i in min(b, 5)..c { d[v + (i + k) - k] = p; } v = wrap_add(v, 1); }", 0, "v = a\nfor p in range(3):\n  for i in loop(min(b, 5), c): put(fit(fit(v + fit(i + k)) - k), p)\n  v = wrap(v + 1)"),
+        # conversions; the index of the loop around; a while loop around, and a name from inside that does not change; a record
+        ("var v = a; for p in 0..3 { for i in 0..c { x[i] = f32(v + i); } v = wrap_add(v, k); }", 1, "v = a\nfor p in range(3):\n  for i in loop(0, c):\n    t = fit(v + i); putx(i, t)\n  v = wrap(v + k)"),
+        ("for q in 0..3 { let u = q * k; for i in b..c { d[i + (q + 3)] = q; d[u + a + i] = 7; } }", 2, "for q in range(3):\n  u = fit(q * k)\n  for i in loop(b, c): put(fit(i + (q + 3)), q); put(fit(fit(u + a) + i), 7)"),
+        ("let r = Pair { a: a, b: b }; for p in 0..3 { let s = Pair { a: wrap_mul(p, k), b: 1 }; for i in r.b..c { d[s.a + r.a + i] = p; } }", 1, "for p in range(3):\n  s = wrap(p * k)\n  for i in loop(b, c): put(fit(fit(s + a) + i), p)"),
+        ("var v = a; var p = 0; for z in 0..9 { for i in 0..len(d) { d[v + i - b] = p; } for i in 0..c { d[i + v] = 5; } if p == 2 { break; } p = p + 1; v = wrap_add(v, k); }", 2,
+         "v, p = a, 0\nwhile True:\n  for i in range(24): put(fit(fit(v + i) - b), p)\n  for i in loop(0, c): put(fit(i + v), 5)\n  if p == 2: break\n  p += 1; v = wrap(v + k)"),
+    ]
+
+    def inner_loops(self):
+        """Tests that go before the loop around: what they allow is what the tests in the loop would, for all numbers."""
+        head = "record Pair { a: Int, b: Int }\n"
+        source = head + "".join(f"fn f{i}(d: mut U8[], x: mut F32[], a: Int, b: Int, c: Int, k: Int) {{ {text} }}\n" for i, (text, _, _) in enumerate(self.INNER))
+        text = self.generate(self.program({"rows": source})).read_text()
+        found = [len(re.findall(r"int64_t ok_a\d+ = INT64_MIN", part)) for part in re.split(r"^(?=int ok_fn_f\d+\(.*\{$)", text, flags=re.M)[1:]]
+        check(found == [n for _, n, _ in self.INNER], f"names with limits: {found}")
+        numbers = [0, 1, 3, -1, -5, 8, 20, 23, 24, 25, 2**62, -2**62, MAX, MAX - 1, MAX - 23, MAX - 24, MIN, MIN + 1, MIN + 23, MIN + 24]
+        rows, traps = [], 0
+        for n, (about, _, rule) in enumerate(self.INNER):
+            rule = compile(rule, about, "exec")
+            for a in numbers:
+                for b in numbers:
+                    for c in 0, 1, 4, 24, 25, -1, MAX, MIN, MIN + 5:
+                        for k in 0, 1, -3, MAX, MIN:
+                            d, x, status = bytearray(range(24)), [7.0] * 16, 0
+                            view = View(d, 0, 24, "U8")
+
+                            def putx(i, v):
+                                if not 0 <= i < 16:
+                                    raise fuzz.Trap(3)
+                                x[i] = model.fast32.convert(v)
+                            try:
+                                exec(rule, dict(a=a, b=b, c=c, k=k, put=view.put, get=view.get, putx=putx, fit=fit, wrap=v8.model.signed, loop=range))
+                            except fuzz.Trap as trap:
+                                status = trap.args[0]
+                            rows.append(struct.pack("<6q", n, a, b, c, k, status) + d + struct.pack("<16f", *x))
+                            traps += status != 0
+        (self.tmp / "rows.bin").write_bytes(b"".join(rows))
+        cases = "".join(f"case {i}: status = ok_fn_f{i}(d, 24, x, 16, r.a, r.b, r.c, r.k); break;\n" for i in range(len(self.INNER)))
+        (self.tmp / "rows.c").write_text(INNER.replace("@CASES@", cases))
+        ran = self.in_all_copies(text, len(rows), "inner loops", -1)
+        check(int(ran[3]) > 5000, f"only {ran[3]} loops without a test")
+        print(f"{self.name()}: {len(self.INNER)} loops in a loop, {len(rows)} calls, {traps} with a runtime error; {ran[3]} loops without a test, {ran[1]} narrow, {ran[2]} wide")
+        # The two helpers against exact numbers
+        functions = "".join(re.search(rf"^static int64_t ok_{name}\(.*?^\}}\n", text, re.M | re.S)[0] for name in ("least", "end"))
+        (self.tmp / "limits.c").write_text("#include <stdint.h>\n#include <stdio.h>\n#include <stdbool.h>\n__extension__ typedef __int128 Wide;\n" + functions + f"static const int64_t e[] = {{ {', '.join(map(v8.c_int, sorted({*v8.EDGES, *numbers})))} }};\nenum {{ N = sizeof e / sizeof *e }};\n" + """int main(void) {
+    int bad = 0;
+    for (int l = 0; l < N; l++) for (int f = 0; f < N; f++) for (int a = 0; a < N; a++) for (int i = 0; i < N; i++) {
+        const int64_t v = e[i];
+        if (v < INT64_MAX && (v >= ok_least(e[l], e[f], e[a])) != (v >= e[a] && (Wide)v + e[l] >= e[f])) bad++;
+        if ((v < ok_end(e[l], e[f], e[a])) != (v < e[a] && (Wide)v + e[l] < e[f])) bad++;
+    }
+    if (bad) printf("%d wrong limits\\n", bad);
+    return bad != 0;
+}
+""")
+        for mode in self.modes:
+            build(*C_FLAGS, *mode, "-o", self.tmp / "limits", self.tmp / "limits.c")
+            r = run(self.tmp / "limits")
+            check(r.returncode == 0 and not r.stderr, f"ok_least and ok_end {mode}: {r.stdout}{r.stderr[:1000]}")
 
     # ---------------------------------------------------------------- closer ranges
 
@@ -549,7 +626,7 @@ ROWS = """#include "rows.h"
 #include <stdio.h>
 #include <string.h>
 typedef struct { int64_t fn, start, k, m, status; union { float f[12]; double d[12]; } want; } Row;
-long rows_ran[2];
+long rows_ran[3];
 int main(int argc, char **argv) {
     FILE *in = argc == 2 ? fopen(argv[1], "rb") : NULL;
     Row r;
@@ -570,7 +647,7 @@ int main(int argc, char **argv) {
                                    status, (int)r.status, r.fn % 2 ? d[0] : (double)f[0]);
     }
     fclose(in);
-    printf("%ld rows, %ld narrow, %ld wide\\n", n, rows_ran[0], rows_ran[1]);
+    printf("%ld rows, %ld narrow, %ld wide, %ld fast\\n", n, rows_ran[0], rows_ran[1], rows_ran[2]);
     return bad != 0;
 }
 """
@@ -580,7 +657,7 @@ COUNTED = """#include "rows.h"
 #include <stdio.h>
 #include <string.h>
 typedef struct { int64_t fn, from, to, k, status; float d[16]; int64_t e[16]; } Row;
-long rows_ran[2];
+long rows_ran[3];
 int main(int argc, char **argv) {
     FILE *in = argc == 2 ? fopen(argv[1], "rb") : NULL;
     Row r;
@@ -600,7 +677,7 @@ int main(int argc, char **argv) {
             if (++bad < 10) printf("f%d(%lld, %lld, %lld): status %d, want %d\\n", (int)r.fn, (long long)r.from, (long long)r.to, (long long)r.k, status, (int)r.status);
     }
     fclose(in);
-    printf("%ld rows, %ld narrow, %ld wide\\n", n, rows_ran[0], rows_ran[1]);
+    printf("%ld rows, %ld narrow, %ld wide, %ld fast\\n", n, rows_ran[0], rows_ran[1], rows_ran[2]);
     return bad != 0;
 }
 """
@@ -610,7 +687,7 @@ NEAR = """#include "rows.h"
 #include <stdio.h>
 #include <string.h>
 typedef struct { int64_t fn, start, length, n, k, status; uint8_t m[48]; float x[24]; int64_t w[24]; } Row;
-long rows_ran[2];
+long rows_ran[3];
 int main(int argc, char **argv) {
     FILE *in = argc == 2 ? fopen(argv[1], "rb") : NULL;
     Row r;
@@ -631,7 +708,38 @@ int main(int argc, char **argv) {
             if (++bad < 10) printf("f%d(%lld, %lld, %lld, %lld): status %d, want %d\\n", (int)r.fn, (long long)r.start, (long long)r.length, (long long)r.n, (long long)r.k, status, (int)r.status);
     }
     fclose(in);
-    printf("%ld rows, %ld narrow, %ld wide\\n", n, rows_ran[0], rows_ran[1]);
+    printf("%ld rows, %ld narrow, %ld wide, %ld fast\\n", n, rows_ran[0], rows_ran[1], rows_ran[2]);
+    return bad != 0;
+}
+"""
+
+
+INNER = """#include "rows.h"
+#include <stdio.h>
+#include <string.h>
+typedef struct { int64_t fn, a, b, c, k, status; uint8_t d[24]; float x[16]; } Row;
+long rows_ran[3];
+int main(int argc, char **argv) {
+    FILE *in = argc == 2 ? fopen(argv[1], "rb") : NULL;
+    Row r;
+    int bad = 0;
+    long n = 0;
+    if (!in) return 2;
+    for (; fread(&r, sizeof r, 1, in) == 1; n++) {
+        uint8_t d[24];
+        float x[16];
+        int status = -1;
+        for (int i = 0; i < 24; i++) d[i] = (uint8_t)i;
+        for (int i = 0; i < 16; i++) x[i] = 7.0f;
+        switch (r.fn) {
+        @CASES@
+        default: return 3;
+        }
+        if (status != r.status || memcmp(d, r.d, sizeof d) != 0 || memcmp(x, r.x, sizeof x) != 0)
+            if (++bad < 10) printf("f%d(%lld, %lld, %lld, %lld): status %d, want %d\\n", (int)r.fn, (long long)r.a, (long long)r.b, (long long)r.c, (long long)r.k, status, (int)r.status);
+    }
+    fclose(in);
+    printf("%ld rows, %ld narrow, %ld wide, %ld fast\\n", n, rows_ran[0], rows_ran[1], rows_ran[2]);
     return bad != 0;
 }
 """
@@ -679,7 +787,7 @@ def main():
         tests = Tests(pathlib.Path(tmp), options)
         for name in BUILDS:
             tests.use(name)
-            for step in [tests.time] if options.time else [tests.errors, tests.numbers_only, tests.valid, tests.values, tests.elements, tests.conversions, tests.counters, tests.neighbours, tests.closer_ranges, tests.interface, tests.compiled_text, tests.vectorized, tests.joined, tests.fast_copies,
+            for step in [tests.time] if options.time else [tests.errors, tests.numbers_only, tests.valid, tests.values, tests.elements, tests.conversions, tests.counters, tests.neighbours, tests.inner_loops, tests.closer_ranges, tests.interface, tests.compiled_text, tests.vectorized, tests.joined, tests.fast_copies,
                                                            tests.limits, tests.guide]:
                 step()
         if not options.time:

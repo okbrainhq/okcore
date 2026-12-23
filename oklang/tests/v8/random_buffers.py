@@ -659,7 +659,7 @@ def main():
 
     failed = False
     # As in ../fuzz.py: a random program can do silly things that compilers warn about.
-    strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option", "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-array-bounds",
+    strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option", "-Wno-tautological-compare", "-Wno-type-limits", "-Wno-self-assign", "-Wno-array-bounds",
               "-Wno-stringop-overflow", "-Wno-stringop-overread", "-Wno-maybe-uninitialized", "-Wno-aggressive-loop-optimizations"]
     for tag, (_, flags) in VARIANTS.items():
         sources = [path(f"f{i}.{tag}.c") for i in range(a.programs)] + [path("driver.c")]
