@@ -95,7 +95,8 @@ def in_named_call(text, at):
 
 
 BUILTINS = "wrap_add wrap_mul abs max f32 f64 trunc round_even round_sat f32_bits f32_from_bits is_nan is_finite sqrt floor ceil round sin cos tan exp exp2 expm1 log log1p log2 log10 " \
-           "tanh pow copysign".split()  # since v0.8
+           "tanh pow copysign bytes text_len text_is copy fill".split()  # since v0.8
+STORED = "(U8|I8|U16|I16|U32|I32|U64|I64)"  # types of elements, next to F32 and F64
 NAMED = "(" + "|".join(BUILTINS) + ")"
 
 
@@ -137,12 +138,22 @@ NEW = [
     (r"expected a type \(Int, Text, Bool.*\) but found '(F32|F64)'.*", r"(F32|F64)\b", None),
     (r"a field must be Int or Bool, but found '(F32|F64)'", r"(F32|F64)\b", None),
     (r"record '(F32|F64)' is in module '\w+'; .*", r"(F32|F64)\b", lambda text, at: re.search(rf"(:|->){S}$", text[:at])),
+    # buffers of all types, slices
+    (rf"expected a type \(Int, Text, Bool.*\) but found '{STORED}'.*", rf"{STORED}\b", None),
+    (rf"record '{STORED}' is in module '\w+'; .*", rf"{STORED}{S}\[", lambda text, at: re.search(rf"(:|->){S}$", text[:at])),
+    (r"expected a type \(Int, Text, Bool.*\) but found 'mut'.*", rf"mut{S}[A-Za-z_]", None),
+    (r"record 'mut' is in module '\w+'; .*", rf"mut{S}[A-Za-z_]", lambda text, at: re.search(rf":{S}$", text[:at])),
+    (r"expected ',' or '\)' but found '\w+'", r"\w", lambda text, at: re.search(rf":{S}mut{S}$", text[:at])),  # there is a record of that name
+    (r"expected '\]' but found '\.\.'", r"\.\.", None),
 ]
 # These errors are the same, but the text of today names more, or takes "<<" and ">>" for one operator.
 REWORDED = [(re.compile(old), new) for old, new in [
     (rb"(: error: unknown function '\w+'; only len, read_at, write_at, sync, add_fits, min, clamp and functions .*)\n$", rb"\1 (and " + ", ".join(BUILTINS).encode() + rb")\n"),
     (rb"(: error: a 'var') holds an Int, (but this value is (?!Bool|Text)\w+; use 'let')\n$", rb"\1 cannot hold a record, \2\n"),
-    (rb"(: error: expected a type \(Int, Text, Bool.*)\n$", rb"\1; F32 and F64 are types too\n"),
+    (rb"(: error: expected a type \(Int, Text, Bool or .*)\n$", rb"\1; F32 and F64 are types too\n"),
+    (rb"(: error: expected a type \(Int, Text, Bool, .*)\n$", rb"\1; F32 and F64 are types too, and F32[] or mut U8[] are buffers\n"),
+    (rb"(: error: '\w+' is \w+; only Bytes and Samples have elements)\n$", rb"\1, and buffers such as F32[]\n"),
+    (rb"(: error: argument 1 of len\(buffer\) must be a Bytes or Samples parameter but is \w+)\n$", rb"\1; other buffers, such as F32[], have a length too\n"),
     (rb"(: error: a field must be Int)( or Bool)(, but found .*)\n$", rb"\1, Bool, F32 or F64\3\n"),
     (rb"(: error: a field is) an Int (or a Bool; it has no fields of its own)\n$", rb"\1 a number \2\n"),
 ]]
@@ -273,8 +284,8 @@ def special_programs():
     names = [f"{long}{c}" for c in "abcdefghijklmnopqrstuvwxyz"]
     record = f"record {names[0]} {{ " + ", ".join(f"{'f' * 60}{i:03}: Int" for i in range(64)) + " }\n"
     fields = ", ".join(f"{'f' * 60}{i:03}: {names[1]}.{'f' * 60}{63 - i:03} + {i}" for i in range(64))
-    words = "F32 F64 U8 I16 U64 mut state const extern export private inline rt include ref drop defer break continue handle nullable limit " \
-            f"{' '.join(BUILTINS)} bytes text_len text_is copy fill clear is_null while use host".split()
+    words = "F32 F64 U8 I8 U16 I16 U32 I32 U64 I64 mut state const extern export private inline rt include ref drop defer break continue handle nullable limit " \
+            f"{' '.join(BUILTINS)} clear is_null while use host".split()
     yield from ((f"assigned-{n}", True, assigned(n)) for n in (1, 1023, 1024, 1025, 1100))
     yield "assigned-again", True, fn("f(b: Bytes, n: Int) -> Int", "for i in 0..n {", *("if i == 1 { var a = 1; a = 2; b[a] = 1; }", "if i == 2 { var a = 3; b[a] = 1; }") * 600,
                                      "b[i] = 1;", "}", "return n;")
@@ -348,6 +359,14 @@ EXCEPTIONS = [
     ("const X = 1;", True), ("fn f() -> Int { return 1; }\nconst X = 1;", True), ("let X = 1;", False),
     ("record R { x: F64 }\nfn f(r: R) -> Int { return 1; }", True), ("record R { x: Text }\nfn f(r: R) -> Int { return 1; }", False), ("fn f(a: Int) -> F32 { return 0.5; }", True),
     ("fn f(x: F64, y: F64) -> Bool { return x < y; }", True), ("record F32 { x: Int }\nrecord R { x: F32 }", True), ("fn f(a: F32) -> Int { return 1; }\nrecord F32 { x: Int }", True),
+    *((f"fn f(b: Bytes, {p}) -> Int {{ return 1; }}", new) for p, new in [
+        ("x: U8[]", True), ("x: mut F32[]", True), ("x: mut", False), ("x: mut, y: Int", False), ("x: mut Int", True), ("x: U8", True), ("x: U9[]", False), ("x: Int[]", False), ("x: Bytes[]", False),
+        ("x: mut 1", False), ("x: I64 [ ]", True), ("x: u8[]", False), ("mut x: U8[]", False)]),
+    *((f"fn f(b: Bytes, n: Int) -> Int {{ {line} return 1; }}", new) for line, new in [
+        ("let x = b[0..1];", True), ("let x = b[0...1];", True), ("let x = b[0:1];", False), ("b[0..1] = 1;", True), ("var x: U32[4];", True), ("var x: Int;", False), ("var x: U32;", True), ("copy(b, b);", True), ("let x = text_len(b);", True),
+        ("let x = text_lens(b);", False), ("let x = len(b[n..]);", True), ("let x = len(b[n.. n]);", True), ("fill(b, 0)", False)]),
+    ("record mut { x: Int }\nfn f(a: mut F32[]) -> Int { return 1; }", True), ("record mut { x: Int }\nfn f(a: mut b) -> Int { return 1; }", True), ("record mut { x: Int }\nfn f(a: mut, b: mut[]) -> Int { return 1; }", False),
+    ("record U8 { x: Int }\nfn f(a: U8[]) -> Int { return 1; }", False), ("fn f(a: Int) -> U8[] { return 1; }", True), ("const T: U8[1] = [1];", True), ("fn f(a: Int) -> F32[] { return 1; }", True),
     ("\ufefffn f(a: Int) { return; }", True), ("\ufeff\nfn f(a: Int) { return; }", True),
 ]
 

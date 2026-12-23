@@ -2008,9 +2008,6 @@ EOF
     typed3 2:9 "expected '=' but found ';'" << 'EOF'
 b[0];
 EOF
-    typed3 2:15 "expected ']' but found '..'" << 'EOF'
-return b[0..2];
-EOF
     typed3 2:16 "expected ';' but found '['" << 'EOF'
 return b[0][0];
 EOF

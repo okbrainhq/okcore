@@ -10,16 +10,17 @@
  * literals are re-printed from their value and Text literals are re-escaped.
  *
  * The words added after v0.2 (var, for, in, step, record, use, host, while, const,
- * break, continue, drop, Bytes, Samples, File, Host and the built-in function names)
+ * break, continue, drop, mut, Bytes, Samples, File, Host and the built-in function names)
  * are recognized by position and are not reserved, so every older program keeps its
- * meaning. F32, F64 and the functions that came with them are not reserved either: a record
- * or a function of the program with such a name is used instead, where it is visible.
+ * meaning. The types F32, F64, U8, ... and the functions that came with v0.8 are not reserved either: a
+ * record or a function of the program with such a name is used instead, where it is visible.
  *
  * A function can call the ones before it in the file, and nothing else besides
  * the built-in functions. So a call is resolved while it is parsed, there is no
  * recursion, and the C functions need no declarations ahead of their use. The
  * same goes for records: a type or a literal names one that is declared above it. A
- * constant is computed when it is parsed, and each use of it below becomes a literal.
+ * constant is computed when it is parsed, and each use of it below becomes a literal; only a
+ * table of constants has a name in C.
  *
  * A file can use the functions, records and constants of other files, its modules (see
  * "modules" below). They are parsed first, once each, into the same tables, so
@@ -75,6 +76,8 @@
 #define MAX_SYMS 1024     /* names visible at once */
 #define MAX_ASSIGNED 1024 /* names that a loop assigns, for it to get a preflight */
 #define MAX_ARGS 4        /* arguments of a built-in function */
+#define MAX_TABLE 4096    /* elements of a table of constants */
+#define MAX_ARRAYS 65536  /* bytes of the arrays that a function declares */
 #define INT_RANGE_MSG "Int literal is out of range (the largest Int is 9223372036854775807)"
 
 #if defined(__GNUC__) || defined(__clang__) /* parameter f is a format for printf, a is the first argument for it */
@@ -405,17 +408,24 @@ typedef enum {
     H_SIGNED, H_SHIFT_DOWN, H_SHL, H_SHR,
     H_ABS, H_MAX, H_MAX32, H_MIN_F32, H_MIN_F64, H_MAX_F32, H_MAX_F64,
     H_TO_INT, H_ROUND_EVEN, H_ROUND_SAT, H_F32_BITS, H_F32_FROM_BITS,
+    H_GET_I8, H_GET_U16, H_GET_U32, H_GET_I32, H_GET_U64, H_GET_I64, H_GET_F32, H_GET_F64,
+    H_PUT_I8, H_PUT_U16, H_PUT_U32, H_PUT_I32, H_PUT_U64, H_PUT_I64, H_PUT_F32, H_PUT_F64,
+    H_SLICE, H_COPY, H_TEXT_LEN, H_TEXT_IS,
     NHELPERS
 } Helper;
 
 /* Every type exists once, so types are compared by address. Those of the language
  * are the ty_ constants, those that a program makes are in the table 'types'.
  *
- * Bytes, Samples and File are borrowed: only a parameter can have such a type,
+ * Buffers, among them Bytes and Samples, and File are borrowed: only a parameter can have such a type,
  * and only indexing and calls accept it. So is Host, which only calls accept.
  *
+ * A TK_BUFFER with a size is an array that a function declares, or a table of constants. It is used
+ * like a buffer parameter, and its length is known here.
+ *
  * TK_STORED is the form of a value in memory. No expression has such a type: an
- * element is read as a 'value', and has to fit lo..hi when it is stored.
+ * element is read as a 'value', and has to fit lo..hi when it is stored. U64 is the one that
+ * reinterprets: it holds the 64 bits of an Int.
  *
  * TK_NONE is the result of a function without one. A call of it is a statement.
  *
@@ -429,26 +439,37 @@ typedef struct Type {
     const char *c;               /* the C type, up to the name that it declares */
     const struct Record *record; /* TK_RECORD */
     const struct Type *elem;     /* TK_BUFFER: the TK_STORED type of its elements */
+    bool writable;               /* TK_BUFFER */
+    int64_t size;                /* TK_BUFFER: the length of an array or a table, else 0 */
     const struct Type *value;    /* these are for TK_STORED */
     const char *cast;            /* also for TK_FLOAT */
     int64_t lo, hi;
     Helper get, put;             /* checked access to an element */
+    int bytes;
 } Type;
 
 static const Type ty_int = { .kind = TK_INT, .name = "Int", .c = "int64_t " };
 static const Type ty_text = { .kind = TK_TEXT, .name = "Text", .c = "const char *" };
 static const Type ty_bool = { .kind = TK_BOOL, .name = "Bool", .c = "bool " };
-static const Type ty_u8 = { .kind = TK_STORED, .name = "U8", .value = &ty_int, .cast = "(uint8_t)", .lo = 0, .hi = 255,
-                            .get = H_GET_U8, .put = H_PUT_U8 };
-static const Type ty_i16 = { .kind = TK_STORED, .name = "I16", .value = &ty_int, .cast = "(int16_t)", .lo = -32768, .hi = 32767,
-                             .get = H_GET_I16, .put = H_PUT_I16 };
-static const Type ty_bytes = { .kind = TK_BUFFER, .name = "Bytes", .c = "uint8_t *", .elem = &ty_u8 };
-static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int16_t *", .elem = &ty_i16 };
+#define STORED(type, ctype, value_type, low, high, helper, n) \
+    { .kind = TK_STORED, .name = #type, .c = #ctype " ", .value = &(value_type), .cast = "(" #ctype ")", .lo = (low), .hi = (high), \
+      .get = H_GET_##helper, .put = H_PUT_##helper, .bytes = (n) }
+static const Type ty_f32 = { .kind = TK_FLOAT, .name = "F32", .c = "float ", .cast = "(float)" };
+static const Type ty_f64 = { .kind = TK_FLOAT, .name = "F64", .c = "double ", .cast = "(double)" };
+static const Type ty_u8 = STORED(U8, uint8_t, ty_int, 0, UINT8_MAX, U8, 1);
+static const Type ty_i16 = STORED(I16, int16_t, ty_int, INT16_MIN, INT16_MAX, I16, 2);
+static const Type stored_types[] = { /* those of v0.8 */
+    STORED(I8, int8_t, ty_int, INT8_MIN, INT8_MAX, I8, 1), STORED(U16, uint16_t, ty_int, 0, UINT16_MAX, U16, 2),
+    STORED(U32, uint32_t, ty_int, 0, UINT32_MAX, U32, 4), STORED(I32, int32_t, ty_int, INT32_MIN, INT32_MAX, I32, 4),
+    STORED(U64, uint64_t, ty_int, INT64_MIN, INT64_MAX, U64, 8), STORED(I64, int64_t, ty_int, INT64_MIN, INT64_MAX, I64, 8),
+    STORED(F32, float, ty_f32, INT64_MIN, INT64_MAX, F32, 4), STORED(F64, double, ty_f64, INT64_MIN, INT64_MAX, F64, 8),
+};
+static const Type ty_bytes = { .kind = TK_BUFFER, .name = "Bytes", .c = "uint8_t *", .elem = &ty_u8, .writable = true };
+static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int16_t *", .elem = &ty_i16, .writable = true };
+static const Type ty_octets = { .kind = TK_BUFFER, .name = "U8[]", .c = "const uint8_t *", .elem = &ty_u8 };
 static const Type ty_file = { .kind = TK_FILE, .name = "File", .c = "int " };
 static const Type ty_host = { .kind = TK_HOST, .name = "Host", .c = "ok_host *" };
 static const Type ty_none = { .kind = TK_NONE, .name = "" };
-static const Type ty_f32 = { .kind = TK_FLOAT, .name = "F32", .c = "float ", .cast = "(float)" };
-static const Type ty_f64 = { .kind = TK_FLOAT, .name = "F64", .c = "double ", .cast = "(double)" };
 static const Type ty_open = { .kind = TK_FLOAT, .name = "F64", .c = "double " };
 
 /* In the table of built-in functions: what an argument can be, and "the type of the first argument" for a result. */
@@ -461,6 +482,29 @@ static bool is_buffer(const Type *t) { return t->kind == TK_BUFFER; }
 static bool is_record(const Type *t) { return t->kind == TK_RECORD; }
 static bool is_float(const Type *t) { return t->kind == TK_FLOAT; }
 static bool is_borrowed(const Type *t) { return is_buffer(t) || t->kind == TK_FILE || t->kind == TK_HOST; }
+static bool is_number(const Type *elem) { return elem->kind == TK_STORED && elem->value && (elem->value == &ty_int || is_float(elem->value)); }
+static bool is_wide(const Type *stored) { return stored->lo < INT32_MIN || stored->hi > INT32_MAX; } /* an Int that need not fit in int32_t */
+static bool is_u64(const Type *stored) { return stored->get == H_GET_U64; }
+
+static bool typed_buffers; /* whether the program has any with a type of v0.8 */
+
+/* The type T[] or mut T[], or T[size] of an array or a table. */
+static const Type *buffer_type(const Type *elem, bool writable, int64_t size) {
+    typed_buffers = true;
+    if (elem == &ty_u8 && !writable && size == 0) return &ty_octets;
+    for (int i = 0; i < types.count; i++) {
+        const Type *t = entry(&types, i);
+        if (is_buffer(t) && t->elem == elem && t->writable == writable && t->size == size) return t;
+    }
+    Buf name = { 0 }, c = { 0 };
+    if (size > 0) add(&name, "%s[%" PRId64 "]", elem->name, size);
+    else add(&name, "%s%s[]", writable ? "mut " : "", elem->name);
+    add(&c, "%s%s*", writable ? "" : "const ", elem->c);
+    Type *t = new_entry(&types);
+    *t = (Type){ .kind = TK_BUFFER, .name = name.s, .c = c.s, .elem = elem, .writable = writable, .size = size };
+    types.count++;
+    return t;
+}
 
 /* A file of the program. The given one is the first. */
 typedef struct {
@@ -511,7 +555,8 @@ typedef enum {
     B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, B_WRAP_ADD, B_WRAP_MUL, B_ABS, B_MAX,
     B_F32, B_F64, B_TRUNC, B_ROUND_EVEN, B_ROUND_SAT, B_F32_BITS, B_F32_FROM_BITS, B_IS_NAN, B_IS_FINITE,
     B_SQRT, B_FLOOR, B_CEIL, B_ROUND, B_SIN, B_COS, B_TAN, B_EXP, B_EXP2, B_EXPM1, B_LOG, B_LOG1P, B_LOG2, B_LOG10, B_TANH,
-    B_POW, B_COPYSIGN, /* B_SQRT and all after it have the name of their C function */
+    B_POW, B_COPYSIGN, /* B_SQRT..B_COPYSIGN have the name of their C function */
+    B_BYTES, B_TEXT_LEN, B_TEXT_IS, B_COPY, B_FILL,
     NBUILTINS
 } Builtin;
 #define B_NEW B_WRAP_ADD
@@ -520,7 +565,7 @@ static const struct {
     const char *name, *usage;
     const Type *result;
     int nargs;
-    const Type *args[MAX_ARGS]; /* len takes any buffer */
+    const Type *args[MAX_ARGS]; /* len takes any buffer; copy and fill have rules of their own */
 } builtins[NBUILTINS] = {
     { "len", "len(buffer)", &ty_int, 1, { &ty_bytes } },
     { "read_at", "read_at(file, bytes, offset, count)", &ty_int, 4, { &ty_file, &ty_bytes, &ty_int, &ty_int } },
@@ -546,6 +591,11 @@ static const struct {
     MATH("expm1"), MATH("log"), MATH("log1p"), MATH("log2"), MATH("log10"), MATH("tanh"),
     { "pow", "pow(x, y)", &ty_any_float, 2, { &ty_any_float, &ty_any_float } },
     { "copysign", "copysign(x, y)", &ty_any_float, 2, { &ty_any_float, &ty_any_float } },
+    { "bytes", "bytes(text)", &ty_octets, 1, { &ty_text } },
+    { "text_len", "text_len(buffer)", &ty_int, 1, { &ty_octets } },
+    { "text_is", "text_is(buffer, text)", &ty_bool, 2, { &ty_octets, &ty_text } },
+    { "copy", "copy(to, from)", &ty_none, 2, { NULL } },
+    { "fill", "fill(buffer, value)", &ty_none, 2, { NULL } },
 };
 
 /* What a loop preflight knows about an Int; see "loop preflight". */
@@ -557,7 +607,7 @@ typedef struct {
 } Range;
 
 /* A name in a function. It is never moved and never used again for another name. */
-typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX } SymKind;
+typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX, K_TABLE } SymKind; /* K_VAR: also a declared array */
 
 typedef struct Sym {
     Token name;
@@ -569,6 +619,8 @@ typedef struct Sym {
     int visible;        /* how many are visible, this one included */
     int loop;           /* the last preflight of a loop that contains the definition */
     Range range;        /* what that preflight knows about its value */
+    const char *c;      /* K_TABLE: its name in C */
+    bool used;          /* K_TABLE: whether the C mentions it */
 } Sym;
 
 /* E_CALL calls a built-in function, E_FN_CALL a function of the file. E_RECORD is a
@@ -576,9 +628,12 @@ typedef struct Sym {
  *
  * A place is a name (E_VAR), PLACE[index] (E_INDEX) or PLACE.FIELD (E_FIELD). It can
  * be read; the target of an assignment is one too. The parser allows only a name
- * before the '[' or the '.'. */
+ * before the '[' or the '.'.
+ *
+ * PLACE[from..to] (E_SLICE) is a view of a part of a buffer, and bytes(t) one of a Text. They
+ * and the names of buffers can only be arguments; see "views". */
 typedef enum {
-    E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_FLIP, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD, E_FLOAT
+    E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_FLIP, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD, E_FLOAT, E_SLICE
 } EKind; /* E_FLIP is ~a */
 
 typedef struct Expr {
@@ -594,15 +649,18 @@ typedef struct Expr {
     size_t len;
     Token name;         /* E_VAR; E_FIELD: that of the field */
     Sym *sym;           /* E_VAR: what the name means, set by the checker */
-    struct Expr *a, *b, *c; /* E_IF: condition, then, else; E_INDEX: a[b]; E_FIELD: a.name */
+    struct Expr *a, *b, *c; /* E_IF: condition, then, else; E_INDEX: a[b]; E_FIELD: a.name; E_SLICE: a[b..c] */
     Builtin fn;         /* E_CALL */
     const struct Fn *callee; /* E_FN_CALL */
     const Record *record; /* E_RECORD */
     struct Expr **args; /* E_CALL, E_FN_CALL; E_RECORD: one per field */
     int nargs;
     int64_t lo, hi;     /* Int: every value this expression can give is in lo..hi */
-    bool safe;          /* Int: the ranges of the operands prove that the operation itself cannot trap */
-    int proven;         /* the last loop preflight whose success proves the same; E_INDEX: that the index is valid */
+    bool safe;          /* Int: the ranges of the operands prove that the operation itself cannot trap;
+                         * E_INDEX: that the index of an array or a table is valid */
+    int proven;         /* the last loop preflight whose success proves the same; E_INDEX: that the index is valid;
+                         * f32 and f64 of an Int: that it fits in int32_t */
+    int narrow;         /* + - *: the last loop preflight that says whether both operands and the result fit in int32_t */
 } Expr;
 
 /* The name that a place starts with. */
@@ -619,7 +677,7 @@ typedef struct Stmt {
     int line, col;
     Token name;         /* S_LET, S_VAR, S_FOR: the defined name */
     Sym *sym;           /* and what the checker makes of it */
-    const Type *type;   /* S_LET, S_VAR: the annotation, or NULL */
+    const Type *type;   /* S_LET, S_VAR: the annotation, or NULL; without a value, the type of an array */
     Expr *target;       /* S_ASSIGN: a place */
     Expr *e;            /* value, condition, result or call; S_FOR start; NULL in 'return;', 'break;' and 'continue;' */
     Expr *e2;           /* S_FOR end */
@@ -642,6 +700,7 @@ typedef struct Fn {
     Stmt *body;
     bool reaches_end;   /* the end of the body returns, which only a function without a result can do */
     int end_line, end_col; /* the closing brace */
+    int64_t arrays;     /* bytes of the arrays that it declares */
     size_t code, code_len; /* where the emitter has put the C of the body */
     bool host;          /* defined by the C program: there is no body */
     Module *module;     /* where it is */
@@ -653,10 +712,13 @@ static Fn *fn;          /* the current one, NULL in a constant; after the checke
 
 static bool has_result(const Fn *f) { return f->ret != &ty_none; }
 
-/* A constant of a file. It has no name in C, so another file can have one with the same name. */
+/* A constant of a file. It has no name in C, so another file can have one with the same name.
+ * A table of constants has a name with a number in C, for the same reason. */
 typedef struct {
     Token name;
-    const Expr *value;    /* E_INT, E_TEXT, or E_FLOAT without a type: each use gets its own */
+    const Expr *value;    /* E_INT, E_TEXT, or E_FLOAT without a type: each use gets its own; NULL for a table */
+    Sym *table;           /* what the name of a table means */
+    const char **items;   /* the elements of a table, in C */
     const Module *module; /* where it is declared */
 } Const;
 
@@ -746,11 +808,73 @@ static const Type *find_float(const Token *name) {
     return is_name(name, ty_f32.name) ? &ty_f32 : is_name(name, ty_f64.name) ? &ty_f64 : NULL;
 }
 
+/* The type of elements with that name, or NULL. Again, a visible record of that name comes first. */
+static const Type *find_stored(const Token *name) {
+    if (v1 || name->kind != T_NAME || find_record(name)) return NULL;
+    if (is_name(name, ty_u8.name)) return &ty_u8;
+    if (is_name(name, ty_i16.name)) return &ty_i16;
+    for (size_t i = 0; i < sizeof stored_types / sizeof *stored_types; i++)
+        if (is_name(name, stored_types[i].name)) return &stored_types[i];
+    return NULL;
+}
+
+static Expr *parse_expr(void);
+static bool is_next(char c);
+static int64_t check_size(Expr *e);
+
+/* The size of an array or a table, and the "]". The current token is the one after the "[". */
+static int64_t parse_size(int64_t most, const char *too_large) {
+    const Token start = tok;
+    if (tok.kind == T_RBRACKET) fail(tok.line, tok.col, "expected the size, which is an Int constant");
+    const int64_t size = check_size(parse_expr());
+    if (size < 1) fail(start.line, start.col, "a size must be 1 or more, but this one is %" PRId64, size);
+    if (size > most) fail(start.line, start.col, "%s", too_large);
+    expect(T_RBRACKET, "']'");
+    if (tok.kind == T_LBRACKET) fail(tok.line, tok.col, "an array has only one dimension");
+    return size;
+}
+
+/* Whether the current token is a "mut" that belongs to the type after it, and not a record of that name. */
+static bool at_mut(void) {
+    if (v1 || !is_name(&tok, "mut")) return false;
+    const Token t = tok;
+    const size_t p = pos;
+    const int l = line, c = col;
+    next();
+    const bool found = tok.kind == T_NAME || (tok.kind >= T_KINT && tok.kind <= T_KBOOL);
+    tok = t;
+    pos = p;
+    line = l;
+    col = c;
+    return found;
+}
+
+/* [ "mut" ] T "[" "]" */
+static const Type *parse_buffer_type(void) {
+    const Token start = tok;
+    const bool writable = is_name(&tok, "mut");
+    if (writable) next();
+    const Type *elem = find_stored(&tok);
+    if (!elem || !is_next('['))
+        fail(start.line, start.col, "'mut' belongs to a buffer type, such as mut F32[]%s", is_name(&tok, "Bytes") || is_name(&tok, "Samples")
+             ? "; Bytes and Samples can be changed without it" : "; nothing else that is passed can be changed");
+    next();
+    next();
+    if (tok.kind != T_RBRACKET) fail(tok.line, tok.col, "a parameter is a buffer of any length; write %s%s[]", writable ? "mut " : "", elem->name);
+    return buffer_type(elem, writable, 0); /* the "]" is the current token */
+}
+
 static const Type *parse_type(bool param) {
-    const Type *t = &ty_int;
+    const Type *t = &ty_int, *elem = find_stored(&tok);
+    const bool buffer = elem && is_next('[');
     if (tok.kind == T_KTEXT) t = &ty_text;
     else if (tok.kind == T_KBOOL) t = &ty_bool;
+    else if (param && (buffer || at_mut())) t = parse_buffer_type();
+    else if (buffer)
+        fail(tok.line, tok.col, "only a parameter can have type %s[], and only 'var NAME: %s[8];' declares an array", elem->name, elem->name);
     else if (find_float(&tok)) t = find_float(&tok);
+    else if (elem && !find_any_record(&tok))
+        fail(tok.line, tok.col, "%s is only the type of an element, as in %s[]; a value of it is an Int", elem->name, elem->name);
     else if (tok.kind != T_KINT) {
         const Record *r = tok.kind == T_NAME ? find_any_record(&tok) : NULL; /* also one named Host, as in v0.6 */
         t = find_borrowed(&tok);
@@ -760,7 +884,8 @@ static const Type *parse_type(bool param) {
             fail(tok.line, tok.col, "expected a type (%s) but found %s%s%s",
                  v1 ? "Int, Text or Bool" : param ? "Int, Text, Bool, Bytes, Samples, File or a record declared above"
                                                   : "Int, Text, Bool or a record declared above", describe(),
-                 !v1 && param ? "; a context of the C program is a Host" : "", v1 ? "" : "; F32 and F64 are types too");
+                 !v1 && param ? "; a context of the C program is a Host" : "",
+                 v1 ? "" : param ? "; F32 and F64 are types too, and F32[] or mut U8[] are buffers" : "; F32 and F64 are types too");
         else if (!param)
             fail(tok.line, tok.col, "only a parameter can have type %s; use Int, Text, Bool or a record here", t->name);
         if (t == &ty_host) host_type = true;
@@ -825,18 +950,6 @@ static Expr *conditional(int l, int c, Expr *cond, Expr *a, Expr *b) {
     e->depth = 1 + (a->depth > b->depth ? a->depth : b->depth);
     if (cond->depth >= e->depth) e->depth = cond->depth + 1;
     return e; /* its nesting is bounded by enter() in parse_expr */
-}
-
-static Expr *parse_expr(void);
-
-/* "[" expr "]"; the current token is the "[" */
-static Expr *parse_subscript(void) {
-    enter();
-    next();
-    Expr *e = parse_expr();
-    expect(T_RBRACKET, "']'");
-    depth--;
-    return e;
 }
 
 static int find_builtin(const Token *name) {
@@ -945,24 +1058,39 @@ static Expr *new_name(Token name) {
     return e;
 }
 
-/* A use of a constant is a literal with its value. */
+/* place "[" expr "]" or place "[" expr ".." expr "]"; the current token is the "[" */
+static Expr *parse_element(Expr *place) {
+    Expr *e = new_expr(E_INDEX, place->line, place->col);
+    e->a = place;
+    enter();
+    next();
+    e->b = parse_expr();
+    e->depth = e->b->depth + 1;
+    if (tok.kind == T_DOTDOT) {
+        next();
+        e->kind = E_SLICE;
+        e->c = parse_expr();
+        if (e->c->depth >= e->depth) e->depth = e->c->depth + 1;
+    }
+    expect(T_RBRACKET, "']'");
+    depth--;
+    return e;
+}
+
+/* A use of a constant is a literal with its value. That of a table is a place, whose name is known already. */
 static Expr *new_constant(const Const *k, const Token *name) {
+    if (tok.kind == T_DOT || (tok.kind == T_LBRACKET && !k->table))
+        fail(name->line, name->col, "'%.*s' is %s; it has no %s", (int)name->len, name->s, k->table ? "a table of constants" : "a constant with one value",
+             tok.kind == T_DOT ? "fields" : "elements");
+    if (k->table) {
+        Expr *table = new_name(*name);
+        table->sym = k->table;
+        return tok.kind == T_LBRACKET ? parse_element(table) : table;
+    }
     Expr *e = new_expr(k->value->kind, name->line, name->col);
     e->ival = k->value->ival;
     e->s = k->value->s;
     e->len = k->value->len;
-    if (tok.kind == T_LBRACKET || tok.kind == T_DOT)
-        fail(name->line, name->col, "'%.*s' is a constant with one value; it has no %s", (int)name->len, name->s,
-             tok.kind == T_DOT ? "fields" : "elements");
-    return e;
-}
-
-/* place "[" expr "]"; the current token is the "[" */
-static Expr *parse_element(Expr *place) {
-    Expr *e = new_expr(E_INDEX, place->line, place->col);
-    e->a = place;
-    e->b = parse_subscript();
-    e->depth = e->b->depth + 1;
     return e;
 }
 
@@ -1192,11 +1320,27 @@ static Stmt *new_stmt(SKind kind) {
     return s;
 }
 
+/* The rest of "var" NAME ":" T "[" size "]" ";". The current token is the name of T. */
+static Stmt *parse_array(Stmt *s, const Type *elem) {
+    Buf limit = { 0 };
+    add(&limit, "the arrays of a function can have %d bytes, and with this one it would be more", MAX_ARRAYS);
+    next();
+    next();
+    const int64_t size = parse_size((MAX_ARRAYS - fn->arrays) / elem->bytes, limit.s);
+    if (tok.kind == T_ASSIGN) fail(tok.line, tok.col, "an array has no value here: its elements start as 0; copy(...) and fill(...) change them");
+    expect(T_SEMI, "';'");
+    fn->arrays += size * elem->bytes;
+    s->type = buffer_type(elem, true, size);
+    return s;
+}
+
 /* The rest of a let or var statement, from the name on. */
 static Stmt *parse_binding(Stmt *s, const char *what) {
     s->name = expect_new_name(what);
     if (tok.kind == T_COLON) {
         next();
+        const Type *elem = find_stored(&tok);
+        if (s->kind == S_VAR && elem && is_next('[')) return parse_array(s, elem);
         s->type = parse_type(false);
     }
     expect(T_ASSIGN, "'='");
@@ -1306,6 +1450,7 @@ static Stmt *parse_name_stmt(void) {
         s = stmt_at(S_ASSIGN, name);
         s->target = new_name(name);
         if (tok.kind == T_LBRACKET) s->target = parse_element(s->target);
+        if (s->target->kind == E_SLICE) fail(name.line, name.col, "a slice cannot be assigned; copy(...) and fill(...) change several elements");
         expect(T_ASSIGN, "'='");
         s->e = parse_expr();
         expect(T_SEMI, "';'");
@@ -1450,8 +1595,41 @@ static _Noreturn void fail_const_record(const Token *name) {
 }
 
 static const Expr *check_const(Expr *e, bool literal);
+static const char *check_item(Expr *e, const Type *elem, bool literal);
 
-/* "const" NAME "=" expr ";" */
+/* Whether the next expression starts as a number does, and not with a name, a call or a parenthesis. */
+static bool at_number(void) { return tok.kind == T_FLOAT || tok.kind == T_MINUS; }
+
+/* The rest of a table: ":" T "[" size "]" "=" "[" expr { "," expr } "]". The current token is the ":". */
+static void parse_table(Const *k) {
+    const Token colon = tok;
+    next();
+    const Type *elem = find_stored(&tok);
+    if (!elem || !is_next('['))
+        fail(colon.line, colon.col, "expected '=' but found ':' (only a table has a type: const NAME: F32[2] = [0.5, 1.0];)");
+    next();
+    next();
+    Buf limit = { 0 }, c = { 0 };
+    add(&limit, "a table has at most %d elements", MAX_TABLE);
+    const int64_t size = parse_size(MAX_TABLE, limit.s);
+    k->items = alloc((size_t)size * sizeof *k->items);
+    expect(T_ASSIGN, "'='");
+    expect(T_LBRACKET, "'[' and the elements of the table");
+    int64_t n = 0;
+    while (tok.kind != T_RBRACKET || n == 0) {
+        if (n > 0) expect(T_COMMA, "',' or ']'");
+        if (n == size) fail(tok.line, tok.col, "there are more elements than the %" PRId64 " of the type", size);
+        const bool literal = at_number();
+        k->items[n++] = check_item(parse_expr(), elem, literal);
+    }
+    if (n < size) fail(tok.line, tok.col, "there are %" PRId64 " elements, but the type says %" PRId64, n, size);
+    next();
+    add(&c, "ok_c%d_%.*s", consts.count + 1, (int)k->name.len, k->name.s);
+    k->table = alloc(sizeof *k->table);
+    *k->table = (Sym){ .name = k->name, .type = buffer_type(elem, false, size), .kind = K_TABLE, .lo = INT64_MIN, .hi = INT64_MAX, .c = c.s };
+}
+
+/* "const" NAME "=" expr ";", or a table */
 static void parse_const(void) {
     if (module->nconsts++ == MAX_CONSTS) fail(tok.line, tok.col, "more than %d constants", MAX_CONSTS);
     if (consts.count == MAX_ALL_CONSTS) fail(tok.line, tok.col, "more than %d constants in the program", MAX_ALL_CONSTS);
@@ -1465,10 +1643,14 @@ static void parse_const(void) {
         fail(k->name.line, k->name.col, "constant '%.*s' is already declared in module '%s' (%s:%d:%d), which this file uses",
              (int)k->name.len, k->name.s, old->module->name, old->module->path, old->name.line, old->name.col);
     if (find_record(&k->name)) fail_const_record(&k->name);
-    expect(T_ASSIGN, "'='");
     fn = NULL; /* a call is not in a function */
-    const bool literal = tok.kind == T_FLOAT || tok.kind == T_MINUS; /* and not a name, a call or a parenthesis */
-    k->value = tok.kind == T_TEXT ? parse_operand() : check_const(parse_expr(), literal);
+    if (tok.kind == T_COLON) {
+        parse_table(k);
+    } else {
+        expect(T_ASSIGN, "'='");
+        const bool literal = at_number();
+        k->value = tok.kind == T_TEXT ? parse_operand() : check_const(parse_expr(), literal);
+    }
     expect(T_SEMI, "';'");
     consts.count++; /* from here on it can be used */
 }
@@ -1826,7 +2008,11 @@ static int64_t negated(int64_t v) { return v == INT64_MIN ? INT64_MAX : -v; }
 /* A float has no range: lo..hi of such an expression is that of Int, and says nothing. */
 static void range_call(Expr *e) {
     Expr *const *x = e->args;
-    if (e->fn == B_MIN) {
+    if (e->fn == B_LEN && x[0]->type->size > 0) {
+        e->lo = e->hi = x[0]->type->size;
+    } else if ((e->fn == B_LEN && x[0]->kind != E_VAR) || e->fn == B_TEXT_LEN) { /* what C passes as a length can be anything */
+        e->lo = 0;
+    } else if (e->fn == B_MIN) {
         e->lo = min64(x[0]->lo, x[1]->lo);
         e->hi = min64(x[0]->hi, x[1]->hi);
     } else if (e->fn == B_MAX) {
@@ -1873,7 +2059,8 @@ static void mark_lets(const Expr *e) {
     if (!e || e->kind == E_INDEX) return; /* an index inside an index is marked by its own check */
     if (e->kind == E_FIELD) return; /* a preflight does not look into the 'let' of a record */
     if (e->kind == E_FN_CALL) return; /* the range of its result does not depend on the arguments */
-    if (e->kind == E_FLIP || (e->kind == E_BIN && is_bits(e->op)) || (e->kind == E_CALL && e->fn >= B_NEW)) return; /* nor of these */
+    if (e->kind == E_FLIP || (e->kind == E_BIN && is_bits(e->op))) return; /* nor of these */
+    if (e->kind == E_CALL && e->fn >= B_NEW && e->fn != B_MAX && e->fn != B_ABS) return;
     if (e->kind == E_VAR && e->sym->let) e->sym->let->indexes = true;
     mark_lets(e->a);
     mark_lets(e->b);
@@ -2090,11 +2277,15 @@ static const char *convert_hint(const Type *want, const Type *got) {
 static const char *match_hint(const Type *a, const Type *b) { return is_float(a) ? convert_hint(a, b) : convert_hint(b, a); }
 
 static int64_t constant_value(const Expr *e);
+static const Type *check_slice(Expr *e);
+static const Type *check_call(Expr *e);
 
-/* The type of a place or an argument: it may also be the name of a borrowed parameter, or open. */
+/* The type of a place or an argument: it may also be a buffer or another borrowed parameter, or open. */
 static const Type *check_place(Expr *e) {
+    if (e->kind == E_SLICE) return check_slice(e);
+    if (e->kind == E_CALL && e->fn == B_BYTES) return check_call(e);
     if (e->kind != E_VAR) return check_open(e);
-    e->sym = lookup(&e->name);
+    if (!e->sym) e->sym = lookup(&e->name); /* the name of a table is known already */
     for (int i = 0; !e->sym && i < consts.count; i++)
         if (same_name(&const_at(i)->name, &e->name)) fail_if_hidden("constant", &e->name, const_at(i)->module);
     if (!e->sym) fail(e->line, e->col, "unknown name '%.*s'", (int)e->name.len, e->name.s);
@@ -2117,7 +2308,40 @@ static void check_limit(Expr *e) {
     *e = (Expr){ .kind = E_INT, .line = e->line, .col = e->col, .type = &ty_int, .ival = v, .lo = v, .hi = v };
 }
 
+/* Whether a buffer 'got' can be where 'want' is: with the same elements, and a read-only one not as mut. */
+static bool accepts(const Type *want, const Type *got) {
+    return want == got || (is_buffer(want) && is_buffer(got) && want->elem == got->elem && (got->writable || !want->writable));
+}
+
+static const char *view_hint(const Type *want, const Type *got) {
+    return is_buffer(want) && is_buffer(got) && want->elem == got->elem ? ", which cannot be changed" : convert_hint(want, got);
+}
+
+/* copy(to, from) and fill(buffer, value). Their buffers have numbers as elements, of any type. */
+static const Type *check_move(Expr *e) {
+    const char *const usage = builtins[e->fn].usage;
+    Expr *to = e->args[0], *from = e->args[1];
+    const Type *t = check_place(to);
+    settle(to, NULL);
+    if (!is_buffer(t) || !is_number(t->elem))
+        fail(to->line, to->col, "argument 1 of %s must be a buffer of numbers but is %s", usage, t->name);
+    if (!t->writable) fail(to->line, to->col, "argument 1 of %s is %s, which cannot be changed", usage, t->name);
+    if (e->fn == B_COPY) {
+        const Type *got = check_place(from);
+        settle(from, NULL);
+        if (!is_buffer(got) || got->elem != t->elem)
+            fail(from->line, from->col, "argument 2 of %s must be a buffer of %s, like argument 1, but is %s", usage, t->elem->name, got->name);
+    } else {
+        const Type *got = check_as(from, t->elem->value);
+        if (got != t->elem->value)
+            fail(from->line, from->col, "argument 2 of %s must be %s for elements of type %s but is %s%s", usage, t->elem->value->name, t->elem->name,
+                 got->name, convert_hint(t->elem->value, got));
+    }
+    return e->type = &ty_none;
+}
+
 static const Type *check_call(Expr *e) {
+    if (e->kind == E_CALL && (e->fn == B_COPY || e->fn == B_FILL)) return check_move(e);
     const Fn *f = e->callee;
     const char *const usage = f ? f->usage : builtins[e->fn].usage;
     const bool any_buffer = !f && e->fn == B_LEN;
@@ -2133,10 +2357,10 @@ static const Type *check_call(Expr *e) {
         }
         settle(arg, want);
         got = arg->type;
-        if (any_buffer ? !is_buffer(got) : got != want)
+        if (any_buffer ? !is_buffer(got) : !accepts(want, got))
             fail(arg->line, arg->col, "argument %d of %s must be %s but is %s%s", i + 1, usage,
                  any_buffer ? "a Bytes or Samples parameter" : want == &ty_any_number && e->fn == B_MIN ? "Int" : want->name, got->name,
-                 convert_hint(want, got));
+                 any_buffer ? "; other buffers, such as F32[], have a length too" : view_hint(want, got));
     }
     const Type *result = f ? f->ret : builtins[e->fn].result;
     const bool open = e->nargs > 0 && e->args[0]->type == &ty_open;
@@ -2149,6 +2373,7 @@ static const Type *check_call(Expr *e) {
         check_limit(e->args[2]);
         if (e->args[1]->ival > e->args[2]->ival) fail(e->args[1]->line, e->args[1]->col, "round_sat with lo above hi");
     }
+    if (!f && (e->fn == B_F32 || e->fn == B_F64) && e->args[0]->type == &ty_int) mark_lets(e->args[0]); /* see "conversions in a preflight" */
     if (!f) range_call(e);
     else if (OKLANG_OPTIMIZE && f->ret == &ty_int) e->lo = f->lo, e->hi = f->hi;
     return e->type = result;
@@ -2180,18 +2405,44 @@ static const Type *check_literal(Expr *e) {
     return e->type = r->type;
 }
 
-/* PLACE[index], for a read or a write. */
-static const Type *check_element(Expr *e) {
+/* The buffer before a "[". */
+static const Type *check_buffer(Expr *e) {
     const Type *t = check_place(e->a);
     const Token *name = &root(e)->name;
     if (!is_buffer(t))
-        fail(e->line, e->col, "'%.*s' is %s; only Bytes and Samples have elements", (int)name->len, name->s, t->name);
+        fail(e->line, e->col, "'%.*s' is %s; only Bytes and Samples have elements, and buffers such as F32[]", (int)name->len, name->s, t->name);
+    return t;
+}
+
+/* PLACE[index], for a read or a write. */
+static const Type *check_element(Expr *e) {
+    const Type *t = check_buffer(e);
     const Type *index = check_expr(e->b);
     if (index != &ty_int) fail(e->b->line, e->b->col, "an index must be Int but is %s", index->name);
     mark_lets(e->b);
     e->lo = t->elem->lo;
     e->hi = t->elem->hi;
+    e->safe = e->b->lo >= 0 && e->b->hi < t->size;
     return e->type = t->elem->value;
+}
+
+/* PLACE[from..to] */
+static const Type *check_slice(Expr *e) {
+    const Type *t = check_buffer(e);
+    for (int i = 0; i < 2; i++) {
+        Expr *end = i ? e->c : e->b;
+        const Type *got = check_expr(end);
+        if (got != &ty_int) fail(end->line, end->col, "the %s of a slice must be Int but is %s", i ? "end" : "start", got->name);
+    }
+    return e->type = t->size > 0 ? buffer_type(t->elem, t->writable, 0) : t;
+}
+
+static bool call_has_result(const Expr *e) { return (e->callee ? e->callee->ret : builtins[e->fn].result) != &ty_none; }
+
+static const char *call_name(const Expr *e, int *len) {
+    const char *name = e->callee ? e->callee->name.s : builtins[e->fn].name;
+    *len = e->callee ? (int)e->callee->name.len : (int)strlen(name);
+    return name;
 }
 
 /* The type of e; ty_open if only float literals decide it. */
@@ -2214,10 +2465,14 @@ static const Type *check_open(Expr *e) {
                  (int)e->name.len, e->name.s);
         return a;
     case E_INDEX: return check_element(e);
+    case E_SLICE: fail(e->line, e->col, "a slice can only be passed to a function, for a buffer");
     case E_CALL: case E_FN_CALL:
-        if (e->callee && !has_result(e->callee))
-            fail(e->line, e->col, "function '%.*s' has no result; its call is a statement: %.*s(...);", (int)e->callee->name.len,
-                 e->callee->name.s, (int)e->callee->name.len, e->callee->name.s);
+        if (!call_has_result(e)) {
+            int len;
+            const char *name = call_name(e, &len);
+            fail(e->line, e->col, "function '%.*s' has no result; its call is a statement: %.*s(...);", len, name, len, name);
+        }
+        if (e->kind == E_CALL && e->fn == B_BYTES) fail(e->line, e->col, "bytes(...) can only be passed to a function, for a U8[]");
         return check_call(e);
     case E_FIELD: return check_field(e);
     case E_RECORD: return check_literal(e);
@@ -2348,6 +2603,34 @@ static const Expr *check_const(Expr *e, bool literal) {
     return value;
 }
 
+/* The size of an array, as an Int constant. */
+static int64_t check_size(Expr *e) {
+    if (e->kind == E_VAR && !e->sym)
+        fail(e->line, e->col, "a size is an Int constant, and there is no constant '%.*s' above", (int)e->name.len, e->name.s);
+    const Type *t = check_expr(e);
+    if (t != &ty_int) fail(e->line, e->col, "a size must be Int but is %s", t->name);
+    return constant_value(e);
+}
+
+/* The C text of an element of a table of constants. With 'literal', it starts as a number does, and not with a name. */
+static const char *check_item(Expr *e, const Type *elem, bool literal) {
+    const Type *t = check_open(e), *want = elem->value;
+    if (!(is_float(t) && is_float(want)) && t != want)
+        fail(e->line, e->col, "an element of this table must be %s but is %s%s", want->name, t->name, convert_hint(want, t));
+    if (is_float(want)) {
+        if (e->kind != E_FLOAT || !literal) fail(e->line, e->col, "a float in a table is one literal, such as 0.5 or -1e-10");
+        return float_text(e, want);
+    }
+    const int64_t v = constant_value(e);
+    if (v < elem->lo || v > elem->hi) fail(e->line, e->col, "%" PRId64 " does not fit %s", v, elem->name);
+    Buf b = { 0 };
+    if (is_u64(elem)) add(&b, "UINT64_C(%" PRIu64 ")", (uint64_t)v);
+    else if (v == INT64_MIN) add(&b, "INT64_MIN");
+    else if (is_wide(elem)) add(&b, elem->lo == 0 ? "UINT32_C(%" PRId64 ")" : "INT64_C(%" PRId64 ")", v);
+    else add(&b, "%" PRId64, v);
+    return b.s;
+}
+
 typedef enum { FALLS, LEAVES, RETURNS } Flow; /* past its end; out of the loop or its pass; out of the function */
 static Flow min_flow(Flow a, Flow b) { return a < b ? a : b; }
 static Flow check_block(Stmt *s);
@@ -2367,10 +2650,13 @@ static void check_target(Expr *e) {
 
 static void check_assign(Stmt *s) {
     const bool element = s->target->kind == E_INDEX;
+    const Token *name = &root(s->target)->name;
     if (element) check_element(s->target);
     else check_target(s->target);
+    if (element && !s->target->a->type->writable)
+        fail(s->target->line, s->target->col, "'%.*s' is %s, which cannot be changed; the type of a buffer that can be is mut %s[]", (int)name->len, name->s,
+             s->target->a->type->name, s->target->a->type->elem->name);
     const Type *want = s->target->type, *t = check_as(s->e, want);
-    const Token *name = &root(s->target)->name;
     if (t != want)
         fail(s->e->line, s->e->col, "%s'%.*s' is %s, but this value is %s%s", element ? "an element of " : "", (int)name->len, name->s,
              want->name, t->name, convert_hint(want, t));
@@ -2395,14 +2681,14 @@ static void check_for(Stmt *s, const Type *start) {
 
 /* A call as a statement: of a function without a result, or of one with a result after "drop". */
 static void check_call_stmt(Expr *e, bool drop) {
-    const Fn *f = e->callee;
-    const char *name = f ? f->name.s : builtins[e->fn].name;
-    const int len = f ? (int)f->name.len : (int)strlen(name);
-    if (drop && f && !has_result(f))
+    int len;
+    const char *name = call_name(e, &len);
+    if (e->kind == E_CALL && e->fn == B_BYTES) check_open(e); /* says what is wrong */
+    if (drop && !call_has_result(e))
         fail(e->line, e->col, "function '%.*s' has no result to drop; write: %.*s(...);", len, name, len, name);
-    if (!drop && (!f || has_result(f)))
+    if (!drop && call_has_result(e))
         fail(e->line, e->col, "function '%.*s' returns %s, and such a call is not a statement; use its result, for example: "
-             "let result = %.*s(...); or write: drop %.*s(...);", len, name, (f ? f->ret : check_expr(e))->name, len, name, len, name);
+             "let result = %.*s(...); or write: drop %.*s(...);", len, name, (e->callee ? e->callee->ret : check_expr(e))->name, len, name, len, name);
     check_call(e);
     settle(e, NULL);
 }
@@ -2428,6 +2714,10 @@ static Flow check_block(Stmt *s) {
             continue;
         default:
             break;
+        }
+        if (!s->e && s->kind == S_VAR) { /* an array */
+            s->sym = define(&s->name, s->type, K_VAR);
+            continue;
         }
         if (!s->e) { /* return; */
             flow = RETURNS;
@@ -2543,6 +2833,18 @@ static const struct { const char *name, *text; } statuses[NSTATUSES] = {
     "    if (i < 0 || i >= n) return OK_INDEX;\n" \
     "    if (v < " lo " || v > " hi ") return OK_NARROW;\n" \
     "    p[i] = (" type ")v;\n" \
+    "    return OK_OK;\n" \
+    "}\n"
+#define GET_WIDE(suffix, type, value, item) \
+    "static int ok_get_" suffix "(const " type " *p, int64_t n, int64_t i, " value " *r) {\n" \
+    "    if (i < 0 || i >= n) return OK_INDEX;\n" \
+    "    *r = " item ";\n" \
+    "    return OK_OK;\n" \
+    "}\n"
+#define PUT_ANY(suffix, type, value, cast) /* every value fits */ \
+    "static int ok_put_" suffix "(" type " *p, int64_t n, int64_t i, " value " v) {\n" \
+    "    if (i < 0 || i >= n) return OK_INDEX;\n" \
+    "    p[i] = " cast "v;\n" \
     "    return OK_OK;\n" \
     "}\n"
 #define CHOOSE(name, type, compare) "static " type " ok_" name "(" type " a, " type " b) { return b " compare " a ? b : a; }\n"
@@ -2758,12 +3060,55 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
         "    memcpy(&r, &bits, sizeof r);\n"
         "    return r;\n"
         "}\n" },
+    [H_GET_I8] = { "get_i8", GET("i8", "int8_t") },
+    [H_GET_U16] = { "get_u16", GET("u16", "uint16_t") },
+    [H_GET_U32] = { "get_u32", GET("u32", "uint32_t") },
+    [H_GET_I32] = { "get_i32", GET("i32", "int32_t") },
+    [H_GET_U64] = { "get_u64", GET_WIDE("u64", "uint64_t", "int64_t", "ok_signed(p[i])") },
+    [H_GET_I64] = { "get_i64", GET("i64", "int64_t") },
+    [H_GET_F32] = { "get_f32", GET_WIDE("f32", "float", "float", "p[i]") },
+    [H_GET_F64] = { "get_f64", GET_WIDE("f64", "double", "double", "p[i]") },
+    [H_PUT_I8] = { "put_i8", PUT("i8", "int8_t", "INT8_MIN", "INT8_MAX") },
+    [H_PUT_U16] = { "put_u16", PUT("u16", "uint16_t", "0", "UINT16_MAX") },
+    [H_PUT_U32] = { "put_u32", PUT("u32", "uint32_t", "0", "UINT32_MAX") },
+    [H_PUT_I32] = { "put_i32", PUT("i32", "int32_t", "INT32_MIN", "INT32_MAX") },
+    [H_PUT_U64] = { "put_u64", PUT_ANY("u64", "uint64_t", "int64_t", "(uint64_t)") },
+    [H_PUT_I64] = { "put_i64", PUT_ANY("i64", "int64_t", "int64_t", "") },
+    [H_PUT_F32] = { "put_f32", PUT_ANY("f32", "float", "float", "") },
+    [H_PUT_F64] = { "put_f64", PUT_ANY("f64", "double", "double", "") },
+    [H_SLICE] = { "slice",
+        "/* Whether from..to is a part of a buffer with n elements. */\n"
+        "static int ok_slice(int64_t n, int64_t from, int64_t to) { return from < 0 || from > to || to > n ? OK_INDEX : OK_OK; }\n" },
+    [H_COPY] = { "copy",
+        "/* The buffers can overlap. A pointer to nothing can be NULL, so it is not used. */\n"
+        "static int ok_copy(void *to, int64_t n, const void *from, int64_t m, size_t size) {\n"
+        "    if (n != m) return OK_INDEX;\n"
+        "    if (n > 0) memmove(to, from, (size_t)n * size);\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_TEXT_LEN] = { "text_len",
+        "/* The number of elements before the first 0, which must be one of the n. */\n"
+        "static int ok_text_len(const uint8_t *p, int64_t n, int64_t *r) {\n"
+        "    const uint8_t *const end = n > 0 ? memchr(p, 0, (size_t)n) : NULL;\n"
+        "    if (!end) return OK_INDEX;\n"
+        "    *r = (int64_t)(end - p);\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_TEXT_IS] = { "text_is",
+        "static int ok_text_is(const uint8_t *p, int64_t n, const char *t, bool *r) {\n"
+        "    int64_t len = 0;\n"
+        "    const int e = ok_text_len(p, n, &len);\n"
+        "    if (e != OK_OK) return e;\n"
+        "    *r = strlen(t) == (size_t)len && memcmp(p, t, (size_t)len) == 0;\n"
+        "    return OK_OK;\n"
+        "}\n" },
 };
 
 typedef struct {
     bool helper[NHELPERS];
     bool status[NSTATUSES];
     bool floats, math;  /* F32 or F64; a function of <math.h> */
+    bool arrays;        /* an array that a function declares, or a table */
 } Used;
 static Used used;
 
@@ -2772,15 +3117,21 @@ static const char *use(Helper h) {
     used.helper[h] = true;
     if (h == H_MUL_RANGE) use(H_MUL);
     if (h == H_CLAMP) used.status[ST_CLAMP] = true;
-    if (h == H_SHL) use(H_SIGNED);
+    if (h == H_SHL || h == H_GET_U64) use(H_SIGNED);
+    if (h == H_TEXT_IS) use(H_TEXT_LEN);
     if (h == H_SHR) use(H_SHIFT_DOWN);
     if (h == H_SHL || h == H_SHR) used.status[ST_SHIFT] = true;
     if (h == H_TO_INT) used.status[ST_CONVERT] = true;
+    const bool put = h == H_PUT_U8 || h == H_PUT_I16 || (h >= H_PUT_I8 && h <= H_PUT_I32);
+    if (put) used.status[ST_NARROW] = true;
+    if (put || h == H_GET_U8 || h == H_GET_I16 || (h >= H_GET_I8 && h <= H_TEXT_IS)) used.status[ST_INDEX] = true;
     return helpers[h].name;
 }
 
 /* What a status means in this program. */
 static const char *status_text(int i) {
+    if (i == ST_INDEX && (used.helper[H_SLICE] || used.helper[H_COPY] || used.helper[H_TEXT_LEN]))
+        return "index or slice out of range, copy of another length, or a text without its 0";
     if (i == ST_NARROW && used.helper[H_F32_FROM_BITS]) return "value does not fit the buffer element, or is not the bits of an F32";
     return statuses[i].text;
 }
@@ -2807,6 +3158,14 @@ static void put_at(int in, const char *fmt, ...) {
     va_start(ap, fmt);
     vadd(&body, fmt, ap);
     va_end(ap);
+}
+
+/* Puts text between what is written already. */
+static void insert(size_t at, const char *s) {
+    const size_t len = strlen(s), rest = body.len - at;
+    put("%s", s);
+    memmove(body.s + at + len, body.s + at, rest);
+    memcpy(body.s + at, s, len);
 }
 
 static void put_text(const char *s, size_t len) {
@@ -2906,11 +3265,16 @@ static const char *variable(const Token *name) { return text("ok_v_%.*s", (int)n
 /* A name, or a field of a place. Reading an element is a checked operation: see gen_expr. */
 static const char *place(const Expr *e) {
     if (e->kind == E_FIELD) return text("%s.f_%.*s", place(e->a), (int)e->name.len, e->name.s);
-    return variable(&e->name);
+    if (e->sym->kind != K_TABLE) return variable(&e->name);
+    e->sym->used = used.arrays = true;
+    return e->sym->c;
 }
 
 /* The length of the buffer that is at a place. */
-static const char *length(const Expr *e) { return text("ok_n_%.*s", (int)e->name.len, e->name.s); }
+static const char *length(const Expr *e) {
+    if (e->type->size > 0) return int_constant(e->type->size);
+    return text("ok_n_%.*s", (int)e->name.len, e->name.s);
+}
 
 /* Values that always fit are computed in int32_t: C compilers vectorize that
  * far better than int64_t. */
@@ -2939,16 +3303,30 @@ static bool is_small(const Expr *e) { return e->lo >= INT32_MIN && e->hi <= INT3
  *
  * An outer loop takes the loops in it along if every index in the nest can be
  * computed. Otherwise the inner loops are tried on their own. An innermost loop
- * may keep the checks of some of its indexes. */
+ * may keep the checks of some of its indexes.
+ *
+ * ---- conversions in a preflight
+ *
+ * CPUs have vectors of int32_t that become float or double at once, but often none of int64_t. So where
+ * f32 or f64 has an Int that changes in the loop, the preflight also asks whether both ends of its range
+ * fit in int32_t, and the fast copy converts from that. + - * in the operand are computed in int32_t if
+ * both operands and the result fit, which is then exact. Whether that is so for all of them is another
+ * question, ok_w: there can be a fast copy that is narrow and one that is not, where these operations
+ * stay in int64_t and only the results are narrowed. What does not change in the loop is no
+ * matter of vectors: it is computed as ever. Nor are / % and << here: for them it is not enough that everything fits. */
 
 static struct {
     int id;             /* of the current or last preflight; what it proves is marked with it */
-    int flag;           /* number of its ok_f */
+    int flag;           /* number of its ok_f and ok_w */
     int proven, open;   /* indexes that it covers and does not cover */
+    int valid;          /* indexes that are valid anyway: those of arrays and tables */
+    int converted;      /* conversions from int32_t */
+    bool wide;          /* it computes ok_w */
     bool nested, files; /* the loop contains another loop, a file operation or a call of the host */
     Table assigned;     /* of Token: each name of a 'var' that the loop assigns */
 } pre = { .assigned = TABLE(Token) };
 static int fast;        /* writing the fast copy after this preflight */
+static bool narrow;     /* and the one for ok_w */
 static bool checked;    /* writing the copy with all checks: no more preflights */
 
 static Range no_range(void) { return (Range){ .ok = false }; }
@@ -3009,10 +3387,16 @@ static bool starts_below(const Expr *e, const Range *r, int min) {
     return r->fixed ? r->min < min : e->lo >= INT32_MIN && e->lo < min;
 }
 
+/* Whether an index with this range is certainly too large for the buffer, or most likely: an element of a
+ * U32[] can be larger than any buffer is long. In a v0.7 program this decided nothing, and must not now. */
+static bool ends_above(const Type *buffer, const Range *r) {
+    return r->fixed && typed_buffers && r->max >= (buffer->size > 0 ? buffer->size : INT32_MAX);
+}
+
 /* Tests that the index of the element e, with range i, is valid, and marks e if so.
  * That may not be possible, or not worth trying. */
 static void prove_index(Expr *e, const Range *i, int in) {
-    if (!i->ok || starts_below(e->b, i, 0)) {
+    if (!i->ok || starts_below(e->b, i, 0) || ends_above(e->a->type, i)) {
         pre.open++;
         return;
     }
@@ -3021,6 +3405,72 @@ static void prove_index(Expr *e, const Range *i, int in) {
     put_at(in, "ok_f%d &= ", pre.flag);
     if (!i->fixed && strcmp(i->lo, "INT64_C(0)") != 0) put("%s >= 0 && ", i->lo);
     put("%s < %s;\n", i->hi, length(e->a));
+}
+
+static Range preflight_expr(Expr *e, bool wanted, int in);
+
+/* Whether the value of e can be another one in the next pass. */
+static bool varies(const Expr *e) {
+    if (!e) return false;
+    if (e->kind == E_VAR) return e->sym->loop == pre.id || (e->sym->kind == K_VAR && find_name(&e->name) < pre.assigned.count);
+    if (e->kind == E_INDEX || e->kind == E_FN_CALL) return true;
+    for (int i = 0; i < e->nargs; i++)
+        if (varies(e->args[i])) return true;
+    return varies(e->a) || varies(e->b) || varies(e->c);
+}
+
+/* Whether all of the range can fit in int32_t. What is not known here is tested: see put_fits. */
+static bool may_fit(const Range *r) { return r->ok && !(r->fixed && (r->min < INT32_MIN || r->max > INT32_MAX)); }
+
+/* The flag f (ok_f) or w (ok_w) also says that the range fits in int32_t. */
+static void put_fits(char flag, const Range *r, int in) {
+    if (r->fixed) return;
+    if (flag == 'w') pre.wide = true;
+    put_at(in, "ok_%c%d &= ", flag, pre.flag);
+    if (strcmp(r->lo, "INT64_C(0)") != 0) put("%s >= INT32_MIN && ", r->lo);
+    put("%s <= INT32_MAX;\n", r->hi);
+}
+
+/* What the range of an operation e with these ranges of its operands is; marks e if it then cannot trap. */
+static Range operation_range(Expr *e, Helper h, const Range *a, const Range *b, int in) {
+    if (!a->ok || !b->ok || (a->fixed && b->fixed)) return static_range(e->lo, e->hi);
+    if ((h == H_DIV_RANGE || h == H_MOD_RANGE) && starts_below(e->b, b, 1)) return static_range(e->lo, e->hi);
+    e->proven = pre.id;
+    return combine(h, a, b, in);
+}
+
+/* The range of an Int that f32 or f64 converts, or of a part of it. Marks the operations that the narrow
+ * copy computes in int32_t. Their operands are tested here, and the result by who uses it: the operation
+ * above, which else takes the mark away, or the conversion. */
+static Range preflight_operand(Expr *e, int in) {
+    const bool minus = e->kind == E_NEG;
+    if (!varies(e) || !(minus || (e->kind == E_BIN && (e->op == T_PLUS || e->op == T_MINUS || e->op == T_STAR)))) return preflight_expr(e, true, in);
+    Expr *const x = minus ? NULL : e->a, *const y = minus ? e->a : e->b;
+    const Range a = x ? preflight_operand(x, in) : constants(0, 0), b = preflight_operand(y, in);
+    const Range r = operation_range(e, e->op == T_PLUS ? H_ADD_RANGE : e->op == T_STAR ? H_MUL_RANGE : H_SUB_RANGE, &a, &b, in);
+    if (!may_fit(&a) || !may_fit(&b) || !may_fit(&r) || !(e->safe || e->proven == pre.id)) {
+        if (x) x->narrow = 0;
+        y->narrow = 0;
+        return r;
+    }
+    put_fits('w', &a, in);
+    put_fits('w', &b, in);
+    e->narrow = pre.id;
+    return r;
+}
+
+/* f32(x) or f64(x) of an Int. */
+static void preflight_conversion(Expr *e, int in) {
+    Expr *x = e->args[0];
+    if (is_small(x)) {
+        preflight_expr(x, false, in);
+        return;
+    }
+    const Range r = varies(x) ? preflight_operand(x, in) : preflight_expr(x, true, in);
+    if (!may_fit(&r) || !varies(x)) return;
+    put_fits('f', &r, in);
+    e->proven = pre.id;
+    pre.converted++;
 }
 
 /* Covers the indexes in e. If wanted, also computes the range of e itself, and
@@ -3037,8 +3487,13 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         return wanted ? name_range(e) : no_range();
     case E_INDEX:
         a = preflight_expr(e->b, true, in);
-        prove_index(e, &a, in);
-        return constants(e->lo, e->hi);
+        if (e->safe) pre.valid++;
+        else prove_index(e, &a, in);
+        return e->type == &ty_int ? static_range(e->lo, e->hi) : no_range();
+    case E_SLICE: /* its check stays; next to the call that gets the slice it does not matter */
+        preflight_expr(e->b, false, in);
+        preflight_expr(e->c, false, in);
+        return no_range();
     case E_NOT: case E_FLIP:
         preflight_expr(e->a, false, in);
         return no_range();
@@ -3054,18 +3509,36 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         h = H_JOIN_RANGE;
         break;
     case E_CALL:
-        if (e->fn == B_LEN) return operand_range(length(e->args[0]));
+        if (e->fn == B_LEN && is_constant(e)) return constants(e->lo, e->hi);
+        if (e->fn == B_LEN && e->args[0]->kind == E_VAR) return operand_range(length(e->args[0]));
+        if (e->fn == B_LEN) {
+            preflight_expr(e->args[0], false, in);
+            return no_range();
+        }
         if (e->fn == B_READ_AT || e->fn == B_WRITE_AT || e->fn == B_SYNC) {
             pre.files = true;
             return no_range();
         }
-        if (e->fn >= B_NEW) { /* the same as for the bit operators below */
+        if ((e->fn == B_F32 || e->fn == B_F64) && e->args[0]->type == &ty_int) {
+            preflight_conversion(e, in);
+            return no_range();
+        }
+        if (e->fn == B_ABS && e->type == &ty_int) { /* max(x, 0 - x, 0) */
+            const Range zero = constants(0, 0);
+            a = preflight_expr(e->args[0], wanted, in);
+            if (!wanted || !a.ok || a.fixed) return wanted ? static_range(e->lo, e->hi) : no_range();
+            e->proven = pre.id;
+            b = combine(H_SUB_RANGE, &zero, &a, in);
+            a = combine(H_MAX_RANGE, &a, &b, in);
+            return combine(H_MAX_RANGE, &a, &zero, in);
+        }
+        if (e->fn >= B_NEW && !(e->fn == B_MAX && e->type == &ty_int)) { /* the same as for the bit operators below */
             for (int i = 0; i < e->nargs; i++) preflight_expr(e->args[i], false, in);
             return wanted ? static_range(e->lo, e->hi) : no_range();
         }
         a = preflight_expr(e->args[0], wanted, in);
         b = preflight_expr(e->args[1], wanted, in);
-        h = H_MIN_RANGE;
+        h = e->fn == B_MAX ? H_MAX_RANGE : H_MIN_RANGE;
         if (e->fn == B_MIN) { /* one upper limit is enough */
             if (!a.ok && e->args[0]->lo > INT64_MIN) a = constants(e->args[0]->lo, e->args[0]->hi);
             if (!b.ok && e->args[1]->lo > INT64_MIN) b = constants(e->args[1]->lo, e->args[1]->hi);
@@ -3102,10 +3575,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
           : e->op == T_SLASH ? H_DIV_RANGE : H_MOD_RANGE;
     }
     if (!wanted || e->type != &ty_int) return no_range();
-    if (!a.ok || !b.ok || (a.fixed && b.fixed)) return static_range(e->lo, e->hi);
-    if ((h == H_DIV_RANGE || h == H_MOD_RANGE) && starts_below(e->b, &b, 1)) return static_range(e->lo, e->hi);
-    e->proven = pre.id;
-    return combine(h, &a, &b, in);
+    return operation_range(e, h, &a, &b, in);
 }
 
 static void preflight_block(Stmt *s, int in);
@@ -3139,7 +3609,7 @@ static void preflight_block(Stmt *s, int in) {
             define_range(s->sym, preflight_expr(s->e, s->indexes && s->e->type == &ty_int, in));
             break;
         case S_VAR:
-            preflight_expr(s->e, false, in);
+            if (s->e) preflight_expr(s->e, false, in);
             define_range(s->sym, no_range());
             break;
         case S_ASSIGN:
@@ -3193,8 +3663,8 @@ typedef struct {
  * writes nothing and returns false. */
 static bool preflight(Stmt *s, const Loop *l, int in) {
     if (s->never || (uint64_t)s->hi - (uint64_t)s->lo < 8) return false; /* a few passes at most */
-    pre.proven = pre.open = pre.assigned.count = 0;
-    pre.nested = pre.files = false;
+    pre.proven = pre.open = pre.valid = pre.converted = pre.assigned.count = 0;
+    pre.nested = pre.files = pre.wide = false;
     if (!find_assigned(s->then_body)) return false;
     const size_t old_len = body.len;
     const int old_tmp = ntmp;
@@ -3204,6 +3674,7 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
     pre.id++;
     pre.flag = ntmp;
     put_at(in, "bool ok_f%d = %s < %s; /* whether no index in this loop can be out of range */\n", pre.flag, l->start, l->end);
+    const size_t declared = body.len;
     put_at(in, "if (ok_f%d) {\n", pre.flag);
     if (is_constant(s->e) && is_constant(s->e2) && (!s->e3 || is_constant(s->e3))) {
         index = constants(s->lo, s->hi);
@@ -3216,7 +3687,8 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
     define_range(s->sym, index);
     preflight_block(s->then_body, in + 1);
     put_at(in, "}\n");
-    if (pre.proven > 0 && !pre.files && !(pre.nested && pre.open > 0)) return true;
+    if (pre.wide) insert(declared, text("%*sbool ok_w%d = true; /* and whether all operands of f32 and f64 fit in int32_t */\n", 4 * in, "", pre.flag));
+    if ((pre.proven > 0 || (pre.valid > 0 && pre.converted > 0)) && !pre.files && !(pre.nested && pre.open > 0)) return true;
     body.len = old_len;
     ntmp = old_tmp;
     used = old_used;
@@ -3228,10 +3700,39 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
 
 static const char *gen_expr(const Expr *e, int in);
 
+/* ---- views
+ *
+ * What an argument for a buffer is in C: a pointer and a length in elements. The ends of a slice are
+ * computed and checked before the next argument, and the pointer comes after the check.
+ * An empty buffer can be NULL, and C has no NULL + 0; but then a valid slice of it starts at 0.
+ * Without 'pointer', for len, there is only the length. */
+typedef struct { const char *p, *n; } View;
+
+static View gen_view(const Expr *e, bool pointer, int in) {
+    if (e->kind == E_CALL) { /* bytes(t) */
+        const char *t = gen_expr(e->args[0], in), *n = new_temp();
+        put_at(in, "const int64_t %s = (int64_t)strlen(%s);\n", n, t);
+        return (View){ text("(const uint8_t *)%s", t), n };
+    }
+    if (e->kind != E_SLICE) return (View){ pointer ? place(e) : NULL, length(e) };
+    const char *from = gen_expr(e->b, in), *to = gen_expr(e->c, in), *p = pointer ? place(e->a) : NULL;
+    put_checked(in, "ok_%s(%s, %s, %s)", use(H_SLICE), length(e->a), from, to);
+    if (is_constant(e->b) && e->b->lo == 0) return (View){ p, to };
+    const char *start = new_temp(), *n = new_temp();
+    if (!pointer) start = NULL;
+    else if (e->b->lo > 0) put_at(in, "%sconst %s = %s + %s;\n", e->type->c, start, p, from);
+    else put_at(in, "%sconst %s = %s > 0 ? %s + %s : %s;\n", e->type->c, start, from, p, from, p);
+    put_at(in, "const int64_t %s = (int64_t)%s - %s;\n", n, to, from);
+    return (View){ start, n };
+}
+
 /* An argument as it stands in the C call. The type is that of the parameter. A record
  * is always in a C variable, and the callee only reads it. */
 static const char *gen_arg(const Expr *e, const Type *type, int in) {
-    if (is_buffer(type)) return text("%s, %s", place(e), length(e));
+    if (is_buffer(type)) {
+        const View v = gen_view(e, true, in);
+        return text("%s, %s", v.p, v.n);
+    }
     if (is_borrowed(type)) return place(e);
     const char *value = gen_expr(e, in);
     return is_record(type) ? text("&%s", value) : value;
@@ -3245,8 +3746,9 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
     const bool f32 = type == &ty_f32;
     const char *wide = f32 ? text("(double)%s", a) : a;
     switch (e->fn) {
-    case B_F32: case B_F64:
-        put_at(in, "const %s%s = %s%s;\n", e->type->c, t, e->type->cast, a);
+    case B_F32: case B_F64: /* a CPU can convert many int32_t at once, and one int64_t */
+        put_at(in, "const %s%s = %s%s%s;\n", e->type->c, t, e->type->cast,
+               type == &ty_int && (is_small(e->args[0]) || (fast && e->proven == fast)) ? "(int32_t)" : "", a);
         break;
     case B_TRUNC: case B_ROUND_EVEN:
         if (e->fn == B_ROUND_EVEN) wide = text("ok_%s(%s)", use(H_ROUND_EVEN), wide);
@@ -3280,8 +3782,47 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
     return t;
 }
 
+/* Stops if the value of e does not fit an element. C compilers warn about a comparison that an int32_t cannot
+ * fail, so only what can happen is tested; for a Bytes and a Samples, the C stays what it was. */
+static void put_narrow(const Type *elem, const Expr *e, const char *value, int in) {
+    if (is_float(e->type)) return;
+    const bool below = e->lo < elem->lo, above = e->hi > elem->hi;
+    if ((below && above) || ((below || above) && (elem == &ty_u8 || elem == &ty_i16)))
+        put_trap(ST_NARROW, in, "%s < %" PRId64 " || %s > %" PRId64, value, elem->lo, value, elem->hi);
+    else if (below) put_trap(ST_NARROW, in, "%s < %" PRId64, value, elem->lo);
+    else if (above) put_trap(ST_NARROW, in, "%s > %" PRId64, value, elem->hi);
+}
+
+/* copy and fill: both arguments, then what can stop, then the elements. */
+static void gen_move(const Expr *e, int in) {
+    const Type *elem = e->args[0]->type->elem;
+    const Expr *from = e->args[1];
+    const int size = (int)strlen(elem->c) - 1; /* without the space at the end */
+    const View to = gen_view(e->args[0], true, in);
+    if (e->fn == B_COPY) {
+        const View v = gen_view(from, true, in);
+        put_checked(in, "ok_%s(%s, %s, %s, %s, sizeof(%.*s))", use(H_COPY), to.p, to.n, v.p, v.n, size, elem->c);
+        return;
+    }
+    const char *value = gen_expr(from, in);
+    put_narrow(elem, from, value, in);
+    /* 0 and 0.0 have no bit that is set. The text of -0.0 starts with the sign. */
+    if (from->kind == E_FLOAT ? strncmp(from->s, "0x0p", 4) == 0 : from->kind == E_INT && from->ival == 0) {
+        if (e->args[0]->type->size == 0) put_at(in, "if (%s > 0) ", to.n); /* memset does not take NULL either */
+        else put_at(in, "%s", "");
+        put("memset(%s, 0, (size_t)%s * sizeof(%.*s));\n", to.p, to.n, size, elem->c);
+        return;
+    }
+    const int k = ++ntmp;
+    put_at(in, "for (int64_t ok_k%d = 0; ok_k%d < %s; ok_k%d++) %s[ok_k%d] = %s%s;\n", k, k, to.n, k, to.p, k, elem->cast, value);
+}
+
 static const char *gen_call(const Expr *e, int in) {
-    if (e->fn == B_LEN) return length(e->args[0]);
+    if (e->fn == B_LEN) return gen_view(e->args[0], false, in).n;
+    if (e->fn == B_COPY || e->fn == B_FILL) {
+        gen_move(e, in);
+        return NULL;
+    }
     const char *arg[MAX_ARGS];
     for (int i = 0; i < e->nargs; i++) arg[i] = gen_arg(e->args[i], parameter(e, i), in);
     if (is_float(e->type) || is_float(e->args[0]->type)) return gen_float_call(e, arg, in);
@@ -3300,7 +3841,7 @@ static const char *gen_call(const Expr *e, int in) {
             put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(e->fn == B_MIN ? H_MIN : H_MAX), arg[0], arg[1]);
         break;
     case B_ABS:
-        if (e->safe) { /* in int32_t if the result fits: then the operand does too */
+        if (e->safe || (fast && e->proven == fast)) { /* in int32_t if the result fits: then the operand does too */
             const char *type = is_small(e) ? "int32_t" : "int64_t";
             put_at(in, "const %s %s = %s < 0 ? -(%s)%s : (%s)%s;\n", type, t, arg[0], type, arg[0], type, arg[0]);
             break;
@@ -3315,6 +3856,14 @@ static const char *gen_call(const Expr *e, int in) {
         }
         put_at(in, "int64_t %s;\n", t);
         put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(H_CLAMP), arg[0], arg[1], arg[2], t);
+        break;
+    case B_TEXT_LEN:
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, &%s)", use(H_TEXT_LEN), arg[0], t);
+        break;
+    case B_TEXT_IS:
+        put_at(in, "bool %s;\n", t);
+        put_checked(in, "ok_%s(%s, %s, &%s)", use(H_TEXT_IS), arg[0], arg[1], t);
         break;
     case B_WRAP_ADD: case B_WRAP_MUL:
         put_at(in, "const int64_t %s = ok_%s((uint64_t)%s %s (uint64_t)%s);\n", t, use(H_SIGNED), arg[0], e->fn == B_WRAP_ADD ? "+" : "*", arg[1]);
@@ -3368,7 +3917,7 @@ static const char *gen_arith(const Expr *e, Tok op, const Expr *x, const char *a
         else put_at(in, "const %s%s = -%s;\n", e->type->c, t, b);
         return t;
     }
-    if (e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) {
+    if ((e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) || (narrow && e->narrow == fast)) {
         if (x) put_at(in, "const int32_t %s = (int32_t)%s %s (int32_t)%s;\n", t, a, tok_text[op], b);
         else put_at(in, "const int32_t %s = -(int32_t)%s;\n", t, b);
     } else if (e->safe || (fast && e->proven == fast && op != T_SLASH && op != T_PERCENT)) {
@@ -3406,6 +3955,9 @@ static const char *gen_bits(const Expr *e, const char *a, const char *b, int in)
     return t;
 }
 
+/* Whether nothing has to test the index of an element: here never, or not in this copy of a loop. */
+static bool is_valid_index(const Expr *e) { return e->safe || (fast && e->proven == fast); }
+
 /* An int64_t operand for an int32_t one. */
 static const char *widen(const char *operand, int in) {
     const char *t = new_temp();
@@ -3422,6 +3974,7 @@ static const char *widen(const char *operand, int in) {
  * assign. Int operands can be int32_t or int64_t. */
 static const char *gen_expr(const Expr *e, int in) {
     const char *a, *b, *t, *cast = "";
+    const Type *elem;
     if (is_float(e->type)) used.floats = true;
     switch (e->kind) {
     case E_FLOAT: return e->ival ? text("(%s)", e->s) : e->s;
@@ -3466,13 +4019,18 @@ static const char *gen_expr(const Expr *e, int in) {
     case E_INDEX:
         b = gen_expr(e->b, in);
         t = new_temp();
-        if (fast && e->proven == fast) {
-            put_at(in, "const int32_t %s = %s[%s];\n", t, place(e->a), b);
+        elem = e->a->type->elem;
+        a = place(e->a);
+        if (is_valid_index(e)) {
+            if (is_u64(elem)) put_at(in, "const int64_t %s = ok_%s(%s[%s]);\n", t, use(H_SIGNED), a, b);
+            else put_at(in, "const %s%s = %s[%s];\n", is_float(e->type) ? e->type->c : is_wide(elem) ? "int64_t " : "int32_t ", t, a, b);
             return t;
         }
-        put_at(in, "int64_t %s;\n", t);
-        put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(e->a->type->elem->get), place(e->a), length(e->a), b, t);
+        put_at(in, "%s%s;\n", e->type->c, t);
+        put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(elem->get), a, length(e->a), b, t);
         return t;
+    case E_SLICE: /* only an argument: see gen_view */
+        break;
     case E_BIN:
         break;
     }
@@ -3536,9 +4094,16 @@ static void gen_for(Stmt *s, int in) {
         gen_loop(s, &l, in);
         return;
     }
-    put_at(in, "if (ok_f%d) {\n", pre.flag);
+    if (pre.wide) put_at(in, "if (ok_f%d && ok_w%d) {\n", pre.flag, pre.flag);
+    else put_at(in, "if (ok_f%d) {\n", pre.flag);
     fast = pre.id;
+    narrow = true;
     gen_loop(s, &l, in + 1);
+    narrow = false;
+    if (pre.wide) {
+        put_at(in, "} else if (ok_f%d) {\n", pre.flag);
+        gen_loop(s, &l, in + 1);
+    }
     fast = 0;
     put_at(in, "} else {\n");
     checked = true;
@@ -3566,17 +4131,24 @@ static void gen_assign(const Stmt *s, int in) {
         return;
     }
     const Type *elem = to->a->type->elem;
-    if (!fast || to->proven != fast) {
+    if (!is_valid_index(to)) {
         put_checked(in, "ok_%s(%s, %s, %s, %s)", use(elem->put), place(to->a), length(to->a), index, value);
         return;
     }
-    if (s->e->lo < elem->lo || s->e->hi > elem->hi)
-        put_trap(ST_NARROW, in, "%s < %" PRId64 " || %s > %" PRId64, value, elem->lo, value, elem->hi);
+    put_narrow(elem, s->e, value, in);
     put_at(in, "%s[%s] = %s%s;\n", place(to->a), index, elem->cast, value);
 }
 
 static void gen_let(const Stmt *s, int in) {
-    const char *value = gen_expr(s->e, in), *name = variable(&s->name);
+    const char *name = variable(&s->name);
+    if (!s->e) { /* an array, all 0 each time */
+        used.arrays = true;
+        if (is_float(s->type->elem->value)) used.floats = true;
+        put_at(in, "%s%s[%" PRId64 "] = { 0 };\n", s->type->elem->c, name, s->type->size);
+        put_at(in, "(void)%s;\n", name);
+        return;
+    }
+    const char *value = gen_expr(s->e, in);
     if (s->kind == S_LET && s->e->type == &ty_int && is_small(s->e))
         put_at(in, "const int32_t %s = (int32_t)%s;\n", name, value);
     else
@@ -3603,7 +4175,7 @@ static void gen_block(Stmt *s, int in) {
             put_at(in, "continue;\n");
             break;
         case S_CALL:
-            gen_fn_call(s->e, in);
+            gen_expr(s->e, in);
             break;
         case S_DROP:
             value = gen_expr(s->e, in);
@@ -3705,9 +4277,11 @@ static void print_host(void) {
     puts("");
 }
 
-static bool has_float(const Table *members) {
-    for (int i = 0; i < members->count; i++)
-        if (is_float(member(members, i)->type)) return true;
+static bool has_float(const Table *members) { /* also as an element */
+    for (int i = 0; i < members->count; i++) {
+        const Type *t = member(members, i)->type;
+        if (is_float(is_buffer(t) ? t->elem->value : t)) return true;
+    }
     return false;
 }
 
@@ -3758,6 +4332,26 @@ static void print_float_guards(void) {
          "    || defined(__ROUNDING_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ != 0)\n"
          "#error \"OkLang needs exact floats: no -ffast-math, no part of it, and no -frounding-math\"\n#endif\n"
          "#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF /* other compilers need -ffp-contract=off */\n#endif\n");
+}
+
+/* The tables of constants that the functions use. */
+static void print_tables(void) {
+    for (int i = 0; i < consts.count; i++) {
+        const Const *k = const_at(i);
+        if (!k->table || !k->table->used) continue;
+        const Type *t = k->table->type;
+        printf("/* const %.*s: %s */\nstatic const %s%s[%" PRId64 "] = {", (int)k->name.len, k->name.s, t->name, t->elem->c, k->table->c, t->size);
+        for (int64_t n = 0; n < t->size; n++) printf("%s%s%s", n ? "," : "", n % 8 ? " " : "\n    ", k->items[n]);
+        puts("\n};\n");
+    }
+}
+
+static bool has_typed_buffer(const Fn *f) { /* a parameter that is not a Bytes or a Samples */
+    for (int i = 0; i < f->params.count; i++) {
+        const Type *t = member(&f->params, i)->type;
+        if (is_buffer(t) && t != &ty_bytes && t != &ty_samples) return true;
+    }
+    return false;
 }
 
 static void print_function(const Fn *f) {
@@ -3838,9 +4432,10 @@ static void emit_main(void) {
     puts("&result);\n"
          "    if (status != OK_OK) {\n"
          "        fprintf(stderr, \"runtime error: %s\\n\", status == OK_OVERFLOW ? \"Int overflow\"");
-    if (used.status[ST_NARROW] && used.helper[H_F32_FROM_BITS])
+    if (used.arrays && used.status[ST_INDEX]) printf("                : status == %s ? \"%s\"\n", statuses[ST_INDEX].name, status_text(ST_INDEX));
+    if (used.status[ST_NARROW] && (used.helper[H_F32_FROM_BITS] || used.arrays))
         printf("                : status == %s ? \"%s\"\n", statuses[ST_NARROW].name, status_text(ST_NARROW));
-    for (int i = ST_STEP; i < NSTATUSES; i++) /* those before it need a buffer, which this function does not have */
+    for (int i = ST_STEP; i < NSTATUSES; i++) /* those before it need a file, or a buffer: this function has none from outside */
         if (used.status[i]) printf("                : status == %s ? \"%s\"\n", statuses[i].name, statuses[i].text);
     puts("                : \"division by zero\");\n"
          "        return 3;\n"
@@ -3917,6 +4512,7 @@ static void emit_file(void) {
         if (used.helper[h]) print_helper((Helper)h);
     print_records();
     print_host();
+    print_tables();
     puts(fns.count == 1 ? "/* The function itself. Returns OK_OK and stores the result in *ok_out, or"
                         : "/* The functions. Each returns OK_OK and stores the result in *ok_out, or");
     printf("%s%s */\n", more ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
@@ -3929,6 +4525,8 @@ static void emit_file(void) {
     }
     if (has_host())
         puts("\n/* No command-line wrapper: only native code can define the host functions. */");
+    else if (has_typed_buffer(fn))
+        puts("\n/* No command-line wrapper: only native code can pass buffers. */");
     else if (has_borrowed(fn))
         puts("\n/* No command-line wrapper: only native code can pass Bytes, Samples and File. */");
     else if (has_record(fn))
