@@ -11,34 +11,45 @@ ok-opt: src/ok.c
 	$(CC) $(CFLAGS) -DOKLANG_OPTIMIZE -o $@.new src/ok.c
 	mv -f $@.new $@
 
-test: ok
-	sh tests/run.sh
-	OK_MODE=-v1 sh tests/run.sh
+# The whole suite runs for both compilers.
+test: ok ok-opt
+	CC="$(CC)" sh tests/run.sh
+	CC="$(CC)" OK_MODE=-v1 sh tests/run.sh
+	CC="$(CC)" OK=./ok-opt OK_TEST_DIR=build/test-opt sh tests/run.sh
+	CC="$(CC)" OK=./ok-opt OK_TEST_DIR=build/test-opt OK_MODE=-v1 sh tests/run.sh
 	@if python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2> /dev/null; then \
 		echo python3 tests/records/run.py; CC="$(CC)" python3 tests/records/run.py && \
 		echo python3 tests/v7/run.py && CC="$(CC)" python3 tests/v7/run.py; \
 	else echo "note: no python3; skipping tests/records/run.py and tests/v7/run.py"; fi
 
-# Compares the C of every v0.5 program here, and of random ones, with that of the v0.5 compiler. Needs python3.
-test-v5: build/ok-v6.c
-	patch -s -o build/ok-v5.c build/ok-v6.c tests/records/ok-v6-to-v5.patch
-	python3 tests/records/run.py --old build/ok-v5.c
+# The comparisons with older compilers. Their sources come from the stored one of v0.7, tests/v8/ok-v7.c, and
+# never from src/ok.c. They need python3 and patch, and fail without them.
 
-# The same for v0.6 programs and the v0.6 compiler.
+# Every byte that both compilers give for every v0.2-v0.7 program here, for random ones and for invalid ones is
+# that of v0.7. The compilers also run with AddressSanitizer and UBSan.
+test-v7: ok ok-opt
+	CC="$(CC)" python3 tests/v8/compare.py --seed $(SEED)
+
+# The C of every v0.6 program here, and of random ones, is that of the v0.6 compiler.
 test-v6: build/ok-v6.c
-	python3 tests/records/run.py --old build/ok-v6.c
+	CC="$(CC)" python3 tests/records/run.py --old build/ok-v6.c
 
-build/ok-v6.c: src/ok.c tests/v7/ok-v7-to-v6.patch
+# The same for v0.5 programs and the v0.5 compiler.
+test-v5: build/ok-v5.c
+	CC="$(CC)" python3 tests/records/run.py --old build/ok-v5.c
+
+build/ok-v6.c build/ok-v5.c: tests/v8/old.py tests/v8/ok-v7.c tests/v7/ok-v7-to-v6.patch tests/records/ok-v6-to-v5.patch
 	mkdir -p build
-	patch -s -o $@ src/ok.c tests/v7/ok-v7-to-v6.patch
+	python3 tests/v8/old.py $@
 
 # More random programs than `make test` runs; another SEED gives other programs. Needs python3.
 SEED ?= 1
-fuzz: ok
-	python3 tests/fuzz.py --programs 300 --cases 100 --seed $(SEED)
+fuzz: ok ok-opt
+	CC="$(CC)" python3 tests/fuzz.py --programs 300 --cases 100 --seed $(SEED)
+	CC="$(CC)" python3 tests/fuzz.py --programs 300 --cases 100 --seed $(SEED) --ok ./ok-opt --dir build/fuzz-opt
 	CC="$(CC)" python3 tests/v7/run.py --rounds 300 --seed $(SEED)
 
 clean:
 	rm -rf ok ok.new ok-opt ok-opt.new build
 
-.PHONY: test test-v5 test-v6 fuzz clean
+.PHONY: test test-v5 test-v6 test-v7 fuzz clean

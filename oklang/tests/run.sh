@@ -4,17 +4,18 @@
 #   sh tests/run.sh               default commands (check, emit): v0.7
 #   OK_MODE=-v1 sh tests/run.sh   same suite through check-v1 / emit-v1: v0.1
 #
+# OK is the compiler, ./ok if unset; the suite is the same for ./ok-opt.
 # Every case counts as one pass or one failure; the script exits non-zero if
-# anything failed. Work files go to build/test$OK_MODE. The tests of records and
-# `ok header` are in tests/records/run.py, those of modules, host functions and
-# 'while' in tests/v7/run.py.
+# anything failed. Work files go to $OK_TEST_DIR$OK_MODE (build/test if unset). The
+# tests of records and `ok header` are in tests/records/run.py, those of modules,
+# host functions and 'while' in tests/v7/run.py.
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 V=${OK_MODE:-}
-OK=./ok
-T=build/test$V
+OK=${OK:-./ok}
+T=${OK_TEST_DIR:-build/test}$V
 CC=${CC:-cc}
 STRICT="-std=c11 -Wall -Wextra -Werror -pedantic"
 MAX=9223372036854775807
