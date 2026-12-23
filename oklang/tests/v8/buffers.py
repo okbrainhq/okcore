@@ -236,6 +236,9 @@ int main(void) {
          "for n in range(3):\n  s = fit(a + fit(n * k))\n  for i in span(s, b): d[i & 15] = f32(i); e[fit(n + i) & 15] = i"),
         ("for a in 0..3 { for i in from..to - a * k { if i - from == 5 { break; } d[i & 15] = f32(i + a); e[i & 15] = i; } }",
          "for n in range(3):\n  for i in span(a, fit(b - fit(n * k))): d[i & 15] = f32(fit(i + n)); e[i & 15] = i"),
+        # The same in one fast copy, which has both loops
+        ("for a in k..k + 3 { for i in from + a..to { if i - (from + a) == 5 { break; } d[i & 15] = f32(i); e[a & 15] = i; } }",
+         "for n in span(k, fit(k + 3)):\n  for i in span(fit(a + n), b): d[i & 15] = f32(i); e[n & 15] = i"),
         ("for i in from..to { if i - from == 5 { break; } if i < 2147483645 { d[i & 15] = f32(i + 1); } else if i < 3000000000 { e[i & 15] = i; } }",
          "for i in span(a, b):\n  if i < 2147483645: d[i & 15] = f32(i + 1)\n  elif i < 3000000000: e[i & 15] = i"),
         ("for i in from..to step 3 { if i - from == 15 { break; } d[i & 15] = f32(k + i); }", "for i in span(a, b, 3): d[i & 15] = f32(fit(k + i))"),
@@ -266,7 +269,7 @@ int main(void) {
         (self.tmp / "rows.bin").write_bytes(b"".join(rows))
         text = self.generate(self.program({"rows": source})).read_text()
         loops = len(re.findall(r"int32_t ok_i\d+ = ", text))
-        check(loops == 8, f"{loops} loops count in int32_t")
+        check(loops == 9, f"{loops} loops count in int32_t")
         (self.tmp / "rows.c").write_text(COUNTED.replace("@CASES@", " ".join(f"case {n}: status = ok_fn_f{n}(d, 16, e, 16, r.from, r.to, r.k); break;\n" for n in range(len(self.COUNTERS)))))
         ran = self.in_all_copies(text, len(rows), "counters", 1000)
         print(f"{self.name()}: {len(self.COUNTERS)} loops from and to the ends of 32 and 64 bits, {len(rows)} calls, {traps} with a runtime error, {beyond} with an end of 2^31; {ran[1]} narrow, {ran[2]} wide")
@@ -289,6 +292,10 @@ int main(void) {
         # Constants on both sides and of both signs; what is not a group
         ("for i in 0..n { w[i] = c[1 + i] * 100 + c[(3 + i) - 1] * 10 + c[i - (-1) - 1]; }", 3, lambda b, c, x, w, n, k: [w.put(i, c.get(i + 1) * 100 + c.get(i + 2) * 10 + c.get(i)) for i in range(n)]),
         ("for i in 0..n { w[i] = c[i] + b[i + 1] + c[k + i] + c[i] + w[3]; }", 0, lambda b, c, x, w, n, k: [w.put(i, 2 * c.get(i) + b.get(i + 1) + c.get(fit(k + i)) + w.get(3)) for i in range(n)]),
+        # a number minus something is no such index; other names, numbers and operators; an element before the first one that is only tested when it comes
+        ("for i in 0..n { b[7 - i] = b[6 - i]; }", 0, lambda b, c, x, w, n, k: [b.put(7 - i, b.get(6 - i)) for i in range(n)]), ("for i in 2..n { b[i - 2] = b[k] ^ 1; }", 0, lambda b, c, x, w, n, k: [b.put(i - 2, b.get(k) ^ 1) for i in range(2, n)]),
+        ("for i in 1..n { b[i * 4 - 4] = b[i * 2] ^ b[i / 4]; }", 0, lambda b, c, x, w, n, k: [b.put(i * 4 - 4, b.get(i * 2) ^ b.get(i // 4)) for i in range(1, n)]), ("for i in 0..n { b[i + 3] = 5; if i > 0 { b[i - 1] = 1; } b[i] = b[i + 1]; }", 3,
+         lambda b, c, x, w, n, k: [(b.put(i + 3, 5), b.put(i - 1, 1) if i > 0 else 0, b.put(i, b.get(i + 1))) for i in range(n)]),
         # In branches, in a nest, and next to an index that is only tested when it comes
         ("for i in 0..n { if i % 3 == k { b[i + 1] = 1; } else if i % 3 == 1 { b[i + 2] = b[i + 1]; } }", 3, lambda b, c, x, w, n, k: [b.put(i + 1, 1) if i % 3 == k else b.put(i + 2, b.get(i + 1)) if i % 3 == 1 else 0 for i in range(n)]),
         ("for i in 0..n { for j in min(i, 2)..4 { b[i * 4 + j + 1] = c[i * 4 + j]; b[i * 4 + j] = j; } }", 2, lambda b, c, x, w, n, k: [(b.put(i * 4 + j + 1, c.get(i * 4 + j)), b.put(i * 4 + j, j)) for i in range(n) for j in range(min(i, 2), 4)]),
@@ -337,6 +344,14 @@ int main(void) {
         ("var v = a; for p in 0..3 { for i in 0..c { for j in i..c { d[(i * b + v) + j] = p; } } v = wrap_add(v, k); }", 1, "v = a\nfor p in range(3):\n  for i in loop(0, c):\n    for j in loop(i, c): put(fit(fit(fit(i * b) + v) + j), p)\n  v = wrap(v + k)"),
         ("var v = a; var w = b; for p in 0..3 { for i in 0..c { d[i + v] = d[w + i]; } v = wrap_add(v, k); w = wrap_add(w, 1); }", 2,
          "v, w = a, b\nfor p in range(3):\n  for i in loop(0, c): at = fit(i + v); put(at, get(fit(w + i)))\n  v = wrap(v + k)\n  w = wrap(w + 1)"),
+        ("var v = a; for p in 0..3 { for i in b..c { d[(v + k) + i] = p; } v = wrap_add(v, 1); }", 1, "v = a\nfor p in range(3):\n  for i in loop(b, c): put(fit(fit(v + k) + i), p)\n  v = wrap(v + 1)"),
+        ("var v = a; for p in 0..3 { for i in 0..c { for j in 0..b { d[(v + i) + j] = p; } } v = wrap_add(v, k); }", 1, "v = a\nfor p in range(3):\n  for i in loop(0, min(c, 30) if b <= 0 else c):\n    for j in loop(0, b): put(fit(fit(v + i) + j), p)\n  v = wrap(v + k)"),
+        ("var v = a; for p in 0..3 { let w = v; for i in 0..2 { for j in w..c { d[j + (i + 1) - 1] = p; } } for i in 0..k { for j in w..c { d[j] = 1; } for j in b..w { d[j] = 2; } } v = wrap_add(v, 1); }", 1,
+         "v = a\nfor p in range(3):\n  for i in range(2):\n    for j in loop(v, c): put(fit(fit(j + i + 1) - 1), p)\n  for i in loop(0, k):\n    for j in loop(v, c): put(j, 1)\n    for j in loop(b, v): put(j, 2)\n  v = wrap(v + 1)"),
+        # a sum that overflows on the way to an index that would be valid
+        ("var v = a; for p in 0..3 { for i in b..c { let t = v + i; let u = v + k; d[t] = p; d[(u - k) + i] = 1; } v = wrap_add(v, 1); }", 1,
+         "v = a\nfor p in range(3):\n  for i in loop(b, c): t = fit(v + i); u = fit(v + k); put(t, p); put(fit(fit(u - k) + i), 1)\n  v = wrap(v + 1)"),
+        ("var v = a; for p in 0..3 { for i in 0..c { d[v * b + i] = p; d[max(v, 0) + i] = 1; } v = wrap_add(v, k); }", 0, "v = a\nfor p in range(3):\n  for i in loop(0, c): put(fit(fit(v * b) + i), p); put(fit(max(v, 0) + i), 1)\n  v = wrap(v + k)"),
         # what is not one name plus a range: 0 - v, 2 * v, v + w
         ("var v = a; for p in 0..3 { let w = min(v, b); for i in 0..c { d[(b - v) + i] = p; d[v + w + i] = i & 3; } v = wrap_add(v, k); }", 0,
          "v = a\nfor p in range(3):\n  w = min(v, b)\n  for i in loop(0, c): put(fit(fit(b - v) + i), p); put(fit(fit(v + w) + i), i & 3)\n  v = wrap(v + k)"),
@@ -365,7 +380,9 @@ int main(void) {
             for a in numbers:
                 for b in numbers:
                     for c in 0, 1, 4, 24, 25, -1, MAX, MIN, MIN + 5:
-                        for k in 0, 1, -3, MAX, MIN:
+                        for k in 0, 1, -3, 2**62, MAX, MIN:
+                            if (c == MAX and b <= 0 and "for j in 0..b" in about) or (k > 1 and "0..k" in about):
+                                continue  # it does nothing, too often
                             d, x, status = bytearray(range(24)), [7.0] * 16, 0
                             view = View(d, 0, 24, "U8")
 
@@ -418,19 +435,73 @@ int main(void) {
                   "clamp(X, 0, 63)": between(0, 63), "clamp(X, -1, 7)": between(-1, 7), "clamp(X, 60, 64)": between(60, 64)}
         functions = [(f"{left.replace('X', 'a')} {op} {right.replace('X', 'b')}", bits(op, f, g)) for left, f in values.items() for op in ("&", "|", "^", "<<", ">>") for right, g in (counts if op in ("<<", ">>") else values).items()
                      if op in ("<<", ">>") or list(values).index(left) <= list(values).index(right) or left == "((X & 255) << 24)"]
+        functions += [  # A lower end above 0 decides about a division.
+            ("1000 / (clamp(a, 16, 300) >> clamp(b, 0, 7))", lambda a, b: arith("/", 1000, max(16, min(a, 300)) >> max(0, min(b, 7)))), ("1000 / (clamp(a, 0, 3) << clamp(b, 1, 3))", lambda a, b: arith("/", 1000, max(0, min(a, 3)) << max(1, min(b, 3)))),
+            ("1000 % (clamp(a, 1, 9) & clamp(b, 1, 9))", lambda a, b: arith("%", 1000, max(1, min(a, 9)) & max(1, min(b, 9)))), ("1000 / (clamp(a, 1, 9) ^ clamp(b, 1, 9))", lambda a, b: arith("/", 1000, max(1, min(a, 9)) ^ max(1, min(b, 9))))]
+        small = between(-2**31, 2**31 - 1)
+        for shift, count in ("1", lambda v: 1), ("8", lambda v: 8), ("24", lambda v: 24), ("31", lambda v: 31), ("clamp(b, 1, 9)", between(1, 9)), ("clamp(b, 1, 32)", between(1, 32)), ("clamp(b, 0, 8)", between(0, 8)):
+            for mask in 0, 1, 255, 511, 2**23 - 1, 2**24 - 1, 2**25 - 1, 2**31 - 1, 2**32 - 1, 2**33 - 1:  # with a bit of the sign, or without
+                functions.append((f"(clamp(a, -2147483648, 2147483647) >> {shift}) & {mask}", lambda a, b, count=count, mask=mask: small(a) >> count(b) & mask))
         rows = [[v8.result(rule, a, b) for a in v8.EDGES for b in v8.EDGES] for _, rule in functions]
         # The result is stored, converted, and part of a sum: these are what the range decides about.
         form = "fn g{i}(d: mut I64[], x: mut F64[], n: Int, a: Int, b: Int) {{ for i in 0..n {{ let r = {text}; d[i] = r; x[i] = f64(r); d[i + 1] = if r < 9223372036854775807 then r + 1 else r; }} }}\n" \
                "fn op{i}(a: Int, b: Int) -> Int {{ var d: I64[2]; var x: F64[1]; g{i}(d, x, 1, a, b); return if x[0] == f64(d[0]) and (d[1] - 1 == d[0] or d[0] == 9223372036854775807) then d[0] else 12345; }}\n"
-        small = 0
+        fit32 = 0
         for i in range(0, len(functions), 120):
             text = self.operator_file(functions[i:i + 120], rows[i:i + 120], form)
-            small += len(re.findall(r"const int32_t ok_v_r = ", text))
-        check(small == 191, f"{small} results are known to fit in int32_t")
-        print(f"{self.name()}: {len(functions)} loops with a bit operator, {small} known to fit in int32_t, {len(functions) * len(v8.EDGES) ** 2} calls")
+            fit32 += len(re.findall(r"const int32_t ok_v_r = ", text))
+        check(fit32 == 305, f"{fit32} results are known to fit in int32_t")
+        print(f"{self.name()}: {len(functions)} loops with a bit operator, {fit32} known to fit in int32_t, {len(functions) * len(v8.EDGES) ** 2} calls")
 
     def name(self):
         return next(n for n in BUILDS if self.ok == self.tmp / n)
+
+    def range_ends(self):
+        """No range is too small, not even by one: a result plus a number that takes its true end just out of 32 bits must not be computed in them."""
+        operands = [(-9, -2), (-9, 5), (0, 3), (3, 9), (1, 1), (-3, 0), (16, 40)]
+        counts = [(0, 3), (2, 3), (0, 0), (1, 4)]
+        rules = {"&": lambda a, b: a & b, "|": lambda a, b: a | b, "^": lambda a, b: a ^ b, "<<": lambda a, b: a << b, ">>": lambda a, b: a >> b, "if": lambda a, b: a if a & 1 else b, "min": min, "max": max}
+        source, rows, n = "", [], 0
+        for op, rule in rules.items():
+            for a in operands:
+                for b in counts if op in ("<<", ">>") else operands:
+                    x, y = (f"clamp({name}, {lo}, {hi})" for name, (lo, hi) in (("a", a), ("b", b)))
+                    text = f"{op}({x}, {y})" if op in ("min", "max") else f"if a & 1 == 1 then {x} else {y}" if op == "if" else f"{x} {op} {y}"
+                    text = text.replace("a & 1 == 1", "(a & 1) == 1")
+                    values = {(i, j): rule(i, j) for i in range(a[0], a[1] + 1) for j in range(b[0], b[1] + 1)}
+                    for more in 2**31 - max(values.values()), -2**31 - 1 - min(values.values()):
+                        source += f"fn g{n}(d: mut F64[], n: Int, a: Int, b: Int) {{ for i in 0..n {{ let u = {text}; let r = u + {more}; d[i] = f64(r); }} }}\n".replace("+ -", "- ")
+                        rows += [struct.pack("<4q", n, i, j, v + more) for (i, j), v in values.items()]
+                        n += 1
+        wrong = []
+        for part in range(0, n, 200):
+            some = [line for line in source.splitlines() if part <= int(re.match(r"fn g(\d+)", line)[1]) < part + 200]
+            self.generate(self.program({"ends": "\n".join(some)}))
+            (self.tmp / "ends.bin").write_bytes(b"".join(r for r in rows if part <= struct.unpack_from("<q", r)[0] < part + 200))
+            cases = "".join(f"case {i}: ok_fn_g{i}(&d, 1, 1, r[1], r[2]); break;\n" for i in range(part, min(n, part + 200)))
+            (self.tmp / "ends.c").write_text(f'''#include "ends.h"
+#include <stdio.h>
+int main(int argc, char **argv) {{
+    FILE *in = argc == 2 ? fopen(argv[1], "rb") : NULL;
+    int64_t r[4];
+    if (!in) return 2;
+    while (fread(r, sizeof r, 1, in) == 1) {{
+        double d = 0;
+        switch (r[0]) {{
+        {cases}}}
+        if (d != (double)r[3]) printf("%d ", (int)r[0]);
+    }}
+    return 0;
+}}
+''')
+            for mode in self.modes[:2]:
+                build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "ends", self.tmp / "ends.c", self.compile_module("ends", mode))
+                r = run(self.tmp / "ends", self.tmp / "ends.bin")
+                check(r.returncode == 0 and not r.stderr, f"ends of ranges {mode}: {r.returncode} {r.stderr[:1000]}")
+                wrong += r.stdout.split()
+        lines = source.splitlines()
+        check(not wrong, "a range is too small: " + "; ".join(lines[int(i)] for i in sorted(set(wrong), key=int)[:9]))
+        print(f"{self.name()}: {n} sums at the ends of a range, {len(rows)} calls")
 
     # ---------------------------------------------------------------- C
 
@@ -485,6 +556,8 @@ int main(void) {
         check(not re.search(pointer, text[text.index("} else {"):]), f"pointers in the checked copy\n{text}")
         text = self.emitted("fn f(b: U8[], x: Int) -> F32 { let u = b[x] | (b[x + 1] << 8); return f32((u ^ 0x8000) - 0x8000); }")
         check("(int32_t)" not in text[text.rindex("(void)ok_v_x;"):] and "ok_v_b +" not in text, f"closer ranges outside a loop\n{text}")
+        text = self.emitted("fn f(b: mut U8[], x: I32[]) { let v = x[0]; b[0] = (v >> 8) & 255; }")
+        check("ok_shift_down(ok_v_v, INT64_C(8))" in text, f"a shift under a mask outside a loop\n{text}")
         text = self.emitted("fn f(b: Bytes, n: Int) { for i in 0..n { b[i + 1] = b[i]; } }")
         check("ok_v_b[ok_v_i]" in text and "ok_v_b +" not in text, f"neighbours in a v0.7 program\n{text}")
 
@@ -554,6 +627,9 @@ int main(void) {
         ("for i in 0..n { d[i] = 1; d[q[i] + k] = 2; }", 5, True), ("for i in 0..n { d[i] = 1; d[u[i]] = 2; }", 0, True), ("var w: I32[9]; for i in 0..n { d[i] = 1; w[b[i]] = 2; }", 0, True), ("var w: I32[256]; for i in 0..n { d[i] = 1; w[b[i]] = 2; }", 0, True),
         ("var h: F32[64]; for i in 0..64 { h[i] = f32(k + i); }", 7, True), ("var h: F32[64]; for i in 0..64 { h[i] = f32(k + i); }", 2**40, False), ("var h: I32[64]; for i in 0..n { h[i] = s[i]; } copy(d, h);", 0, True),
         ("for i in 0..n { for j in 0..n { d[(i + j) / 2] = s[j]; } }", 0, True), ("for i in 0..n { let a = i / 2; let c = k + a; x[a] = f32(c); }", 2**31 - 32, True), ("for i in 0..n { let a = i / 2; let c = k + a; x[a] = f32(c); }", 2**31 - 31, False),
+        # a loop without a fast copy around one that has: the limits of v are exact
+        *((f"var v = {a}; for z in 0..2 {{ for i in 0..n {{ {b} }} v = {a}; }}", k, fast) for a, b, k, fast in [
+            ("k", "d[v + i] = 1;", 0, True), ("k", "d[v + i] = 1;", 1, False), ("k", "d[v + i] = 1;", -1, False), ("k + 5", "d[(v - k) + i - 5] = s[i];", 7, True), ("k", "d[(v + i) / 2] = 1;", 64, True), ("k", "d[(v + i) / 2] = 1;", 65, False)]),
         # bits: their ranges are known, and a loop that only fills an array has something to gain from that
         ("for i in 0..n / 2 { let v = b[2 * i] | (b[2 * i + 1] << 8); x[i] = f32((v ^ 0x8000) - 0x8000); }", 0, True), ("for i in 0..n { x[i] = f32((b[i] << 24) | b[k]); }", 63, True), ("for i in 0..n { x[i] = f32((b[i] << 24) | b[k]); }", 64, False),
         ("for i in 0..n { d[(b[i] >> 3) | 32] = 1; }", 0, True), ("for i in 0..n { d[(b[i] >> 1) | 32] = 1; }", 0, False), ("var h: F32[64]; for i in 0..64 { h[i] = f32((i << 20) ^ (i * 5)); }", 0, True),
@@ -561,13 +637,13 @@ int main(void) {
 
     def fast_copies(self):
         """Which copy of a loop runs. The one with all checks gives 77 here."""
-        source = "".join(f"fn f{i}(d: mut I32[], s: I32[], x: mut F32[], q: I64[], u: U32[], b: U8[], k: Int, n: Int) {{ {text} }}\n" for i, (text, _, _) in enumerate(self.FAST))
+        source = "".join(f"fn loop{i}(d: mut I32[], s: I32[], x: mut F32[], q: I64[], u: U32[], b: U8[], k: Int, n: Int) {{ {text} }}\n" for i, (text, _, _) in enumerate(self.FAST))
         path = self.generate(self.program({"fast": source}))
         text, n = re.subn(r"^( *)\} else \{\n(?= *for \()", r"\g<0>\1    if (n77) return 77;\n", path.read_text(), flags=re.M)
         path.write_text("extern int n77;\n" + text)
         check(n == len(self.FAST), f"{n} loops with an additional copy")
         (self.tmp / "which.c").write_text('#include "fast.h"\n#include <stdio.h>\nint n77 = 1;\nint main(void) {\n    static int32_t d[64], s[64];\n    static float x[64];\n    static const int64_t q[64];\n    static const uint32_t u[64];\n    static const uint8_t b[64];\n    int bad = 0, r;\n'
-                                          + "".join(f"    if ((r = ok_fn_f{i}(d, 64, s, 64, x, 64, q, 64, u, 64, b, 64, {v8.c_int(k)}, 64)) != {0 if fast else 77}) {{ printf(\"%d: %d\\n\", {i}, r); bad = 1; }}\n" for i, (_, k, fast) in enumerate(self.FAST)) + "    return bad;\n}\n")
+                                          + "".join(f"    if ((r = ok_fn_loop{i}(d, 64, s, 64, x, 64, q, 64, u, 64, b, 64, {v8.c_int(k)}, 64)) != {0 if fast else 77}) {{ printf(\"%d: %d\\n\", {i}, r); bad = 1; }}\n" for i, (_, k, fast) in enumerate(self.FAST)) + "    return bad;\n}\n")
         build(*C_FLAGS, *self.modes[0], "-I", self.tmp, "-o", self.tmp / "which", self.tmp / "which.c", self.compile_module("fast", self.modes[0]))
         r = run(self.tmp / "which")
         check(r.returncode == 0 and not r.stderr, "which copy runs: " + "; ".join(f"{self.FAST[int(i)]} gives {status}" for i, status in re.findall(r"^(\d+): (\d+)$", r.stdout, re.M)) + r.stderr[:1000])
@@ -787,7 +863,7 @@ def main():
         tests = Tests(pathlib.Path(tmp), options)
         for name in BUILDS:
             tests.use(name)
-            for step in [tests.time] if options.time else [tests.errors, tests.numbers_only, tests.valid, tests.values, tests.elements, tests.conversions, tests.counters, tests.neighbours, tests.inner_loops, tests.closer_ranges, tests.interface, tests.compiled_text, tests.vectorized, tests.joined, tests.fast_copies,
+            for step in [tests.time] if options.time else [tests.errors, tests.numbers_only, tests.valid, tests.values, tests.elements, tests.conversions, tests.counters, tests.neighbours, tests.inner_loops, tests.closer_ranges, tests.range_ends, tests.interface, tests.compiled_text, tests.vectorized, tests.joined, tests.fast_copies,
                                                            tests.limits, tests.guide]:
                 step()
         if not options.time:

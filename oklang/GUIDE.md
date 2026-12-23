@@ -1088,7 +1088,7 @@ Every function returns a status. Only 0 stores a result; any other status leaves
   element, with the same status and after the same writes.
 - The loops that gain from this have indexes made of loop indexes, parameters,
   lengths and `let` values, with `+ - * / %`, `min`, `max`, `clamp` and `abs`, or end in a mask: `buf[(i * 7) & 63]` is always 0 to 63. An index that
-  depends on a buffer element, a shift, a float, `wrap_add`, `wrap_mul` or on a
+  depends on a buffer element, a shift of such a number, a float, `wrap_add`, `wrap_mul` or on a
   `var` that the loop assigns, or on the result of a call of another function, may stay
   checked on every pass. So does everything in a loop that calls a host function itself;
   put the work on elements into an inner loop or a function of its own.
@@ -1096,6 +1096,12 @@ Every function returns a status. Only 0 stores a result; any other status leaves
   The test before the loop asks that too, and if it does not fit, the copy with every check runs. Of a sum such as
   `f32(k + i)`, also the operands should fit; else the sum is computed in 64 bits, which is a little slower. Put what
   stays the same first: `f32(now - start + i)`, and not `f32(now + i - start)`, if `now` and `start` are large. Write the sum in the call, not in a `let` before it.
+- **Bytes that make a number** are fast with `|` and `<<`: `let at = i * step; let u = buf[at] | (buf[at + 1] << 8);`, and
+  then `f32((u ^ 0x8000) - 0x8000)` for a signed one. C compilers make one load of that. They do not with `+` and `*`. The other way round it is
+  `buf[at] = v & 255; buf[at + 1] = (v >> 8) & 255;`. Index neighbours with the same expression and a number, as here.
+- **A short loop inside a longer one** has its test in each pass of the longer one. Most of that is computed once, before the
+  longer one, if the ends of the short loop are parameters, lengths or names from outside that do not change, and if its indexes are such
+  numbers plus at most one name that does change: `x[start + i]`. So put what changes into one `let`.
 - The test before a loop is about all passes, also those after a `break`. So a loop whose end is
   too large, and which always ends early, runs in the copy with every check.
 - Nothing is assumed about a called function: the call always happens, its status

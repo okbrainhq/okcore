@@ -3671,7 +3671,6 @@ static Range field_range(const Expr *e) {
 }
 
 static Range name_range(const Expr *e) {
-    if (e->sym->loop == pre.id && !e->sym->range.ok && (e->low > e->lo || e->high < e->hi)) return known_range(e);
     if (e->sym->loop == pre.id) return e->sym->range;
     if (is_constant(e)) return constants(e->lo, e->hi);
     if (is_assigned(&pre.assigned, e->sym)) return no_range();
