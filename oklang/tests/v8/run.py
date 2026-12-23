@@ -26,6 +26,7 @@ import os
 import pathlib
 import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -116,11 +117,20 @@ def c_bytes(b):
 
 
 C_TYPES = {"F32": "float", "F64": "double"}
+ELEMENTS = {"U8": ("uint8_t", "B"), "I8": ("int8_t", "b"), "U16": ("uint16_t", "H"), "I16": ("int16_t", "h"), "U32": ("uint32_t", "I"), "I32": ("int32_t", "i"),
+            "U64": ("uint64_t", "Q"), "I64": ("int64_t", "q"), "F32": ("float", "f"), "F64": ("double", "d")}  # the type in C, and the one of struct
+
+
+def memory(t, values):
+    """The bytes of a buffer. An element of a U64 is the Int with the same 64 bits."""
+    if isinstance(values, bytes):
+        return values
+    return struct.pack(f"<{len(values)}{ELEMENTS[t][1]}", *(v % 2**64 if t == "U64" else v for v in values))
 
 
 def caller(header, calls):
-    """calls: (function, arguments, status, result, bytes of the buffers after the call)."""
-    signatures = {m[1]: (re.findall(r"\w+: (\w+)", m[2]), m[3]) for m in re.finditer(r"^/\* fn (\w+)\((.*?)\)(?: -> (\w+))? \*/$", header, re.M)}
+    """calls: (function, arguments, status, result, what is in the buffers that can be written after the call)."""
+    signatures = {m[1]: (re.findall(r"\w+: ((?:mut )?\w+(?:\[\])?)", m[2]), m[3]) for m in re.finditer(r"^/\* fn (\w+)\((.*?)\)(?: -> (\w+))? \*/$", header, re.M)}
     out = ['#include "table.h"', CHECK]
     for n, (name, args, status, value, after) in enumerate(calls):
         types, ret = signatures[name]
@@ -129,12 +139,19 @@ def caller(header, calls):
         out.append(f"static void call{n}(void) {{")
         passed, end = [], []
         for i, (t, v) in enumerate(zip(types, args)):
-            if t == "Bytes":
-                out.append(f"    uint8_t *b{i} = buffer({c_bytes(v)}, {len(v)});")
-                passed.append(f"b{i}, {len(v)}")
-                want = after.pop(0) if after else v
-                assert len(want) == len(v), (name, args)
-                end.append(f"    check(memcmp(b{i} ? b{i} : (const void *)\"\", {c_bytes(want)}, {len(v)}) == 0, {label}, \"bytes\");\n    free(b{i});")
+            m = re.fullmatch(r"(mut )?(\w+)\[\]|(Bytes)|(Samples)", t)
+            if m:
+                elem, writable = m[2] or ("U8" if m[3] else "I16"), not m[2] or bool(m[1])
+                c = ("" if writable else "const ") + ELEMENTS[elem][0]
+                if v == cases.NULL or isinstance(v, cases.Part):
+                    passed.append("NULL, 0" if v == cases.NULL else f"({c} *)(void *)b{v.of} + {v.start}, {v.length}")
+                    continue
+                data = memory(elem, v)
+                out.append(f"    uint8_t *b{i} = buffer({c_bytes(data)}, {len(data)});")
+                passed.append(f"({c} *)(void *)b{i}, {len(v)}")
+                want = memory(elem, after.pop(0)) if after and writable else data
+                assert len(want) == len(data), (name, args)
+                end.append(f"    check(memcmp(b{i} ? b{i} : (const void *)\"\", {c_bytes(want)}, {len(data)}) == 0, {label}, \"bytes\");\n    free(b{i});")
             else:
                 passed.append({"Int": c_int, "Bool": lambda v: "true" if v else "false", "Text": lambda v: random_programs.quoted(v, True),
                                "F32": lambda v: f"f32_of({c_bits(t, v)})", "F64": lambda v: f"f64_of({c_bits(t, v)})"}[t](v))
@@ -194,13 +211,14 @@ class Tests(v7.Tests):
         path = self.program({"table": source} if isinstance(source, str) else source)
         text = self.generate(path).read_text()
         (self.tmp / "table.c").write_text(caller((self.tmp / "table.h").read_text(), calls))
-        texts = [text] + [re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", text)] * (twin and " bool ok_f" in text)
+        texts = [text] + [re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", text)] * (twin and " bool ok_f" in text) + \
+            [re.sub(r" bool (ok_w\d+) = true", r" bool \1 = false", text)] * (twin and " bool ok_w" in text)  # not narrow
         for mode in self.modes:
             for i, t in enumerate(texts):
                 (self.tmp / "table.gen.c").write_text(t)
                 build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "table", self.tmp / "table.c", self.compile_module("table", mode))
                 r = run(self.tmp / "table")
-                check(r.returncode == 0 and not r.stdout and not r.stderr, f"{about} {mode}{' without fast copies' * i}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}")
+                check(r.returncode == 0 and not r.stdout and not r.stderr, f"{about} {mode}{['', ' without fast copies', ' without narrow copies'][i]}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}")
         return len(texts) > 1
 
     def values(self, table=cases.CALLS):

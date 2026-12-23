@@ -34,6 +34,8 @@ ERRORS = [
     (body("return 1.5;"), "2:13", "Int literals have no decimal point", ("2:12", "function 'f' returns Int, but this value is F64")),
     (body("let x = 1.5;"), "2:14", "Int literals have no decimal point", VALID),
     (body("let x = max(a, 1);"), "2:16", "unknown function 'max'; only len, read_at, write_at, sync, add_fits, min, clamp and functions defined earlier in this file can be called", VALID),
+    ({"bad": "fn f(a: Int, s: Text, b: Bytes, h: File, w: Samples) -> Int {\nreturn b[0..2];\n}\n"}, "2:11", "expected ']' but found '..'",
+     ("2:8", "a slice can only be passed to a function, for a buffer")),
     # ../records/run.py
     (edit("var x = e; return 1;"), "3:9", "a 'var' holds an Int, but this value is Edit; use 'let'",
      ("3:9", "a 'var' cannot hold a record, but this value is Edit; use 'let'")),

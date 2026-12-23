@@ -1,0 +1,178 @@
+// Typed buffers as C sees them, and loops as in an audio program. buffers.c calls all of this, has the same loops
+// in C, and compares every bit.
+const S24 = 8388608.0;                   // 2^23
+const TAPS = 32;
+const PHASES = 16;
+const WORD = 0xFFFFFFFF;                 // 32 bits
+const SHA_K: U32[4] = [0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xCA62C1D6];
+const DIGITS: U8[16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+record Biquad { b0: F32, b1: F32, b2: F32, a1: F32, a2: F32 }
+
+// ---------- the interface
+
+host fn kb_see(ctx: Host, b: U8[], x: mut F32[], q: U64[]) -> Int;
+host fn kb_change(ctx: Host, w: mut I32[]);
+
+fn kb_types(a: mut U8[], b: mut I8[], c: mut U16[], d: mut I16[], e: mut U32[], f: mut I32[], g: mut U64[], h: mut I64[], i: mut F32[], j: mut F64[]) -> Int {
+    return len(a) + len(b) + len(c) + len(d) + len(e) + len(f) + len(g) + len(h) + len(i) + len(j);
+}
+
+fn kb_const(a: U8[], b: I8[], c: U16[], d: I16[], e: U32[], f: I32[], g: U64[], h: I64[], i: F32[], j: F64[], k: Bytes, l: Samples) { }
+
+// what the C program gets for whole buffers, slices, a text, an array and a table
+fn kb_views(ctx: Host, b: Bytes, x: mut F32[], q: mut U64[], from: Int, to: Int) -> Int {
+    drop kb_see(ctx, b, x, q);
+    drop kb_see(ctx, b[from..to], x[from..to], q[from..to]);
+    drop kb_see(ctx, b[0..from], x[to..len(x)], q[2..2]);
+    drop kb_see(ctx, bytes("text"), x, q);
+    drop kb_see(ctx, DIGITS, x, q);
+    var w: I32[3];
+    w[1] = 5;
+    kb_change(ctx, w);
+    kb_change(ctx, w[1..3]);
+    return w[0] * 100 + w[1] * 10 + w[2];
+}
+
+// files and arrays, and parts of buffers
+fn kb_file(file: File, b: Bytes, at: Int, n: Int) -> Int {
+    var block: U8[16];
+    if read_at(file, block, at, len(block)) != 16 { return -1; }
+    for i in 0..len(block) { block[i] = block[i] ^ 0xFF; }
+    if write_at(file, block[4..12], at + 4, 8) != 8 { return -2; }
+    return read_at(file, b[2..len(b)], at, n);
+}
+
+// what C passes as a length is only used in comparisons
+fn kb_short(b: U8[]) -> Int { var w: U8[4]; return w[min(len(b), 3)] + len(w[0..min(len(b), 3)]); }
+
+// ---------- loops
+
+fn kb_ramp(d: mut F32[], s: F32[], start: F32, step: F32, k: Int, n: Int) {
+    for i in 0..n { d[i] = d[i] + s[i] * (start + step * f32(k + i)); }
+}
+
+fn kb_gain(d: mut F32[], s: F32[], gain: F32, n: Int) {
+    for i in 0..n { d[i] = d[i] + s[i] * gain; }
+}
+
+fn kb_fade(d: mut F32[], a: F32[], b: F32[], frames: Int) {
+    let scale = 1.0 / f32(frames);
+    for i in 0..frames { let t = f32(i) * scale; d[i] = a[i] * (1.0 - t) + b[i] * t; }
+}
+
+fn kb_to_s24(d: mut I32[], s: F32[]) {
+    for i in 0..len(s) { d[i] = round_sat(s[i] * S24, -8388608, 8388607); }
+}
+
+fn kb_from_s32(d: mut F32[], s: I32[]) {
+    for i in 0..len(s) { d[i] = f32(s[i]) * 4.656612873077392578125e-10; }
+}
+
+fn kb_pack_s24(d: mut U8[], s: I32[]) {              // 3 bytes each, the lowest first
+    for i in 0..len(s) {
+        let v = s[i];
+        d[3 * i] = v & 255;
+        d[3 * i + 1] = (v >> 8) & 255;
+        d[3 * i + 2] = (v >> 16) & 255;
+    }
+}
+
+fn kb_split(left: mut F32[], right: mut F32[], s: Samples, frames: Int) {
+    for i in 0..frames { left[i] = f32(s[2 * i]) / 32768.0; right[i] = f32(s[2 * i + 1]) / 32768.0; }
+}
+
+fn kb_meter(s: F32[], out: mut F64[]) {              // the largest absolute value, and the sum of the squares
+    var peak = 0;
+    var sum = 0.0;
+    for i in 0..len(s) {
+        let x = f64(s[i]);
+        peak = max(peak, f32_bits(s[i]) & 0x7FFFFFFF);
+        sum = sum + x * x;
+    }
+    out[0] = f64(f32_from_bits(peak));
+    out[1] = sum;
+}
+
+fn kb_filter(d: mut F32[], z: mut F32[], c: Biquad) {        // in one buffer, with the state in another
+    var z1 = z[0];
+    var z2 = z[1];
+    for i in 0..len(d) {
+        let x = d[i];
+        let y = c.b0 * x + z1;
+        z1 = c.b1 * x - c.a1 * y + z2;
+        z2 = c.b2 * x - c.a2 * y;
+        d[i] = y;
+    }
+    z[0] = z1;
+    z[1] = z2;
+}
+
+// each output is a sum over TAPS inputs, with coefficients between two rows of a bank
+fn kb_resample(d: mut F32[], x: F32[], bank: F32[], ratio: F64) -> Int {
+    var h: F32[TAPS];
+    var at = 0.0;
+    var made = 0;
+    for i in 0..len(d) {
+        let k = trunc(at);
+        if k + TAPS > len(x) { break; }
+        let phase = (at - f64(k)) * f64(PHASES);
+        let row = min(trunc(phase), PHASES - 1);
+        let t = f32(phase - f64(row));
+        let a = row * TAPS;
+        let b = a + TAPS;
+        for j in 0..TAPS { h[j] = bank[a + j] + (bank[b + j] - bank[a + j]) * t; }
+        var sum: F32 = 0.0;
+        for j in 0..TAPS { sum = sum + x[k + j] * h[j]; }
+        d[i] = sum;
+        at = at + ratio;
+        made = made + 1;
+    }
+    return made;
+}
+
+fn kb_delay(line: mut F32[], s: mut F32[]) {         // keep the last len(line) samples in line
+    let n = len(line);
+    if len(s) >= n { copy(line, s[len(s) - n..len(s)]); return; }
+    copy(line[0..n - len(s)], line[len(s)..n]);
+    copy(line[n - len(s)..n], s);
+}
+
+fn rotate(v: Int, n: Int) -> Int { return ((v << n) | (v >> (32 - n))) & WORD; }
+
+fn kb_sha1_block(state: mut U32[], block: U8[]) {
+    var w: U32[80];
+    for i in 0..16 { w[i] = (block[4 * i] << 24) | (block[4 * i + 1] << 16) | (block[4 * i + 2] << 8) | block[4 * i + 3]; }
+    for i in 16..80 { w[i] = rotate(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1); }
+    var a = state[0]; var b = state[1]; var c = state[2]; var d = state[3]; var e = state[4];
+    for i in 0..80 {
+        let f = if i < 20 then (b & c) | ((~b) & d) else if i < 40 or i >= 60 then b ^ c ^ d else (b & c) | (b & d) | (c & d);
+        let t = (rotate(a, 5) + (f & WORD) + e + SHA_K[i / 20] + w[i]) & WORD;
+        e = d; d = c; c = rotate(b, 30); b = a; a = t;
+    }
+    state[0] = (state[0] + a) & WORD; state[1] = (state[1] + b) & WORD; state[2] = (state[2] + c) & WORD;
+    state[3] = (state[3] + d) & WORD; state[4] = (state[4] + e) & WORD;
+}
+
+fn kb_sha1(out: Bytes, data: U8[]) {                 // 40 hexadecimal digits and a 0
+    var state: U32[5];
+    var last: U8[128];
+    state[0] = 0x67452301; state[1] = 0xEFCDAB89; state[2] = 0x98BADCFE; state[3] = 0x10325476; state[4] = 0xC3D2E1F0;
+    let blocks = len(data) / 64;
+    for i in 0..blocks { kb_sha1_block(state, data[64 * i..64 * i + 64]); }
+    let rest = len(data) - 64 * blocks;
+    let size = if rest < 56 then 64 else 128;
+    copy(last[0..rest], data[64 * blocks..len(data)]);
+    last[rest] = 0x80;
+    for i in 0..8 { last[size - 1 - i] = ((8 * len(data)) >> (8 * i)) & 255; }
+    kb_sha1_block(state, last[0..64]);
+    if size > 64 { kb_sha1_block(state, last[64..128]); }
+    for i in 0..40 { out[i] = DIGITS[(state[i / 8] >> (28 - 4 * (i % 8))) & 15]; }
+    out[40] = 0;
+}
+
+fn kb_is_sha1(data: U8[], digits: Text) -> Bool {
+    var hex: U8[41];
+    kb_sha1(hex, data);
+    return text_is(hex, digits);
+}

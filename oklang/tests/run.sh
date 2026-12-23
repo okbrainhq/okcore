@@ -2008,9 +2008,6 @@ EOF
     typed3 2:9 "expected '=' but found ';'" << 'EOF'
 b[0];
 EOF
-    typed3 2:15 "expected ']' but found '..'" << 'EOF'
-return b[0..2];
-EOF
     typed3 2:16 "expected ';' but found '['" << 'EOF'
 return b[0][0];
 EOF
@@ -2424,7 +2421,7 @@ if [ -z "$V" ]; then
         checked=$((checked + 1))
         if "$OK" check "$f" > /dev/null 2> "$T/stderr"; then ok; else bad "GUIDE.md: $(cat "$T/stderr")"; fi
     done
-    if [ "$checked" -eq 10 ]; then ok; else bad "GUIDE.md: found $checked examples, want 10"; fi
+    if [ "$checked" -eq 13 ]; then ok; else bad "GUIDE.md: found $checked examples, want 13"; fi
 fi
 
 # ---------------------------------------------------------------- v0.1 rules behind check-v1 / emit-v1

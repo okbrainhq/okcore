@@ -59,15 +59,18 @@ fn stamp(file: File, record: Bytes, offset: Int) -> Int {
 file   := { use } { fn | record | const | host }  at least one fn or host
 use    := "use" NAME ";"
 const  := "const" NAME "=" ( TEXT | expr ) ";"     see Constants
+        | "const" NAME ":" ETYPE "[" expr "]" "=" "[" expr { "," expr } "]" ";"
 host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" [ "->" TYPE ] ";"
 record := "record" NAME "{" NAME ":" FTYPE { "," NAME ":" FTYPE } "}"
 FTYPE  := "Int" | "Bool" | "F32" | "F64"
 fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYPE ] block
 TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record
-PTYPE  := TYPE | "Bytes" | "Samples" | "File" | "Host"
+PTYPE  := TYPE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host"
+ETYPE  := "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64" | "F32" | "F64"   of an element
 block  := "{" { stmt } "}"
 stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
         | "var" NAME [ ":" ( "Int" | "Bool" | "Text" | "F32" | "F64" ) ] "=" expr ";"
+        | "var" NAME ":" ETYPE "[" expr "]" ";"   an array
         | NAME "=" expr ";"
         | NAME "[" expr "]" "=" expr ";"
         | "if" expr block [ "else" ( block | if-stmt ) ]
@@ -80,6 +83,7 @@ stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
 expr   := "if" expr "then" expr "else" expr
         | operators, literals, names, NAME "[" expr "]", "(" expr ")" and calls
           NAME "(" [ expr { "," expr } ] ")"; see Expressions
+        | NAME "[" expr ".." expr "]"             a slice, only as an argument
         | NAME "." NAME
         | NAME "{" NAME ":" expr { "," NAME ":" expr } "}"
 ```
@@ -91,8 +95,8 @@ expr   := "if" expr "then" expr "else" expr
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step break continue drop record const use host Bytes Samples File Host F32 F64` and
-  the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
+- `var for while in step break continue drop record const use host mut Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
+  U32 I32 U64 I64` and the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
 ## Several functions
@@ -125,8 +129,8 @@ fn levels(pixels: Bytes, header: Bytes, count: Int, lift: Int) -> Int {
 - A function cannot call itself or one that is defined further down, so there is
   no recursion.
 - A call needs exactly one argument per parameter, of exactly its type. Nothing
-  is converted. For a `Bytes`, `Samples` or `File` parameter the argument is the
-  name of a parameter of the calling function with the same type.
+  is converted. For a `File` parameter the argument is the name of a `File` parameter of the
+  calling function, and for a [buffer](#buffers) the name of one, a slice or an array.
 - Arguments are evaluated once each, from left to right, before the call. `Int`,
   `Bool` and `Text` are passed by value.
 - A buffer is not copied: what the called function stores in it, the caller sees
@@ -182,7 +186,7 @@ fn chunks(size: Int) -> Int { return (size + CHUNK - 1) / CHUNK; }
 ```
 
 - A constant is declared outside the functions, **above** everything that uses it. It is an `Int`,
-  a `Text` or a float, and has no type annotation.
+  a `Text` or a float, and has no type annotation. [Tables](#tables-of-constants) have one.
 - An `Int` constant is made of `Int` literals, other constants, parentheses, the operators
   `+ - * / % & | ^ << >> ~`, `wrap_add` and `wrap_mul`. There are no other calls, comparisons or
   `if` in it. A `Text` constant is one literal, and so is a float, with or without a `-`:
@@ -194,6 +198,30 @@ fn chunks(size: Int) -> Int { return (size + CHUNK - 1) / CHUNK; }
   It can be that of a function or a field.
 - [Modules](#modules) share constants like functions: a file sees those of the modules that it names
   itself. Two modules can have different constants with one name, but one file cannot use both modules.
+
+### Tables of constants
+
+A table has elements of one [type](#buffers), and says how many:
+
+```
+const HEX: U8[16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+const WINDOW: F32[4] = [0.25, 0.75, 0.75, 0.25];
+
+fn hex(value: Int, out: mut U8[]) {
+    for i in 0..len(out) { out[i] = HEX[(value >> (4 * (len(out) - 1 - i))) & 15]; }
+}
+
+fn smooth(x: F32[], at: Int) -> F32 {
+    var sum: F32 = 0.0;
+    for i in 0..len(WINDOW) { sum = sum + x[at + i] * WINDOW[i]; }
+    return sum;
+}
+```
+
+- It is used like a read-only buffer: `HEX[i]`, `len(HEX)`, `HEX[0..4]`, or as an argument for a `U8[]`.
+- Each element is what a constant can be: a computed `Int`, or one float literal with or without a `-`. One that does not
+  fit the type is a compile error, and so is a wrong number of them. A table has 1 to 4096 elements.
+- An index that is always valid, such as `HEX[v & 15]`, is not tested when the program runs.
 
 ## Modules
 
@@ -364,13 +392,15 @@ the C program calls the function that belongs to the tag.
 - The name of a [record](#records) is a type too. Its literals look like
   `Edit { rating: 3, pick: true }`.
 
-Four more types are **borrowed**: only a parameter can have them, and the
+These types are **borrowed**: only a parameter can have them, and the
 caller keeps owning what is behind them.
 
 | Type      | What the caller passes                     | Use                                   |
 |-----------|--------------------------------------------|---------------------------------------|
-| `Bytes`   | buffer of unsigned 8-bit elements          | `buf[i]`, `buf[i] = v;`, `len(buf)`, file calls |
-| `Samples` | buffer of signed 16-bit elements           | `buf[i]`, `buf[i] = v;`, `len(buf)`   |
+| `T[]`     | [buffer](#buffers) that the function only reads | `buf[i]`, `len(buf)`             |
+| `mut T[]` | buffer that it can change                  | also `buf[i] = v;`                    |
+| `Bytes`   | the same as `mut U8[]`                     | also file calls                       |
+| `Samples` | the same as `mut I16[]`                    |                                       |
 | `File`    | open file                                  | `read_at`, `write_at`, `sync`         |
 | `Host`    | its own state                              | calls of [host functions](#host-functions), `while` |
 
@@ -412,12 +442,120 @@ fn first_zero(buf: Bytes) -> Int {
 
 ## Buffers
 
-- `len(buf)` is the number of elements (not bytes, for `Samples`).
-- `buf[i]` is an `Int`: 0 to 255 for `Bytes`, -32768 to 32767 for `Samples`.
-- `buf[i] = value;` stores an `Int`. It is never truncated or clamped.
+A buffer is a row of numbers in memory that belongs to somebody else. The type of a parameter says what they are,
+and whether the function can change them:
+
+```
+// mix.ok: add a stereo recording to two channels, with a fade
+fn add(channel: mut F32[], samples: I16[], side: Int, start: F32, step: F32) {
+    for i in 0..len(channel) {
+        channel[i] = channel[i] + f32(samples[2 * i + side]) / 32768.0 * (start + step * f32(i));
+    }
+}
+
+fn mix(left: mut F32[], right: mut F32[], samples: I16[], at: Int, start: F32, step: F32) {
+    let part = min(len(left), len(right));
+    add(left[0..part], samples[2 * at..2 * (at + part)], 0, start, step);
+    add(right[0..part], samples[2 * at..2 * (at + part)], 1, start, step);
+}
+```
+
+| Elements | Read as | Can store |
+|---|---|---|
+| `U8` `U16` `U32` | `Int` | 0 to 255, 65535, 4294967295 |
+| `I8` `I16` `I32` | `Int` | -128 to 127, -32768 to 32767, -2147483648 to 2147483647 |
+| `I64` | `Int` | every `Int` |
+| `U64` | `Int` with the same 64 bits | every `Int` |
+| `F32` `F64` | `F32`, `F64` | all of that type |
+
+- **`T[]` is read-only, `mut T[]` can be changed.** A read-only buffer cannot be stored to, nor passed where a `mut` one is
+  needed; the other way round is fine. `Bytes` is `mut U8[]` and `Samples` is `mut I16[]`, and either spelling fits the other.
+  In new code, write the types with brackets: they say who changes what.
+- The types of elements are not types of values: a parameter, `let` or result is an `Int`, never a `U8`.
+- `len(buf)` is the number of elements, not of bytes.
+- `buf[i] = value;` stores a number. An `Int` is never truncated or clamped.
 - An index below 0 or not below `len(buf)`, or a value outside the element's
   range, stops the function with a runtime error. The index is computed first,
   then the value; then the index is checked, then the value's range.
+- **An element of a `U64` from 2^63 on reads as a negative `Int`**: the largest one is -1. `==`, `!=`, `wrap_add`, `wrap_mul` and the bit
+  operators do not care, but `<`, `/`, `>>` and `f64(...)` take it for negative. Ask for special values, such as -1 for "all bits set", before comparing.
+- Two names can stand for the same elements, or for overlapping parts of one buffer. Every read and store happens where the
+  program has it, so a store through one name is seen through the other.
+
+### Slices
+
+`buf[from..to]` is a view of a part of a buffer, from the element `from` up to the one before `to`. **It can only be an argument
+for a buffer**, and nothing is copied: what the called function stores in it is in the buffer.
+
+- The function stops with a runtime error unless `0 <= from <= to <= len(buf)`. So `buf[n..n]` is empty, also at the end, and
+  `buf[0..len(buf)]` is the whole buffer. Both ends must be there.
+- Arguments are complete, with these checks, one after the other: in `f(a[x..y], g(b))` the slice is
+  checked before `g` is called.
+- A buffer that is passed on whole needs no slice. Slices of slices go through a function.
+
+### Copying and filling
+
+| Call | Effect |
+|---|---|
+| `copy(to, from);` | stores all elements of `from` in `to`. Both have the same type of elements, and a runtime error stops the function if they do not have the same length |
+| `fill(buf, value);` | stores one value in all elements. It has to fit, also if `buf` is empty |
+
+Both are statements, and take arrays, slices and tables: `copy(line[0..n], block);`. In a `copy` the two parts can overlap, as if `from` was
+read completely first.
+
+### Arrays
+
+`var NAME: T[SIZE];` declares an array, for example a work area or a small state. It is used like a `mut T[]`:
+
+```
+// biggest.ok: how often the most frequent byte occurs
+fn biggest(data: U8[]) -> Int {
+    var counts: U32[256];                    // all 0
+    var most = 0;
+    for i in 0..len(data) {
+        counts[data[i]] = counts[data[i]] + 1;
+        most = max(most, counts[data[i]]);
+    }
+    return most;
+}
+```
+
+- **All elements are 0 each time the declaration is reached.** That takes time, so declare an array before a loop and not in it,
+  unless the zeros are needed again.
+- The size is computed by the compiler like an [`Int` constant](#constants): `var work: F32[2 * LANES];`. There is one dimension.
+- The arrays of a function have at most 64 KiB together. They are on the stack of the C program, next to those of the functions that called it.
+- An array lives until the end of its block. It can be passed on, but not assigned as a whole or returned: `copy` it into a buffer.
+- An index that is always valid is not tested when the program runs: `counts[data[i]]` above, or `window[i & 7]` for 8 elements.
+
+### Bytes and Text
+
+| Call | Result |
+|---|---|
+| `bytes(text)` | the bytes of a `Text` as a `U8[]`, without the 0 at its end. Only an argument, like a slice |
+| `text_len(buf)` | the number of elements before the first 0 |
+| `text_is(buf, text)` | `Bool`: whether the elements before the first 0 are those of the `Text` |
+
+- `buf` is a `U8[]`. **If there is no 0 in it, `text_len` and `text_is` stop the function with a runtime error;** they never read past its end.
+- `len(bytes(text))` is the length of a `Text`.
+- **There is no way from a buffer to a `Text`.** A `Text` never changes and always ends with a 0, and nobody can promise that for
+  a buffer. Copy into a buffer instead, or compare with `text_is`.
+
+```
+// command.ok: which command is in a message of 32 bytes
+const GO = 1; const STOP = 2; const UNKNOWN = -1;
+
+fn command(message: U8[]) -> Int {
+    let word = 8;                                   // it starts here, and ends with a 0
+    if text_is(message[word..32], "go") { return GO; }
+    if text_is(message[word..32], "stop") { return STOP; }
+    return UNKNOWN;
+}
+
+fn answer(message: mut U8[], text: Text) {
+    fill(message, 0);
+    copy(message[0..len(bytes(text))], bytes(text));
+}
+```
 
 ## Int functions
 
@@ -511,8 +649,7 @@ fn level(samples: Samples, from: F32, to: F32) -> F32 {       // in dB
 }
 ```
 
-- They can be parameters, results, `let`, `var`, fields and constants. There are no buffers of them yet:
-  [the bits](#between-int-f32-and-f64) of an `F32` fit in four elements of a `Bytes`.
+- They can be parameters, results, `let`, `var`, fields, constants and the elements of [buffers](#buffers).
 - **`+ - * /`, a prefix `-` and comparisons need two operands of the same type**: an `F32` with an `F64`, or a
   float with an `Int`, is an error. There is no `%`, and the [bit operators](#bits) are for `Int` only.
 - **Every operation has the precision of its type.** An `F32` is not computed as an `F64` and rounded
@@ -627,7 +764,7 @@ Programs that call a function of the table above need `-lm` when they are linked
 | `write_at(file, buf, offset, count)` | bytes written from `buf[0]`; -1 on an error    |
 | `sync(file)`                         | 0 when the data is on storage; -1 on an error  |
 
-- `buf` is a `Bytes` parameter. `offset` is a byte position in the file.
+- `buf` is a `Bytes`, a `mut U8[]`, a part of one or an array of `U8`. `write_at` does not take a read-only `U8[]` either. `offset` is a byte position in the file.
 - `offset < 0`, `count < 0` or `count > len(buf)` stops the function with a
   runtime error before the file is touched.
 - Each call makes one system call and repeats it only if a signal interrupted
@@ -722,12 +859,13 @@ fn grade(score: Int) -> Text {
 ## Not in the language
 
 `&&`, `||`, `!` (use `and`, `or`, `not`); `+=`; `break` out of two loops; `while` without a
-`Host`; a `var` with a record; `Bool` constants, computed float constants and tables of constants; changing, comparing or nesting records, field defaults,
+`Host`; a `var` with a record; `Bool` constants and computed float constants; changing, comparing or nesting records, field defaults,
 updating a copy in one step, methods; built-in functions besides those of
-[Int](#int-functions), [floats](#floats), [files](#files) and `len`; `clamp` and `%` for floats; buffers of floats; recursion, calls
+[Int](#int-functions), [floats](#floats), [files](#files) and [buffers](#buffers); `clamp` and `%` for floats; buffers of `Bool`, `Text` or records,
+arrays with more than one dimension or an initial value; keeping or returning a buffer or a slice; recursion, calls
 of a function defined further down, function values; paths, renaming or private names in
-modules; `?:`; unsigned integers; slices and allocation; opening or closing files; Text concatenation,
-length or ordering (`<`); numbers in a Text; single quotes; `/* */`; brace-free bodies in
+modules; `?:`; unsigned or narrow integers outside of buffers; allocation; opening or closing files; Text concatenation
+or ordering (`<`), and a Text made of bytes; numbers in a Text; single quotes; `/* */`; brace-free bodies in
 `if` statements (except `else if`).
 
 ## Compile errors
@@ -748,8 +886,8 @@ file, for example `fn parking_fee(minutes: Int, vehicle: Text, member: Bool) -> 
 ## Running the compiled program
 
 If the parameters of the last function are all `Int`, `Bool` or `Text`, the file
-becomes a command-line program that runs that function. If it has a `Bytes`,
-`Samples`, `File`, `Host`, `F32`, `F64` or record parameter, or returns a float, a record or nothing, there is no `main`; call
+becomes a command-line program that runs that function. If it has a buffer,
+`File`, `Host`, `F32`, `F64` or record parameter, or returns a float, a record or nothing, there is no `main`; call
 it from C as described under [Embedding](#embedding-optional). The same goes for every
 program that declares a host function.
 
@@ -768,7 +906,7 @@ It prints the result on one line: an Int in decimal, a Bool as `true` or
 |-------------|------------------------------------------------------------|
 | 0           | result printed on stdout                                   |
 | 2           | wrong number of arguments or an invalid argument           |
-| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, a shift count that is not 0 to 63, a float without an `Int` value, or `f32_from_bits` of more than 32 bits |
+| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, a shift count that is not 0 to 63, a float without an `Int` value, `f32_from_bits` of more than 32 bits, or an index, slice or value that is wrong for an array or a table |
 
 On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
@@ -776,7 +914,7 @@ On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
 Source at most 1 MiB; ASCII only outside Text literals and comments; at most 256
 functions in a file and 32 parameters in a function; at most 256 records with 64 fields each; at most
-64 files, 1024 functions and 1024 records in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program; at most 1024 names visible at once; nesting of blocks and
+64 files, 1024 functions and 1024 records in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays in a function; at most 1024 names visible at once; nesting of blocks and
 expressions at most 100 deep (each `else if` or nested conditional expression
 adds a level), and at most 100 chained operators in one expression. Loops, `[ ]`
 and calls count as nesting. File offsets and buffer lengths are 64-bit; Linux
@@ -789,7 +927,7 @@ program is a valid v0.8 program with the same results and runtime errors, and gi
 the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
 bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
 result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, constants, `F32` and `F64` with their literals and
-functions, and `max` and `abs`; v0.7 added `use`,
+functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -830,13 +968,14 @@ define `level` do not link.
 | `Bool`           | `bool`                                                  |
 | `F32`, `F64`     | `float`, `double`                                       |
 | `Text`           | `const char *`, NUL-terminated                          |
-| `Bytes`          | `uint8_t *`, then `int64_t` length                      |
-| `Samples`        | `int16_t *`, then `int64_t` length in elements          |
+| `mut F32[]`      | `float *`, then `int64_t` length in elements            |
+| `F32[]`          | `const float *`, then `int64_t` length in elements      |
+| `Bytes`, `Samples` | `uint8_t *` or `int16_t *`, then `int64_t` length in elements |
 | `File`           | `int`, an open file descriptor                          |
 | `Host`           | `ok_host *`, not `NULL`                                 |
 | a record `R`     | `const ok_rec_R *`, not `NULL`; it is only read         |
 
-The last parameter, `ok_out`, points to the result: `int64_t`, `bool`, `float`, `double`,
+`U8` is `uint8_t`, `I32` is `int32_t`, and so on; `F64` is `double`. The last parameter, `ok_out`, points to the result: `int64_t`, `bool`, `float`, `double`,
 `const char *` or `ok_rec_R`. A function without a result does not have it, but returns a status like
 every other: `int ok_fn_raise(uint8_t *peaks, int64_t peaks_len, int64_t lane, int64_t value);`.
 [Constants](#constants) are not in the header. For example, the `stamp` function above is
@@ -922,7 +1061,7 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 | 0      | done, result in `*ok_out`                                             |
 | 1      | Int overflow                                                          |
 | 2      | `/` or `%` by zero                                                    |
-| 3      | buffer index out of range                                             |
+| 3      | buffer index or slice out of range, a `copy` between different lengths, or no 0 for `text_len` or `text_is` |
 | 4      | stored value does not fit the buffer element, or the argument of `f32_from_bits` has more than 32 bits |
 | 5      | bad `offset` or `count` in `read_at` or `write_at`                    |
 | 6      | `step` is not positive                                                |
@@ -935,9 +1074,11 @@ Every function returns a status. Only 0 stores a result; any other status leaves
   it stay written.
 - The caller opens and closes files, and passes the true length of each buffer:
   the checks trust it. An empty buffer may be `NULL` with length 0.
-- The emitted code always passes `Bytes` and `Samples` as writable pointers, even
-  if the function only reads them. Pass separate buffers; overlapping ones are
-  not supported.
+- `Bytes` and `Samples` are always passed as writable pointers, even
+  if the function only reads them. A `T[]` has a pointer to `const`.
+- Buffers with the same type of elements can overlap, or be the same: the function reads and writes them in the order of the
+  program. **Memory must not be passed as elements of two different types**, for example as `F32[]` and as `I32[]`; that is undefined in C.
+  A `Text` and the constant tables never change, so nothing that is passed as writable can be part of them.
 - Every rule above is always checked; there is no option to turn that off. Where
   the compiler can prove that a check cannot fail, the C does not repeat it. A
   loop over buffers can appear twice in the C: before the loop, a test compares
@@ -946,11 +1087,15 @@ Every function returns a status. Only 0 stores a result; any other status leaves
   `-O3`. If not, the copy with every check runs, so an error comes at the same
   element, with the same status and after the same writes.
 - The loops that gain from this have indexes made of loop indexes, parameters,
-  lengths and `let` values, or end in a mask: `buf[(i * 7) & 63]` is always 0 to 63. An index that
-  depends on a buffer element, a shift, a float, `max`, `abs`, `wrap_add`, `wrap_mul` or on a
+  lengths and `let` values, with `+ - * / %`, `min`, `max`, `clamp` and `abs`, or end in a mask: `buf[(i * 7) & 63]` is always 0 to 63. An index that
+  depends on a buffer element, a shift, a float, `wrap_add`, `wrap_mul` or on a
   `var` that the loop assigns, or on the result of a call of another function, may stay
   checked on every pass. So does everything in a loop that calls a host function itself;
   put the work on elements into an inner loop or a function of its own.
+- **`f32(...)` and `f64(...)` of an `Int` that changes in the loop** are fast if the value fits in 32 bits, because a CPU can convert many numbers of 32 bits at once.
+  The test before the loop asks that too, and if it does not fit, the copy with every check runs. Of a sum such as
+  `f32(k + i)`, also the operands should fit; else the sum is computed in 64 bits, which is a little slower. Put what
+  stays the same first: `f32(now - start + i)`, and not `f32(now + i - start)`, if `now` and `start` are large. Write the sum in the call, not in a `let` before it.
 - The test before a loop is about all passes, also those after a `break`. So a loop whose end is
   too large, and which always ends early, runs in the copy with every check.
 - Nothing is assumed about a called function: the call always happens, its status
