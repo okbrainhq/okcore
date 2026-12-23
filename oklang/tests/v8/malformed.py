@@ -1,0 +1,38 @@
+"""Programs with a few tokens or bytes changed. Most of them are invalid; the compiler must still give an answer."""
+import re
+
+TOKEN = re.compile(rb'"(?:\\.|[^"\\\n])*"|\w+|->|\.\.|[=!<>]=|//[^\n]*|\s+|.', re.S)
+EXTRA = [b"0", b"1", b"-", b"(", b")", b"{", b"}", b"[", b"]", b".", b"..", b",", b";", b":", b"->", b"=", b"==", b"<", b"+", b"*", b"/", b"%", b"and", b"not", b"if", b"then",
+         b"else", b"let", b"var", b"for", b"in", b"step", b"while", b"return", b"fn", b"record", b"host", b"use", b"Int", b"Bool", b"Text", b"Bytes", b"Samples", b"File", b"Host",
+         b"true", b"len", b"min", b"clamp", b"add_fits", b"sync", b"read_at", b"9223372036854775807", b"9223372036854775808", b'"a"', b"i", b"n", b"\x00", b"\x80", b"&", b"#",
+         b"|", b"^", b"~", b"<<", b">>", b"0x1F", b"break;", b"continue;", b"drop ", b"const ", b"const X = 1;\n", b"wrap_add", b"min(1, 2);", b"return;"]
+
+
+def changed(source, rnd):
+    """The program with one to three changes. A name is mostly replaced by one of the same program."""
+    tokens = TOKEN.findall(source)
+    if not tokens:
+        return b"?"
+    words = [t for t in tokens if re.match(rb"\w", t)] or EXTRA
+    for _ in range(rnd.choice([1, 1, 1, 2, 3])):
+        i, r = rnd.randrange(len(tokens)), rnd.random()
+        if r < 0.45:  # another word in the place of a word
+            places = [k for k, t in enumerate(tokens) if re.match(rb"\w", t)]
+            if places:
+                tokens[rnd.choice(places)] = rnd.choice(words)
+        elif r < 0.6:
+            tokens[i] = rnd.choice(EXTRA)
+        elif r < 0.7:
+            tokens[i] = b""
+        elif r < 0.8:
+            tokens.insert(i, rnd.choice([b" " + rnd.choice(EXTRA) + b" ", rnd.choice(tokens)]))
+        elif r < 0.9:
+            k = rnd.randrange(len(tokens))
+            tokens[i], tokens[k] = tokens[k], tokens[i]
+        elif r < 0.95:
+            tokens = tokens[:i] or [b"?"]
+        else:
+            t = bytearray(tokens[i] or b"?")
+            t[rnd.randrange(len(t))] = rnd.randrange(256)
+            tokens[i] = bytes(t)
+    return b"".join(tokens)

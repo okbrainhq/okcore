@@ -250,14 +250,15 @@ class HostProgram(fuzz.Program):
 
 def definitions(source):
     """(name, text, names of other definitions that it mentions), in the order of the source."""
-    parts = [p for p in re.split(r"^(?=record |host fn |fn )", source, flags=re.M) if p.strip()]
+    parts = [p for p in re.split(r"^(?=record |host fn |fn |const )", source, flags=re.M) if p.strip()]
     out, known = [], {}
     for text in parts:
-        kind, name = re.match(r"(record|host fn|fn) (\w+)", text).groups()
+        kind, name = re.match(r"(record|host fn|fn|const) (\w+)", text).groups()
         # A record is named by a type or a literal, and a function by a call.
         words = {("record", w) for w in re.findall(r"(?:: |-> )(\w+)", text) + re.findall(r"(\w+) \{", text)}
         words |= {("fn", w) for w in re.findall(r"(\w+)\(", text)}
-        key = ("record" if kind == "record" else "fn", name)
+        words |= {("const", w) for w in re.findall(r"\w+", text)}  # their names are used for nothing else (../v8/random_programs.py)
+        key = (kind.replace("host fn", "fn"), name)
         out.append((name, text.rstrip("\n") + "\n", {known[w] for w in words if w in known}))
         known[key] = len(out) - 1
     return out

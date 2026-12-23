@@ -1,0 +1,43 @@
+"""Programs that v0.7 refuses for something that a later version has, and what v0.7 says.
+
+These tests were in ../run.sh, ../records/run.py and ../v7/run.py. Each says that a feature does
+not exist, so it cannot be true for the compiler of today. run.py runs them with the compiler of
+v0.7, and compare.py gives them to both.
+
+A program is {file: text}; the given file is the first. After the position and the message of v0.7
+comes what this version says: VALID, or the position and the message of another error.
+"""
+VALID = None
+
+
+def body(statements):  # as in ../run.sh: they start at line 2, column 5
+    return {"bad": f"fn f(a: Int, s: Text, b: Bool) -> Int {{\n    {statements}\n    return 0;\n}}\n"}
+
+
+def edit(statements):  # as in ../records/run.py: they start at line 3
+    return {"bad": f"record Edit {{ rating: Int, pick: Bool }}\nfn f(e: Edit, n: Int, b: Bool) -> Int {{\n{statements}\n}}\n"}
+
+
+def host(statements):  # as in ../v7/run.py: they start at line 2
+    return {"root": f"fn f(ctx: Host, n: Int, b: Bool, buf: Bytes) -> Int {{\n{statements}\n}}\n"}
+
+
+ERRORS = [
+    # ../run.sh; the first one is still an error of check-v1, and is still there for it
+    ({"noarrow": "fn f(a: Int) { return 1; }\n"}, "1:14", "expected '->' and a return type",
+     ("1:23", "function 'f' has no result, so its 'return' has no value; write: return;")),
+    (body("var x = a == 1;"), "2:13", "a 'var' holds an Int, but this value is Bool; use 'let'", VALID),
+    (body("var x = s;"), "2:13", "a 'var' holds an Int, but this value is Text; use 'let'", VALID),
+    (body("var x: Bool = b;"), "2:19", "a 'var' holds an Int, but this value is Bool", VALID),
+    (body("var x = add_fits(a, a);"), "2:13", "a 'var' holds an Int, but this value is Bool", VALID),
+    (body("break;"), "2:5", "expected 'let', 'var', 'if', 'for', 'return' or an assignment", ("2:5", "'break' is not in a loop")),
+    # ../records/run.py
+    (edit("var x = e; return 1;"), "3:9", "a 'var' holds an Int, but this value is Edit; use 'let'",
+     ("3:9", "a 'var' holds an Int, a Bool or a Text, but this value is Edit; use 'let'")),
+    (edit("var x: Edit = e; return 1;"), "3:15", "a 'var' holds an Int, but this value is Edit",
+     ("3:15", "a 'var' holds an Int, a Bool or a Text, but this value is Edit; use 'let'")),
+    # ../v7/run.py
+    ({"root": "host fn f(ctx: Host);"}, "1:21", "expected '->' and a return type but found ';'", VALID),
+    (host("while b { break; }\nreturn 1;"), "2:11", "expected 'let', 'var', 'if', 'for', 'return' or an assignment", VALID),
+    (host("while b { continue; }\nreturn 1;"), "2:11", "expected 'let', 'var', 'if', 'for', 'return' or an assignment", VALID),
+]

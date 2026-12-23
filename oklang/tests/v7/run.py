@@ -113,7 +113,6 @@ ERRORS = [
     ({"root": "host fn f(ctx: Host) -> Bytes;"}, "1:25", "only a parameter can have type Bytes"),
     ({"root": "host fn f(ctx: Host) -> File;"}, "1:25", "only a parameter can have type File"),
     ({"root": "host fn f(ctx: Host) -> Host;"}, "1:25", "only a parameter can have type Host"),
-    ({"root": "host fn f(ctx: Host);"}, "1:21", "expected '->' and a return type but found ';'"),
     ({"root": "host fn f(ctx: Host) -> Int { return 1; }"}, "1:29", "a host function has no body: the C program defines it; end it with ';'"),
     ({"root": "host fn f(ctx: Host) -> Int"}, "1:28", "expected ';' but found end of file"),
     ({"root": "host f(ctx: Host) -> Int;"}, "1:6", "expected 'fn' after 'host' but found 'f'"),
@@ -171,8 +170,6 @@ ERRORS = [
     ({"root": body("while x == 0 { var x = 1; }\nreturn 1;")}, "2:7", "unknown name 'x'"),
     ({"root": body("while b { let n = 1; }\nreturn 1;")}, "2:15", "'n' is already defined at line 1"),
     ({"root": body("while b { n = 1; }\nreturn 1;")}, "2:11", "'n' is a parameter and cannot be assigned"),
-    ({"root": body("while b { break; }\nreturn 1;")}, "2:11", "expected 'let', 'var', 'if', 'for', 'return' or an assignment"),
-    ({"root": body("while b { continue; }\nreturn 1;")}, "2:11", "expected 'let', 'var', 'if', 'for', 'return' or an assignment"),
     ({"root": body("while b { " * 101 + "}" * 101 + "\nreturn 1;")}, "2:1001", "nesting is deeper than 100 levels"),
 ]
 

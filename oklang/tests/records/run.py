@@ -130,8 +130,6 @@ ERRORS = [
     (body("return e.;"), "3:10", "expected a field name after '.' but found ';'"),
     (body("return .5;"), "3:8", "expected an expression but found '.'"),
     # Nothing changes
-    (body("var x = e; return 1;"), "3:9", "a 'var' holds an Int, but this value is Edit; use 'let'"),
-    (body("var x: Edit = e; return 1;"), "3:15", "a 'var' holds an Int, but this value is Edit"),
     (body("e.rating = 1; return 1;"), "3:1", "a record never changes, so its fields cannot be assigned"),
     (body("e = Edit { rating: 1, pick: b }; return 1;"), "3:1", "'e' is a parameter and cannot be assigned"),
     (body("let x = e; x = e; return 1;"), "3:12", "'x' is a 'let' and cannot be assigned"),

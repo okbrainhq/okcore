@@ -1,0 +1,2 @@
+const LOW = 0xFF;
+fn low(n: Int) -> Int { return n & LOW; }

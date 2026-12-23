@@ -1,0 +1,15 @@
+// bits.ok: what other languages do with unsigned numbers
+const U32 = 0xFFFFFFFF;
+
+// v is 0 to 0xFFFFFFFF in the functions with 32 bits, and n is 0 to 31
+fn rotate_left32(v: Int, n: Int) -> Int { return ((v << n) | (v >> (32 - n))) & U32; }
+fn add32(a: Int, b: Int) -> Int { return (a + b) & U32; }
+fn multiply32(a: Int, b: Int) -> Int { return wrap_mul(a, b) & U32; }      // the product need not fit an Int
+
+// 64 bits of two halves, each 0 to 0xFFFFFFFF. The result is negative if the highest bit is set.
+fn join64(high: Int, low: Int) -> Int { return wrap_mul(high, 0x100000000) | low; }
+
+// a >> n that brings in zeros and not copies of the sign, for n from 0 to 63
+fn shift_right64(a: Int, n: Int) -> Int {
+    return if n == 0 then a else (a >> n) & (0x7FFFFFFFFFFFFFFF >> (n - 1));
+}
