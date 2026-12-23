@@ -8,7 +8,8 @@
 # Every case counts as one pass or one failure; the script exits non-zero if
 # anything failed. Work files go to $OK_TEST_DIR$OK_MODE (build/test if unset). The
 # tests of records and `ok header` are in tests/records/run.py, those of modules,
-# host functions and 'while' in tests/v7/run.py.
+# host functions and 'while' in tests/v7/run.py, and those of v0.8 in tests/v8/run.py.
+# What only v0.7 and older versions refuse is in tests/v8/legacy.py.
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -850,7 +851,7 @@ reject noparamtype 1:7 "expected ':' and a type after the parameter name"
 src noarrow << 'EOF'
 fn f(a: Int) { return 1; }
 EOF
-reject noarrow 1:14 "expected '->' and a return type"
+if [ -n "$V" ]; then reject noarrow 1:14 "expected '->' and a return type"; fi # v0.8 has functions without a result
 
 src badtype << 'EOF'
 fn f(a: String) -> Int { return 1; }
@@ -1333,17 +1334,8 @@ EOF
     typed 2:13 "unknown name 'x'" << 'EOF'
 var x = x + 1;
 EOF
-    typed 2:13 "a 'var' holds an Int, but this value is Bool; use 'let'" << 'EOF'
-var x = a == 1;
-EOF
-    typed 2:13 "a 'var' holds an Int, but this value is Text; use 'let'" << 'EOF'
-var x = s;
-EOF
     typed 2:19 "'x' is declared Bool but its value is Int" << 'EOF'
 var x: Bool = 1;
-EOF
-    typed 2:19 "a 'var' holds an Int, but this value is Bool" << 'EOF'
-var x: Bool = b;
 EOF
     typed 2:20 "'x' is Int, but this value is Bool" << 'EOF'
 var x = 0; x = b;
@@ -1401,9 +1393,6 @@ var x;
 EOF
     typed 2:7 "there is no '+='; write: a = a + ...;" << 'EOF'
 a += 1;
-EOF
-    typed 2:5 "expected 'let', 'var', 'if', 'for', 'return' or an assignment" << 'EOF'
-break;
 EOF
     typed 2:5 "expected 'let', 'var', 'if', 'for', 'return' or an assignment" << 'EOF'
 a + 1;
@@ -1732,9 +1721,6 @@ let x = add_fits(s, a);
 EOF
     typed 2:28 "'+' needs Int operands, but the left side is Bool" << 'EOF'
 let x = add_fits(a, a) + 1;
-EOF
-    typed 2:13 "a 'var' holds an Int, but this value is Bool" << 'EOF'
-var x = add_fits(a, a);
 EOF
     typed 2:8 "'if' condition must be Bool but is Int" << 'EOF'
 if min(a, a) { }

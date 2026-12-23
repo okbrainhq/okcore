@@ -9,16 +9,18 @@
  * User text never reaches the C output raw: names get an ok_ prefix, Int
  * literals are re-printed from their value and Text literals are re-escaped.
  *
- * The words added after v0.2 (var, for, in, step, record, use, host, while, Bytes,
- * Samples, File, Host and the built-in function names) are recognized by position
- * and are not reserved, so every older program keeps its meaning.
+ * The words added after v0.2 (var, for, in, step, record, use, host, while, const,
+ * break, continue, drop, Bytes, Samples, File, Host and the built-in function names)
+ * are recognized by position and are not reserved, so every older program keeps its
+ * meaning.
  *
  * A function can call the ones before it in the file, and nothing else besides
  * the built-in functions. So a call is resolved while it is parsed, there is no
  * recursion, and the C functions need no declarations ahead of their use. The
- * same goes for records: a type or a literal names one that is declared above it.
+ * same goes for records: a type or a literal names one that is declared above it. A
+ * constant is computed when it is parsed, and each use of it below becomes a literal.
  *
- * A file can use the functions and records of other files, its modules (see
+ * A file can use the functions, records and constants of other files, its modules (see
  * "modules" below). They are parsed first, once each, into the same tables, so
  * the C of a program with modules is that of one file with everything in it.
  *
@@ -65,6 +67,8 @@
 #define MAX_MODULES 64    /* files in a program */
 #define MAX_ALL_FNS 1024  /* functions in a program */
 #define MAX_ALL_RECORDS 1024
+#define MAX_CONSTS 1024   /* constants in a file */
+#define MAX_ALL_CONSTS 4096
 #define MAX_FIELDS 64     /* fields in a record */
 #define MAX_DEPTH 100     /* nesting of blocks and expressions */
 #define MAX_SYMS 1024     /* names visible at once */
@@ -175,7 +179,8 @@ typedef enum {
     T_ASSIGN, T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE, /* T_EQ..T_GE compare */
     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT,
     T_LBRACKET, T_RBRACKET, T_DOTDOT, /* v0.3 */
-    T_DOT /* v0.6 */
+    T_DOT, /* v0.6 */
+    T_AND_BITS, T_OR_BITS, T_XOR, T_SHL, T_SHR, T_FLIP /* v0.8; T_AND_BITS..T_SHR have two operands */
 } Tok;
 
 static const char *const tok_text[] = {
@@ -185,7 +190,8 @@ static const char *const tok_text[] = {
     "(", ")", "{", "}", ",", ":", ";", "->",
     "=", "==", "!=", "<", "<=", ">", ">=",
     "+", "-", "*", "/", "%",
-    "[", "]", "..", "."
+    "[", "]", "..", ".",
+    "&", "|", "^", "<<", ">>", "~"
 };
 
 typedef struct {
@@ -209,6 +215,7 @@ static bool is_word(unsigned char c) {
 static bool is_reserved(Tok k) { return k >= T_FN && k <= T_KBOOL; }
 static bool is_compare(Tok k) { return k >= T_EQ && k <= T_GE; }
 static bool is_arith(Tok k) { return k >= T_PLUS && k <= T_PERCENT; }
+static bool is_bits(Tok k) { return k >= T_AND_BITS && k <= T_SHR; }
 static bool is_name(const Token *t, const char *s) {
     return t->kind == T_NAME && t->len == strlen(s) && memcmp(t->s, s, t->len) == 0;
 }
@@ -277,18 +284,51 @@ static Tok lex_punct(unsigned char c) {
     case '.': if (v1) break; if (d == '.') { pos++; return T_DOTDOT; } return T_DOT;
     case '-': if (d == '>') { pos++; return T_ARROW; } return T_MINUS;
     case '=': if (d == '=') { pos++; return T_EQ; } return T_ASSIGN;
-    case '<': if (d == '=') { pos++; return T_LE; } return T_LT;
-    case '>': if (d == '=') { pos++; return T_GE; } return T_GT;
+    case '<': if (d == '=') { pos++; return T_LE; } if (d == '<' && !v1) { pos++; return T_SHL; } return T_LT;
+    case '>': if (d == '=') { pos++; return T_GE; } if (d == '>' && !v1) { pos++; return T_SHR; } return T_GT;
     case '!': if (d == '=') { pos++; return T_NE; } fail(line, col, "unexpected '!'; use 'not'");
     case '/': if (d == '*') fail(line, col, "block comments are not supported; use //"); return T_SLASH;
-    case '&': fail(line, col, "unexpected '&'; use 'and'");
-    case '|': fail(line, col, "unexpected '|'; use 'or'");
+    case '&': if (v1 || d == '&') fail(line, col, "unexpected '&'; use 'and'"); return T_AND_BITS;
+    case '|': if (v1 || d == '|') fail(line, col, "unexpected '|'; use 'or'"); return T_OR_BITS;
+    case '^': if (!v1) return T_XOR; break;
+    case '~': if (!v1) return T_FLIP; break;
     case '\'': fail(line, col, "unexpected \"'\"; Text literals use double quotes");
     default: break;
     }
     if (c >= 0x80) fail(line, col, "non-ASCII character outside a Text literal or comment");
     if (c < 0x20 || c == 0x7f) fail(line, col, "invalid control character (byte 0x%02X)", c);
     fail(line, col, "unexpected character '%c'", c);
+}
+
+/* The value of a digit in this base, or -1. */
+static int digit(unsigned char c, unsigned base) {
+    const int v = is_digit(c) ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    return v < (int)base ? v : -1;
+}
+
+/* Decimal digits, or 0x and hexadecimal ones. Only a decimal literal can be 2^63, for a '-' before it. */
+static void lex_int(size_t start) {
+    const bool hex = !v1 && src[pos] == '0' && pos + 1 < src_len && src[pos + 1] == 'x';
+    const unsigned base = hex ? 16 : 10;
+    uint64_t v = 0;
+    bool big = false;
+    if (hex) pos += 2;
+    const size_t first = pos;
+    for (; pos < src_len && digit(src[pos], base) >= 0; pos++) {
+        const unsigned d = (unsigned)digit(src[pos], base);
+        if (v > (UINT64_MAX - d) / base) big = true;
+        else v = v * base + d;
+    }
+    const int at = col + (int)(pos - start);
+    if (pos == first) fail(line, at, "expected a hexadecimal digit after '0x'");
+    if (pos < src_len && src[pos] == '.' && pos + 1 < src_len && is_digit(src[pos + 1]))
+        fail(line, at, "Int literals have no decimal point; there are no fractional numbers");
+    if (pos < src_len && is_word(src[pos]))
+        fail(line, at, "unexpected '%c' in Int literal (%s digits only)", src[pos], hex ? "hexadecimal" : "decimal");
+    if (big || v > (uint64_t)INT64_MAX + !hex) fail(line, col, INT_RANGE_MSG);
+    tok.kind = T_INT;
+    tok.num = v;
+    tok.len = pos - start;
 }
 
 static void next(void) {
@@ -315,22 +355,7 @@ static void next(void) {
         if (tok.kind == T_NAME && tok.len > MAX_NAME)
             fail(line, col, "name is longer than %d characters", MAX_NAME);
     } else if (is_digit(c)) {
-        uint64_t v = 0;
-        bool big = false;
-        for (; pos < src_len && is_digit(src[pos]); pos++) {
-            unsigned d = (unsigned)(src[pos] - '0');
-            if (v > (UINT64_MAX - d) / 10) big = true;
-            else v = v * 10 + d;
-        }
-        int at = col + (int)(pos - start);
-        if (pos < src_len && src[pos] == '.' && pos + 1 < src_len && is_digit(src[pos + 1]))
-            fail(line, at, "Int literals have no decimal point; there are no fractional numbers");
-        if (pos < src_len && is_word(src[pos]))
-            fail(line, at, "unexpected '%c' in Int literal (decimal digits only)", src[pos]);
-        if (big || v > (uint64_t)INT64_MAX + 1) fail(line, col, INT_RANGE_MSG);
-        tok.kind = T_INT;
-        tok.num = v;
-        tok.len = pos - start;
+        lex_int(start);
     } else if (c == '"') {
         lex_text(start);
     } else {
@@ -347,6 +372,7 @@ typedef enum {
     H_ADD, H_SUB, H_MUL, H_DIV, H_MOD, H_ADD_FITS, H_MIN, H_MIN32, H_CLAMP, H_CLAMP32, H_COUNT, H_LAST,
     H_GET_U8, H_GET_I16, H_PUT_U8, H_PUT_I16, H_READ_AT, H_WRITE_AT, H_SYNC,
     H_ADD_RANGE, H_SUB_RANGE, H_MUL_RANGE, H_DIV_RANGE, H_MOD_RANGE, H_MIN_RANGE, H_MAX_RANGE, H_JOIN_RANGE,
+    H_SIGNED, H_SHIFT_DOWN, H_SHL, H_SHR,
     NHELPERS
 } Helper;
 
@@ -357,8 +383,10 @@ typedef enum {
  * and only indexing and calls accept it. So is Host, which only calls accept.
  *
  * TK_STORED is the form of a value in memory. No expression has such a type: an
- * element is read as a 'value', and has to fit lo..hi when it is stored. */
-typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED } TypeKind;
+ * element is read as a 'value', and has to fit lo..hi when it is stored.
+ *
+ * TK_NONE is the result of a function without one. A call of it is a statement. */
+typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE } TypeKind;
 
 typedef struct Type {
     TypeKind kind;
@@ -383,6 +411,7 @@ static const Type ty_bytes = { .kind = TK_BUFFER, .name = "Bytes", .c = "uint8_t
 static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int16_t *", .elem = &ty_i16 };
 static const Type ty_file = { .kind = TK_FILE, .name = "File", .c = "int " };
 static const Type ty_host = { .kind = TK_HOST, .name = "Host", .c = "ok_host *" };
+static const Type ty_none = { .kind = TK_NONE, .name = "" };
 
 static Table types = TABLE(Type);
 
@@ -395,7 +424,7 @@ typedef struct {
     const char *name;   /* NAME, for the file NAME.ok */
     const char *path;
     Table uses;         /* of const Module *: those that it names, and no others, are visible in it */
-    int nfns, nrecords;
+    int nfns, nrecords, nconsts;
     bool loaded;        /* false while it, or a module that it uses, is parsed */
 } Module;
 
@@ -433,7 +462,10 @@ typedef struct Record {
 static Table records = TABLE(Record);
 static Record *record_at(int i) { return entry(&records, i); }
 
-typedef enum { B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, NBUILTINS } Builtin;
+/* A program can have functions with the names of those from B_NEW on. They came with v0.8, and
+ * where such a function is visible, the name means it and not the built-in one. */
+typedef enum { B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, B_WRAP_ADD, B_WRAP_MUL, NBUILTINS } Builtin;
+#define B_NEW B_WRAP_ADD
 static const struct {
     const char *name, *usage;
     const Type *result;
@@ -447,6 +479,8 @@ static const struct {
     { "add_fits", "add_fits(x, y)", &ty_bool, 2, { &ty_int, &ty_int } },
     { "min", "min(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
     { "clamp", "clamp(x, lo, hi)", &ty_int, 3, { &ty_int, &ty_int, &ty_int } },
+    { "wrap_add", "wrap_add(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
+    { "wrap_mul", "wrap_mul(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
 };
 
 /* What a loop preflight knows about an Int; see "loop preflight". */
@@ -479,15 +513,16 @@ typedef struct Sym {
  * be read; the target of an assignment is one too. The parser allows only a name
  * before the '[' or the '.'. */
 typedef enum {
-    E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD
-} EKind;
+    E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_FLIP, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD
+} EKind; /* E_FLIP is ~a */
 
 typedef struct Expr {
     EKind kind;
-    Tok op;             /* E_BIN */
+    Tok op;             /* E_NEG, E_FLIP, E_NOT, E_BIN */
+    bool parens;        /* it has parentheses around it */
     const Type *type;   /* set by the checker */
     int line, col;      /* where the expression starts */
-    int oline, ocol;    /* where its operator is (E_NEG, E_NOT, E_BIN) */
+    int oline, ocol;    /* where its operator is */
     int depth;          /* height of the tree below this node; the place before a '[' or '.' does not count */
     int64_t ival;       /* E_INT value, E_BOOL 0/1 */
     const char *s;      /* E_TEXT bytes */
@@ -511,7 +546,8 @@ static const Expr *root(const Expr *place) {
     return place;
 }
 
-typedef enum { S_LET, S_IF, S_RETURN, S_VAR, S_ASSIGN, S_FOR, S_WHILE } SKind;
+/* S_CALL calls a function without a result, S_DROP one with a result that nobody wants. */
+typedef enum { S_LET, S_IF, S_RETURN, S_VAR, S_ASSIGN, S_FOR, S_WHILE, S_BREAK, S_CONTINUE, S_CALL, S_DROP } SKind;
 
 typedef struct Stmt {
     SKind kind;
@@ -520,7 +556,7 @@ typedef struct Stmt {
     Sym *sym;           /* and what the checker makes of it */
     const Type *type;   /* S_LET, S_VAR: the annotation, or NULL */
     Expr *target;       /* S_ASSIGN: a place */
-    Expr *e;            /* value, condition or result; S_FOR start */
+    Expr *e;            /* value, condition, result or call; S_FOR start; NULL in 'return;', 'break;' and 'continue;' */
     Expr *e2;           /* S_FOR end */
     Expr *e3;           /* S_FOR step, or NULL */
     int64_t lo, hi;     /* S_FOR: range of the loop index */
@@ -536,18 +572,31 @@ typedef struct Fn {
     Token name;
     Table params;       /* of Member */
     const char *usage;  /* NAME(PARAM: TYPE, ...) */
-    const Type *ret;
+    const Type *ret;    /* ty_none if it has no result */
     int64_t lo, hi;     /* Int: every result is in lo..hi; set by the checker */
     Stmt *body;
+    bool reaches_end;   /* the end of the body returns, which only a function without a result can do */
     int end_line, end_col; /* the closing brace */
     size_t code, code_len; /* where the emitter has put the C of the body */
     bool host;          /* defined by the C program: there is no body */
-    const Module *module; /* where it is */
+    Module *module;     /* where it is */
 } Fn;
 
 static Table fns = TABLE(Fn); /* the complete ones, in source order, modules first; only these can be called */
 static Fn *fn_at(int i) { return entry(&fns, i); }
-static Fn *fn;          /* the current one; after the checker, the last one of the given file */
+static Fn *fn;          /* the current one, NULL in a constant; after the checker, the last one of the given file */
+
+static bool has_result(const Fn *f) { return f->ret != &ty_none; }
+
+/* A constant of a file. It has no name in C, so another file can have one with the same name. */
+typedef struct {
+    Token name;
+    const Expr *value;    /* E_INT or E_TEXT */
+    const Module *module; /* where it is declared */
+} Const;
+
+static Table consts = TABLE(Const);
+static const Const *const_at(int i) { return entry(&consts, i); }
 
 /* ---------- parser ---------- */
 
@@ -585,6 +634,13 @@ static const Record *find_record(const Token *name) {
     return r && is_visible(r->module) ? r : NULL;
 }
 
+/* The constant that a name means in the current module, or NULL. No two that are visible have one name. */
+static const Const *find_const(const Token *name) {
+    for (int i = 0; i < consts.count; i++)
+        if (same_name(&const_at(i)->name, name) && is_visible(const_at(i)->module)) return const_at(i);
+    return NULL;
+}
+
 /* Explains why a name that exists cannot be used here. */
 static void fail_if_hidden(const char *what, const Token *name, const Module *m) {
     if (!is_visible(m))
@@ -599,11 +655,13 @@ static int find_field(const Record *r, const Token *name) {
 }
 
 /* The name of a new parameter, variable or loop index. It cannot be that of a
- * record, so that NAME { always starts a literal if NAME is a record. */
+ * record, so that NAME { always starts a literal if NAME is a record. Nor can it hide a constant. */
 static Token expect_new_name(const char *what) {
     Token t = expect_name(what);
     if (find_record(&t))
         fail(t.line, t.col, "'%.*s' is a record; parameters, variables and loop indexes need other names", (int)t.len, t.s);
+    if (find_const(&t))
+        fail(t.line, t.col, "'%.*s' is a constant; parameters, variables and loop indexes need other names", (int)t.len, t.s);
     return t;
 }
 
@@ -649,25 +707,41 @@ static Expr *new_expr(EKind kind, int l, int c) {
     return e;
 }
 
-static Expr *unary(EKind kind, int l, int c, Expr *a) {
-    Expr *e = new_expr(kind, l, c);
-    e->oline = l;
-    e->ocol = c;
+/* Whether another operator can be next to the one of x. */
+static bool is_open(const Expr *x) { return !x->parens && (x->kind == E_BIN || x->kind == E_NEG || x->kind == E_FLIP); }
+
+/* A bit operator next to another operator that computes an Int needs parentheses, whichever comes
+ * first, so nobody has to know the order. A series of the same one does not. x is an operand of op. */
+static void check_mixed(const Expr *x, const Token *op) {
+    if (!is_open(x)) return;
+    const bool bits = is_bits(op->kind) || op->kind == T_FLIP || is_bits(x->op) || x->op == T_FLIP;
+    if (!bits || x->op == op->kind) return;
+    const bool before = x->oline < op->line || (x->oline == op->line && x->ocol < op->col);
+    const Tok first = before ? x->op : op->kind, second = before ? op->kind : x->op;
+    fail(before ? op->line : x->oline, before ? op->col : x->ocol, "'%s' and '%s' next to each other need parentheses, "
+         "which say what comes first", tok_text[first], tok_text[second]);
+}
+
+static Expr *unary(EKind kind, const Token *op, Expr *a) {
+    Expr *e = new_expr(kind, op->line, op->col);
+    e->op = op->kind;
+    e->oline = op->line;
+    e->ocol = op->col;
     e->a = a;
     e->depth = a->depth + 1;
     return e;
 }
 
-static Expr *binary(Tok op, int l, int c, Expr *a, Expr *b) {
+static Expr *binary(const Token *op, Expr *a, Expr *b) {
     Expr *e = new_expr(E_BIN, a->line, a->col);
-    e->op = op;
-    e->oline = l;
-    e->ocol = c;
+    e->op = op->kind;
+    e->oline = op->line;
+    e->ocol = op->col;
     e->a = a;
     e->b = b;
     e->depth = 1 + (a->depth > b->depth ? a->depth : b->depth);
     if (e->depth > MAX_DEPTH)
-        fail(l, c, "expression nests more than %d operations; split it with 'let'", MAX_DEPTH);
+        fail(op->line, op->col, "expression nests more than %d operations; split it with 'let'", MAX_DEPTH);
     return e;
 }
 
@@ -708,17 +782,18 @@ static const Fn *find_fn(const Token *name) {
 
 /* The current token is the "(" after the function name. */
 static Expr *parse_call(Token name) {
-    const int f = find_builtin(&name);
-    const Fn *callee = f == NBUILTINS ? find_fn(&name) : NULL;
+    int f = find_builtin(&name);
+    const Fn *callee = f >= B_NEW ? find_fn(&name) : NULL;
     const int len = (int)name.len;
     if (v1) fail(tok.line, tok.col, "function calls are not supported");
-    if (f == NBUILTINS && !callee) {
-        if (same_name(&fn->name, &name))
-            fail(tok.line, tok.col, "function '%.*s' cannot call itself; there is no recursion", len, name.s);
+    if (f != NBUILTINS && callee && !is_visible(callee->module)) callee = NULL; /* only a visible one hides the built-in one */
+    if (callee) f = NBUILTINS;
+    if (f >= B_NEW && !callee && fn && same_name(&fn->name, &name))
+        fail(tok.line, tok.col, "function '%.*s' cannot call itself; there is no recursion", len, name.s);
+    if (f == NBUILTINS && !callee)
         fail(tok.line, tok.col, "unknown function '%.*s'; only len, read_at, write_at, sync, add_fits, min, clamp "
-                                "and functions defined earlier in this file can be called%s", len, name.s,
+                                "and functions defined earlier in this file can be called%s (and wrap_add, wrap_mul)", len, name.s,
              module->uses.count ? ", or in a module that it uses" : "");
-    }
     if (callee) fail_if_hidden("function", &name, callee->module);
     const int nargs = callee ? callee->params.count : builtins[f].nargs;
     const char *usage = callee ? callee->usage : builtins[f].usage;
@@ -791,6 +866,18 @@ static Expr *new_name(Token name) {
     return e;
 }
 
+/* A use of a constant is a literal with its value. */
+static Expr *new_constant(const Const *k, const Token *name) {
+    Expr *e = new_expr(k->value->kind, name->line, name->col);
+    e->ival = k->value->ival;
+    e->s = k->value->s;
+    e->len = k->value->len;
+    if (tok.kind == T_LBRACKET || tok.kind == T_DOT)
+        fail(name->line, name->col, "'%.*s' is a constant with one value; it has no %s", (int)name->len, name->s,
+             tok.kind == T_DOT ? "fields" : "elements");
+    return e;
+}
+
 /* place "[" expr "]"; the current token is the "[" */
 static Expr *parse_element(Expr *place) {
     Expr *e = new_expr(E_INDEX, place->line, place->col);
@@ -840,6 +927,7 @@ static Expr *parse_operand(void) {
             if (literal && r) fail_if_hidden("record", &name, r->module);
             if (literal) fail(l, c, "unknown record '%.*s'; it must be declared above", (int)name.len, name.s);
         }
+        if (find_const(&name)) return new_constant(find_const(&name), &name);
         e = new_name(name);
         return tok.kind == T_LBRACKET ? parse_element(e) : tok.kind == T_DOT ? parse_field(e) : e;
     case T_LPAREN:
@@ -848,6 +936,7 @@ static Expr *parse_operand(void) {
         e = parse_expr();
         expect(T_RPAREN, "')'");
         depth--;
+        e->parens = true;
         return e;
     case T_NOT:
         fail(l, c, "'not' needs parentheses here; write (not ...)");
@@ -869,11 +958,11 @@ static Expr *parse_primary(void) {
 }
 
 static Expr *parse_unary(void) {
-    if (tok.kind != T_MINUS) return parse_primary();
-    int l = tok.line, c = tok.col;
+    const Token op = tok;
+    if (op.kind != T_MINUS && op.kind != T_FLIP) return parse_primary();
     next();
-    if (tok.kind == T_INT) { /* fold, so that -9223372036854775808 can be written */
-        Expr *e = new_expr(E_INT, l, c);
+    if (op.kind == T_MINUS && tok.kind == T_INT) { /* fold, so that -9223372036854775808 can be written */
+        Expr *e = new_expr(E_INT, op.line, op.col);
         e->ival = tok.num > (uint64_t)INT64_MAX ? INT64_MIN : -(int64_t)tok.num;
         next();
         return e;
@@ -881,7 +970,18 @@ static Expr *parse_unary(void) {
     enter();
     Expr *a = parse_unary();
     depth--;
-    return unary(E_NEG, l, c, a);
+    check_mixed(a, &op);
+    return unary(op.kind == T_FLIP ? E_FLIP : E_NEG, &op, a);
+}
+
+/* The rest of a op b, after the operator; higher parses what binds more tightly than op. */
+static Expr *parse_right(const Token *op, Expr *a, Expr *(*higher)(void)) {
+    check_mixed(a, op);
+    Expr *b = higher();
+    const Expr *first = b; /* the operator of b that is next to op */
+    while (first->kind == E_BIN && !first->parens && is_open(first->a)) first = first->a;
+    check_mixed(first, op);
+    return binary(op, a, b);
 }
 
 static Expr *parse_mul(void) {
@@ -889,7 +989,7 @@ static Expr *parse_mul(void) {
     while (tok.kind == T_STAR || tok.kind == T_SLASH || tok.kind == T_PERCENT) {
         Token op = tok;
         next();
-        a = binary(op.kind, op.line, op.col, a, parse_unary());
+        a = parse_right(&op, a, parse_unary);
     }
     return a;
 }
@@ -899,17 +999,28 @@ static Expr *parse_add(void) {
     while (tok.kind == T_PLUS || tok.kind == T_MINUS) {
         Token op = tok;
         next();
-        a = binary(op.kind, op.line, op.col, a, parse_mul());
+        a = parse_right(&op, a, parse_mul);
+    }
+    return a;
+}
+
+/* & | ^ << >> have one level. */
+static Expr *parse_bits(void) {
+    Expr *a = parse_add();
+    while (is_bits(tok.kind)) {
+        Token op = tok;
+        next();
+        a = parse_right(&op, a, parse_add);
     }
     return a;
 }
 
 static Expr *parse_compare(void) {
-    Expr *a = parse_add();
+    Expr *a = parse_bits();
     if (is_compare(tok.kind)) {
         Token op = tok;
         next();
-        a = binary(op.kind, op.line, op.col, a, parse_add());
+        a = binary(&op, a, parse_bits());
         if (is_compare(tok.kind))
             fail(tok.line, tok.col, "comparisons cannot be chained; combine them with 'and' or use parentheses");
     }
@@ -918,12 +1029,12 @@ static Expr *parse_compare(void) {
 
 static Expr *parse_not(void) {
     if (tok.kind != T_NOT) return parse_compare();
-    int l = tok.line, c = tok.col;
+    const Token op = tok;
     next();
     enter();
     Expr *a = parse_not();
     depth--;
-    return unary(E_NOT, l, c, a);
+    return unary(E_NOT, &op, a);
 }
 
 static Expr *parse_and(void) {
@@ -931,7 +1042,7 @@ static Expr *parse_and(void) {
     while (tok.kind == T_AND) {
         Token op = tok;
         next();
-        a = binary(op.kind, op.line, op.col, a, parse_not());
+        a = binary(&op, a, parse_not());
     }
     return a;
 }
@@ -941,7 +1052,7 @@ static Expr *parse_or(void) {
     while (tok.kind == T_OR) {
         Token op = tok;
         next();
-        a = binary(op.kind, op.line, op.col, a, parse_and());
+        a = binary(&op, a, parse_and());
     }
     return a;
 }
@@ -962,6 +1073,14 @@ static Expr *parse_expr(void) {
 }
 
 static Stmt *parse_block(void);
+static int loops; /* how many are open in the current function */
+
+static Stmt *parse_loop_body(void) {
+    loops++;
+    Stmt *s = parse_block();
+    loops--;
+    return s;
+}
 
 static Stmt *stmt_at(SKind kind, Token start) {
     Stmt *s = alloc(sizeof *s);
@@ -1026,7 +1145,7 @@ static Stmt *parse_for(Stmt *s) {
         next();
         s->e3 = parse_expr();
     }
-    s->then_body = parse_block();
+    s->then_body = parse_loop_body();
     return s;
 }
 
@@ -1039,16 +1158,55 @@ static Stmt *parse_while(Stmt *s) {
         fail(s->line, s->col, "there is no 'while'; a loop is: for i in 0..n { ... } "
                               "(only a function with a Host parameter can use 'while')");
     s->e = parse_expr();
-    s->then_body = parse_block();
+    s->then_body = parse_loop_body();
     return s;
 }
 
-/* Statements that start with a name: var, for, while and both kinds of assignment. */
+/* The place in the source of the next token from p on. Finds no errors: next() does. */
+static size_t skip_space(size_t p) {
+    for (;; p++) {
+        if (p + 1 < src_len && src[p] == '/' && src[p + 1] == '/')
+            while (p < src_len && src[p] != '\n') p++;
+        if (p >= src_len || (src[p] != ' ' && src[p] != '\t' && src[p] != '\r' && src[p] != '\n')) return p;
+    }
+}
+
+static bool is_next(char c) {
+    const size_t p = skip_space(pos);
+    return p < src_len && src[p] == (unsigned char)c;
+}
+
+/* Whether the "(" that is the current token belongs to a statement NAME ( ... ) ; whatever the
+ * name is. So "while (a) and b {" is a loop, and "while (a);" calls a function named while. */
+static bool at_call(void) {
+    size_t p = pos;
+    for (int open = 1; open > 0; p++) {
+        p = skip_space(p);
+        if (p >= src_len || src[p] == ';') return false;
+        if (src[p] == '(') open++;
+        else if (src[p] == ')') open--;
+        else if (src[p] == '"')
+            for (p++; p < src_len && src[p] != '"' && src[p] != '\n'; p++)
+                if (src[p] == '\\') p++;
+    }
+    p = skip_space(p);
+    return p < src_len && src[p] == ';';
+}
+
+/* A call as a statement, S_CALL or S_DROP. The current token is the "(" after the name. */
+static Stmt *parse_call_stmt(Stmt *s, Token name) {
+    s->e = parse_call(name);
+    expect(T_SEMI, "';'");
+    return s;
+}
+
+/* Statements that start with a name: var, for, while, break, continue, drop, calls and both kinds of assignment. */
 static Stmt *parse_name_stmt(void) {
     Token name = tok;
     Stmt *s;
     next();
     if (tok.kind == T_ASSIGN || tok.kind == T_LBRACKET) {
+        if (find_const(&name)) fail(name.line, name.col, "'%.*s' is a constant and cannot be assigned", (int)name.len, name.s);
         s = stmt_at(S_ASSIGN, name);
         s->target = new_name(name);
         if (tok.kind == T_LBRACKET) s->target = parse_element(s->target);
@@ -1057,15 +1215,29 @@ static Stmt *parse_name_stmt(void) {
         expect(T_SEMI, "';'");
         return s;
     }
+    if (tok.kind == T_LPAREN && at_call()) return parse_call_stmt(stmt_at(S_CALL, name), name);
+    if (is_name(&name, "drop") && tok.kind == T_NAME && is_next('(')) {
+        const Token called = tok;
+        next();
+        return parse_call_stmt(stmt_at(S_DROP, name), called);
+    }
+    if (tok.kind == T_SEMI && (is_name(&name, "break") || is_name(&name, "continue"))) {
+        if (loops == 0) fail(name.line, name.col, "'%.*s' is not in a loop", (int)name.len, name.s);
+        next();
+        return stmt_at(is_name(&name, "break") ? S_BREAK : S_CONTINUE, name);
+    }
     if (is_name(&name, "var")) return parse_binding(stmt_at(S_VAR, name), "a name after 'var'");
     if (is_name(&name, "for")) return parse_for(stmt_at(S_FOR, name));
     if (tok.kind == T_DOT)
         fail(name.line, name.col, "a record never changes, so its fields cannot be assigned; make a new one with 'let'");
     if (is_name(&name, "while")) return parse_while(stmt_at(S_WHILE, name));
-    if (tok.kind == T_LPAREN)
+    if (tok.kind == T_LPAREN) { /* not one with a ";" after it */
+        const Fn *f = find_fn(&name);
+        if (f && is_visible(f->module) && !has_result(f)) return parse_call_stmt(stmt_at(S_CALL, name), name); /* says what is wrong */
         fail(name.line, name.col, "a call is not a statement; use its result, for example: let result = %.*s(...);",
              (int)name.len, name.s);
-    if (is_arith(tok.kind) && pos < src_len && src[pos] == '=')
+    }
+    if ((is_arith(tok.kind) || is_bits(tok.kind)) && pos < src_len && src[pos] == '=')
         fail(tok.line, tok.col, "there is no '%s='; write: %.*s = %.*s %s ...;", tok_text[tok.kind],
              (int)name.len, name.s, (int)name.len, name.s, tok_text[tok.kind]);
     fail(name.line, name.col, "expected 'let', 'var', 'if', 'for', 'return' or an assignment");
@@ -1078,8 +1250,12 @@ static Stmt *parse_stmt(void) {
         return parse_binding(new_stmt(S_LET), "a name after 'let'");
     case T_RETURN:
         s = new_stmt(S_RETURN);
-        if (tok.kind == T_SEMI) fail(tok.line, tok.col, "'return' needs a value");
-        s->e = parse_expr();
+        if (has_result(fn)) {
+            if (tok.kind == T_SEMI) fail(tok.line, tok.col, "'return' needs a value");
+            s->e = parse_expr();
+        } else if (tok.kind != T_SEMI) {
+            fail(tok.line, tok.col, "function '%.*s' has no result, so its 'return' has no value; write: return;", (int)fn->name.len, fn->name.s);
+        }
         expect(T_SEMI, "';'");
         return s;
     case T_IF:
@@ -1119,7 +1295,7 @@ static Stmt *parse_block(void) {
 /* The name of a function in a program with several. A program with only one can
  * use the name of a built-in function, as it always could. */
 static void check_fn_name(const Token *name, const Module *m) {
-    if (find_builtin(name) == NBUILTINS) return;
+    if (find_builtin(name) >= B_NEW) return;
     g_path = m->path;
     fail(name->line, name->col, "'%.*s' is a built-in function; in a %s with several functions, none can have its name",
          (int)name->len, name->s, modules.count > 1 ? "program" : "file");
@@ -1170,6 +1346,35 @@ static void name_record(Record *r) {
 static bool at_record(void) { return !v1 && is_name(&tok, "record"); }
 static bool at_host(void) { return !v1 && is_name(&tok, "host"); }
 static bool at_use(void) { return !v1 && is_name(&tok, "use"); }
+static bool at_const(void) { return !v1 && is_name(&tok, "const"); }
+
+/* A constant and a record of one name cannot both be visible: NAME { would be unclear. */
+static _Noreturn void fail_const_record(const Token *name) {
+    fail(name->line, name->col, "'%.*s' cannot be the name of a constant and of a record", (int)name->len, name->s);
+}
+
+static const Expr *check_const(Expr *e);
+
+/* "const" NAME "=" expr ";" */
+static void parse_const(void) {
+    if (module->nconsts++ == MAX_CONSTS) fail(tok.line, tok.col, "more than %d constants", MAX_CONSTS);
+    if (consts.count == MAX_ALL_CONSTS) fail(tok.line, tok.col, "more than %d constants in the program", MAX_ALL_CONSTS);
+    Const *k = new_entry(&consts);
+    next();
+    k->module = module;
+    k->name = expect_name("a constant name");
+    const Const *old = find_const(&k->name);
+    if (old && old->module == module) fail_duplicate("constant", "declared", &k->name, &old->name, module);
+    if (old)
+        fail(k->name.line, k->name.col, "constant '%.*s' is already declared in module '%s' (%s:%d:%d), which this file uses",
+             (int)k->name.len, k->name.s, old->module->name, old->module->path, old->name.line, old->name.col);
+    if (find_record(&k->name)) fail_const_record(&k->name);
+    expect(T_ASSIGN, "'='");
+    fn = NULL; /* a call is not in a function */
+    k->value = tok.kind == T_TEXT ? parse_operand() : check_const(parse_expr());
+    expect(T_SEMI, "';'");
+    consts.count++; /* from here on it can be used */
+}
 
 /* "record" NAME "{" NAME ":" TYPE { "," NAME ":" TYPE } "}" */
 static void parse_record(void) {
@@ -1185,6 +1390,7 @@ static void parse_record(void) {
     const Type *t = find_borrowed(&r->name);
     if (t && (t != &ty_host || host_type)) /* a v0.6 program can have a record Host */
         fail(r->name.line, r->name.col, "'%s' is a built-in type", t->name);
+    if (find_const(&r->name)) fail_const_record(&r->name);
     expect(T_LBRACE, "'{'");
     while (tok.kind != T_RBRACE || r->fields.count == 0) {
         if (r->fields.count > 0) expect(T_COMMA, "',' or '}'");
@@ -1203,7 +1409,7 @@ static void parse_record(void) {
     records.count++; /* from here on it can be used */
 }
 
-/* NAME "(" [ NAME ":" TYPE { "," NAME ":" TYPE } ] ")" "->" TYPE, after "fn" */
+/* NAME "(" [ NAME ":" TYPE { "," NAME ":" TYPE } ] ")" [ "->" TYPE ], after "fn" */
 static void parse_signature(void) {
     fn->module = module;
     fn->name = expect_name("a function name");
@@ -1224,9 +1430,13 @@ static void parse_signature(void) {
     }
     if (fn->host && fn->params.count == 0) fail(tok.line, tok.col, "the first parameter of a host function must be a Host");
     next();
-    expect(T_ARROW, "'->' and a return type");
-    if (fn->host && tok.kind == T_KTEXT) fail(tok.line, tok.col, "a host function returns an Int, a Bool or a record, not Text");
-    fn->ret = parse_type(false);
+    if (!v1 && tok.kind == (fn->host ? T_SEMI : T_LBRACE)) {
+        fn->ret = &ty_none;
+    } else {
+        expect(T_ARROW, "'->' and a return type");
+        if (fn->host && tok.kind == T_KTEXT) fail(tok.line, tok.col, "a host function returns an Int, a Bool or a record, not Text");
+        fn->ret = parse_type(false);
+    }
     Buf start = { 0 };
     add(&start, "%.*s(", (int)fn->name.len, fn->name.s);
     fn->usage = make_usage(start.s, &fn->params, ")");
@@ -1310,6 +1520,30 @@ static int directory_length(const char *path) {
     return slash ? (int)(slash + 1 - path) : 0;
 }
 
+/* The current file names module m now. Nothing in m can have the name of a constant that is visible already, and
+ * no constant of m that of a visible record. The file itself has declared nothing yet. */
+static void check_names(const Token *name, const Module *m) {
+    for (int i = 0; i < consts.count; i++) {
+        const Const *k = const_at(i);
+        if (k->module != m) continue;
+        const Const *old = find_const(&k->name);
+        if (old)
+            fail(name->line, name->col, "modules '%s' and '%s' both declare the constant '%.*s'; one file cannot use both", old->module->name,
+                 m->name, (int)k->name.len, k->name.s);
+        const Record *r = find_record(&k->name);
+        if (r)
+            fail(name->line, name->col, "'%.*s' is a record in module '%s' and a constant in module '%s'; one file cannot use both",
+                 (int)k->name.len, k->name.s, r->module->name, m->name);
+    }
+    for (int i = 0; i < records.count; i++) {
+        const Record *r = record_at(i);
+        const Const *k = r->module == m ? find_const(&r->name) : NULL;
+        if (k)
+            fail(name->line, name->col, "'%.*s' is a constant in module '%s' and a record in module '%s'; one file cannot use both",
+                 (int)r->name.len, r->name.s, k->module->name, m->name);
+    }
+}
+
 static const Module *load_module(const Token *name) {
     if (modules.count == MAX_MODULES) fail(name->line, name->col, "more than %d files in the program", MAX_MODULES);
     const char *given = module_at(0)->path;
@@ -1351,6 +1585,7 @@ static void parse_use(void) {
     if (m && !m->loaded) fail_cycle(&name, m);
     if (m && is_visible(m)) fail(name.line, name.col, "module '%s' is already used in this file", m->name);
     if (!m) m = load_module(&name);
+    check_names(&name, m);
     *(const Module **)new_entry(&module->uses) = m;
     module->uses.count++;
 }
@@ -1363,9 +1598,10 @@ static void parse_file(void) {
     while (at_use()) parse_use();
     do {
         if (at_record()) parse_record();
+        else if (at_const()) parse_const();
         else parse_function();
         if (v1 && tok.kind == T_FN) fail(tok.line, tok.col, "only one function per file");
-    } while (tok.kind == T_FN || at_record() || at_host());
+    } while (tok.kind == T_FN || at_record() || at_const() || at_host());
     if (at_use()) fail(tok.line, tok.col, "'use' must come first in the file, before every function and record");
     if (tok.kind != T_EOF)
         fail(tok.line, tok.col, "expected %s but found %s",
@@ -1465,6 +1701,28 @@ static void range_arith(Expr *e, Tok op, const Expr *a, const Expr *b) {
     }
 }
 
+/* a << n, if that fits. It is a * 2^n: the bits that go must all be copies of the sign, and the new sign too. */
+static bool shift_fits(int64_t a, int64_t n) { return (a < 0 ? ~(uint64_t)a : (uint64_t)a) >> (63 - n) == 0; }
+
+/* Range and safety of e = a op b for the bit operators. A result of & | ^ is known if it cannot be negative:
+ * by a constant on one side of &, and of the others by two operands that are not negative. */
+static void range_bits(Expr *e, Tok op, const Expr *a, const Expr *b) {
+    if (op == T_SHL || op == T_SHR) {
+        e->safe = b->lo >= 0 && b->hi <= 63 && (op == T_SHR || (shift_fits(a->lo, b->hi) && shift_fits(a->hi, b->hi)));
+        return;
+    }
+    e->safe = true;
+    if (op == T_AND_BITS) {
+        const bool left = is_constant(a) && a->lo >= 0, right = is_constant(b) && b->lo >= 0;
+        if (left || right) e->lo = 0;
+        if (left) e->hi = a->lo;
+        if (right) e->hi = min64(e->hi, b->lo);
+    } else if (a->lo >= 0 && b->lo >= 0) {
+        e->lo = e->hi = 0;
+        while (e->hi < max64(a->hi, b->hi)) e->hi = 2 * e->hi + 1; /* 1, 3, 7, ... up to the largest Int */
+    }
+}
+
 static void range_call(Expr *e) {
     Expr *const *x = e->args;
     if (e->fn == B_MIN) {
@@ -1498,6 +1756,7 @@ static void mark_lets(const Expr *e) {
     if (!e || e->kind == E_INDEX) return; /* an index inside an index is marked by its own check */
     if (e->kind == E_FIELD) return; /* a preflight does not look into the 'let' of a record */
     if (e->kind == E_FN_CALL) return; /* the range of its result does not depend on the arguments */
+    if (e->kind == E_FLIP || (e->kind == E_BIN && is_bits(e->op)) || (e->kind == E_CALL && e->fn >= B_NEW)) return; /* nor of these */
     if (e->kind == E_VAR && e->sym->let) e->sym->let->indexes = true;
     mark_lets(e->a);
     mark_lets(e->b);
@@ -1534,6 +1793,8 @@ static const Type *check_expr(Expr *e);
 static const Type *check_place(Expr *e) {
     if (e->kind != E_VAR) return check_expr(e);
     e->sym = lookup(&e->name);
+    for (int i = 0; !e->sym && i < consts.count; i++)
+        if (same_name(&const_at(i)->name, &e->name)) fail_if_hidden("constant", &e->name, const_at(i)->module);
     if (!e->sym) fail(e->line, e->col, "unknown name '%.*s'", (int)e->name.len, e->name.s);
     e->lo = e->sym->lo;
     e->hi = e->sym->hi;
@@ -1618,13 +1879,21 @@ static const Type *check_expr(Expr *e) {
                  (int)e->name.len, e->name.s);
         return a;
     case E_INDEX: return check_element(e);
-    case E_CALL: case E_FN_CALL: return check_call(e);
+    case E_CALL: case E_FN_CALL:
+        if (e->callee && !has_result(e->callee))
+            fail(e->line, e->col, "function '%.*s' has no result; its call is a statement: %.*s(...);", (int)e->callee->name.len,
+                 e->callee->name.s, (int)e->callee->name.len, e->callee->name.s);
+        return check_call(e);
     case E_FIELD: return check_field(e);
     case E_RECORD: return check_literal(e);
     case E_NEG:
         a = check_expr(e->a);
         if (a != &ty_int) fail(e->oline, e->ocol, "unary '-' needs an Int operand but got %s", a->name);
         range_arith(e, T_MINUS, &zero, e->a);
+        return e->type = &ty_int;
+    case E_FLIP:
+        a = check_expr(e->a);
+        if (a != &ty_int) fail(e->oline, e->ocol, "'~' needs an Int operand but got %s", a->name);
         return e->type = &ty_int;
     case E_NOT:
         a = check_expr(e->a);
@@ -1659,14 +1928,71 @@ static const Type *check_expr(Expr *e) {
         const char *hint = "";
         if (got == &ty_text && e->op == T_PLUS) hint = " (Text cannot be concatenated)";
         else if (got == &ty_text && is_compare(e->op)) hint = " (Text supports only == and !=)";
+        else if (got == &ty_bool && e->op == T_AND_BITS) hint = " (for Bool, use 'and')";
+        else if (got == &ty_bool && e->op == T_OR_BITS) hint = " (for Bool, use 'or')";
         fail(e->oline, e->ocol, "'%s' needs %s operands, but the %s side is %s%s", tok_text[e->op],
              want->name, a != want ? "left" : "right", got->name, hint);
     }
     if (is_arith(e->op)) range_arith(e, e->op, e->a, e->b);
+    if (is_bits(e->op)) range_bits(e, e->op, e->a, e->b);
     return e->type = want == &ty_bool || is_compare(e->op) ? &ty_bool : &ty_int;
 }
 
-static bool check_block(Stmt *s);
+/* The same Int in two's complement, without a cast of what does not fit. */
+static int64_t to_signed(uint64_t v) { return v <= INT64_MAX ? (int64_t)v : -(int64_t)(UINT64_MAX - v) - 1; }
+
+/* The value of an Int constant, by the rules of the operators. What stops a function is an error here. */
+static int64_t constant_value(const Expr *e) {
+    int64_t a, b, r = 0;
+    switch (e->kind) {
+    case E_INT: return e->ival;
+    case E_FLIP: return -1 - constant_value(e->a);
+    case E_NEG:
+        if (!fits(T_MINUS, 0, constant_value(e->a), &r)) fail(e->oline, e->ocol, "Int overflow in a constant");
+        return r;
+    case E_CALL:
+        if (e->fn != B_WRAP_ADD && e->fn != B_WRAP_MUL) break;
+        a = constant_value(e->args[0]);
+        b = constant_value(e->args[1]);
+        return to_signed(e->fn == B_WRAP_ADD ? (uint64_t)a + (uint64_t)b : (uint64_t)a * (uint64_t)b);
+    case E_BIN:
+        if (!is_arith(e->op) && !is_bits(e->op)) break;
+        a = constant_value(e->a);
+        b = constant_value(e->b);
+        if ((e->op == T_SLASH || e->op == T_PERCENT) && b == 0) fail(e->oline, e->ocol, "division by zero in a constant");
+        if ((e->op == T_SHL || e->op == T_SHR) && (b < 0 || b > 63))
+            fail(e->oline, e->ocol, "the shift count in a constant is %" PRId64 "; it must be 0 to 63", b);
+        if ((is_arith(e->op) && e->op < T_SLASH && !fits(e->op, a, b, &r)) || (e->op == T_SLASH && a == INT64_MIN && b == -1)
+            || (e->op == T_SHL && !shift_fits(a, b)))
+            fail(e->oline, e->ocol, "Int overflow in a constant");
+        switch (e->op) {
+        case T_SLASH: return a / b;
+        case T_PERCENT: return b == -1 ? 0 : a % b;
+        case T_AND_BITS: return to_signed((uint64_t)a & (uint64_t)b);
+        case T_OR_BITS: return to_signed((uint64_t)a | (uint64_t)b);
+        case T_XOR: return to_signed((uint64_t)a ^ (uint64_t)b);
+        case T_SHL: return to_signed((uint64_t)a << b);
+        case T_SHR: return a < 0 ? -1 - (int64_t)((uint64_t)(-1 - a) >> b) : (int64_t)((uint64_t)a >> b);
+        default: return r; /* + - * */
+        }
+    default: break;
+    }
+    fail(e->line, e->col, "an Int constant is made of Int literals, constants declared above, - + * / %% ~ & | ^ << >>, wrap_add and wrap_mul");
+}
+
+/* The value of a constant that is not a Text literal. */
+static const Expr *check_const(Expr *e) {
+    const Type *t = check_expr(e);
+    if (t == &ty_text) fail(e->line, e->col, "a Text constant is one literal");
+    if (t != &ty_int) fail(e->line, e->col, "a constant is an Int or a Text, but this value is %s", t->name);
+    Expr *value = new_expr(E_INT, e->line, e->col);
+    value->ival = constant_value(e);
+    return value;
+}
+
+typedef enum { FALLS, LEAVES, RETURNS } Flow; /* past its end; out of the loop or its pass; out of the function */
+static Flow min_flow(Flow a, Flow b) { return a < b ? a : b; }
+static Flow check_block(Stmt *s);
 
 /* A name as the target of an assignment must be a visible var. */
 static void check_target(Expr *e) {
@@ -1709,15 +2035,43 @@ static void check_for(Stmt *s, const Type *start) {
     scope = old;
 }
 
-/* Returns true when every path through the block ends in a return. */
-static bool check_block(Stmt *s) {
+/* A call as a statement: of a function without a result, or of one with a result after "drop". */
+static void check_call_stmt(Expr *e, bool drop) {
+    const Fn *f = e->callee;
+    const char *name = f ? f->name.s : builtins[e->fn].name;
+    const int len = f ? (int)f->name.len : (int)strlen(name);
+    if (drop && f && !has_result(f))
+        fail(e->line, e->col, "function '%.*s' has no result to drop; write: %.*s(...);", len, name, len, name);
+    if (!drop && (!f || has_result(f)))
+        fail(e->line, e->col, "function '%.*s' returns %s, and such a call is not a statement; use its result, for example: "
+             "let result = %.*s(...); or write: drop %.*s(...);", len, name, (f ? f->ret : builtins[e->fn].result)->name, len, name, len, name);
+    check_call(e);
+}
+
+/* Where the paths through the block go: FALLS if one of them reaches its end, RETURNS if all of them return. */
+static Flow check_block(Stmt *s) {
     Sym *const old = scope;
-    bool returned = false;
+    Flow flow = FALLS;
     for (; s; s = s->next) {
-        if (returned)
+        if (flow == RETURNS)
             fail(s->line, s->col, "unreachable statement: every path before it has already returned");
-        if (s->kind == S_ASSIGN) {
+        if (flow == LEAVES)
+            fail(s->line, s->col, "unreachable statement: every path before it ends in 'break', 'continue' or 'return'");
+        switch (s->kind) {
+        case S_ASSIGN:
             check_assign(s);
+            continue;
+        case S_BREAK: case S_CONTINUE:
+            flow = LEAVES;
+            continue;
+        case S_CALL: case S_DROP:
+            check_call_stmt(s->e, s->kind == S_DROP);
+            continue;
+        default:
+            break;
+        }
+        if (!s->e) { /* return; */
+            flow = RETURNS;
             continue;
         }
         const Type *t = check_expr(s->e);
@@ -1726,17 +2080,17 @@ static bool check_block(Stmt *s) {
             if (s->type && s->type != t)
                 fail(s->e->line, s->e->col, "'%.*s' is declared %s but its value is %s", (int)s->name.len, s->name.s,
                      s->type->name, t->name);
-            if (s->kind == S_VAR && t != &ty_int)
-                fail(s->e->line, s->e->col, "a 'var' holds an Int, but this value is %s; use 'let'", t->name);
+            if (s->kind == S_VAR && is_record(t))
+                fail(s->e->line, s->e->col, "a 'var' holds an Int, a Bool or a Text, but this value is %s; use 'let'", t->name);
             s->sym = define(&s->name, t, s->kind == S_VAR ? K_VAR : K_LET);
-            if (s->kind == S_VAR) break; /* any Int: a loop can assign it later */
+            if (s->kind == S_VAR) break; /* any value: a loop can assign it later */
             s->sym->lo = s->e->lo;
             s->sym->hi = s->e->hi;
             s->sym->let = s;
             s->prev = last_let;
             last_let = s;
             break;
-        case S_ASSIGN: /* done above */
+        case S_ASSIGN: case S_BREAK: case S_CONTINUE: case S_CALL: case S_DROP: /* done above */
             break;
         case S_FOR:
             check_for(s, t);
@@ -1747,13 +2101,13 @@ static bool check_block(Stmt *s) {
                      fn->name.s, fn->ret->name, t->name);
             fn->lo = min64(fn->lo, s->e->lo);
             fn->hi = max64(fn->hi, s->e->hi);
-            returned = true;
+            flow = RETURNS;
             break;
         case S_IF:
             if (t != &ty_bool)
                 fail(s->e->line, s->e->col, "'if' condition must be Bool but is %s", t->name);
-            returned = check_block(s->then_body);
-            if (!s->has_else || !check_block(s->else_body)) returned = false;
+            flow = check_block(s->then_body);
+            flow = s->has_else ? min_flow(flow, check_block(s->else_body)) : FALLS;
             break;
         case S_WHILE:
             if (t != &ty_bool)
@@ -1763,26 +2117,29 @@ static bool check_block(Stmt *s) {
         }
     }
     scope = old; /* names defined in the block go out of scope */
-    return returned;
+    return flow;
 }
 
 static void check_file(void) {
     Fn *last = NULL;
     for (int f = 0; f < fns.count; f++) {
         fn = fn_at(f);
-        g_path = fn->module->path;
+        module = fn->module;
+        g_path = module->path;
         if (fn->module == module_at(0) && (!last || last->host || !fn->host)) last = fn;
         fn->lo = fn->host ? INT64_MIN : INT64_MAX; /* a host function can give any Int; of others, no 'return' seen yet */
         fn->hi = fn->host ? INT64_MAX : INT64_MIN;
         scope = NULL;
         for (int i = 0; i < fn->params.count; i++) define(&member(&fn->params, i)->name, member(&fn->params, i)->type, K_PARAM);
-        if (!fn->host && !check_block(fn->body))
+        if (!fn->host && check_block(fn->body) != RETURNS) fn->reaches_end = true;
+        if (fn->reaches_end && has_result(fn))
             fail(fn->end_line, fn->end_col, "function '%.*s' can reach its end without a 'return'; every path must return %s",
                  (int)fn->name.len, fn->name.s, fn->ret->name);
     }
     for (const Stmt *s = last_let; s; s = s->prev) /* a 'let' mentions only earlier ones */
         if (s->indexes) mark_lets(s->e);
     fn = last;
+    module = module_at(0);
 }
 
 /* ---------- C emitter ---------- */
@@ -1791,7 +2148,11 @@ static int ntmp;
 
 /* What a generated function can return. The number is the place in this list. The C
  * always defines the first three, and the others if something in the program can give them. */
-typedef enum { ST_OK, ST_OVERFLOW, ST_DIV_ZERO, ST_INDEX, ST_NARROW, ST_TRANSFER, ST_STEP, ST_CLAMP, ST_HOST, NSTATUSES } Status;
+typedef enum {
+    ST_OK, ST_OVERFLOW, ST_DIV_ZERO, ST_INDEX, ST_NARROW, ST_TRANSFER, ST_STEP, ST_CLAMP, ST_HOST,
+    ST_SHIFT = 10, /* 9 is reserved for conversions of F32 and F64 */
+    NSTATUSES
+} Status;
 static const struct { const char *name, *text; } statuses[NSTATUSES] = {
     [ST_OK] = { "OK_OK", NULL },
     [ST_OVERFLOW] = { "OK_OVERFLOW", "Int overflow" },
@@ -1802,6 +2163,7 @@ static const struct { const char *name, *text; } statuses[NSTATUSES] = {
     [ST_STEP] = { "OK_STEP", "loop step is not positive" },
     [ST_CLAMP] = { "OK_CLAMP", "clamp with lo above hi" },
     [ST_HOST] = { "OK_HOST", "a function of the C program failed" },
+    [ST_SHIFT] = { "OK_SHIFT", "shift count not in 0..63" },
 };
 
 /* ---------- helpers ---------- */
@@ -1958,6 +2320,29 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
         "    *hi = ah > bh ? ah : bh;\n"
         "    return OK_OK;\n"
         "}\n" },
+    /* C defines what bits do only for unsigned numbers. Compilers see that this function does nothing. */
+    [H_SIGNED] = { "signed",
+        "/* The Int with these bits. Nothing here is a cast of a number that does not fit. */\n"
+        "static int64_t ok_signed(uint64_t v) { return v <= INT64_MAX ? (int64_t)v : -(int64_t)(UINT64_MAX - v) - 1; }\n" },
+    [H_SHIFT_DOWN] = { "shift_down",
+        "/* a / 2^n, rounded down, for n in 0..63. */\n"
+        "static int64_t ok_shift_down(int64_t a, int64_t n) {\n"
+        "    return a < 0 ? -1 - (int64_t)((uint64_t)(-1 - a) >> n) : (int64_t)((uint64_t)a >> n);\n"
+        "}\n" },
+    [H_SHL] = { "shl",
+        "/* a * 2^n. The bits of a that go, and the one that becomes the sign, must all be like the sign of a. */\n"
+        "static int ok_shl(int64_t a, int64_t n, int64_t *r) {\n"
+        "    if (n < 0 || n > 63) return OK_SHIFT;\n"
+        "    if ((a < 0 ? ~(uint64_t)a : (uint64_t)a) >> (63 - n) != 0) return OK_OVERFLOW;\n"
+        "    *r = ok_signed((uint64_t)a << n);\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_SHR] = { "shr",
+        "static int ok_shr(int64_t a, int64_t n, int64_t *r) {\n"
+        "    if (n < 0 || n > 63) return OK_SHIFT;\n"
+        "    *r = ok_shift_down(a, n);\n"
+        "    return OK_OK;\n"
+        "}\n" },
 };
 
 typedef struct {
@@ -1971,6 +2356,9 @@ static const char *use(Helper h) {
     used.helper[h] = true;
     if (h == H_MUL_RANGE) use(H_MUL);
     if (h == H_CLAMP) used.status[ST_CLAMP] = true;
+    if (h == H_SHL) use(H_SIGNED);
+    if (h == H_SHR) use(H_SHIFT_DOWN);
+    if (h == H_SHL || h == H_SHR) used.status[ST_SHIFT] = true;
     return helpers[h].name;
 }
 
@@ -2013,9 +2401,10 @@ static void put_text(const char *s, size_t len) {
  * status is a name of the list above, or ok_e for what a call has just given. */
 static void put_exit(const char *status) { put("return %s;\n", status); }
 
-/* The end of a function that has computed its result. */
+/* The end of a function that has computed its result, or has none: NULL. */
 static void put_return(int in, const char *result) {
-    put_at(in, "*ok_out = %s;\n%*s", result, 4 * in, "");
+    if (result) put_at(in, "*ok_out = %s;\n", result);
+    put("%*s", 4 * in, "");
     put_exit(statuses[ST_OK].name);
 }
 
@@ -2227,7 +2616,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         a = preflight_expr(e->b, true, in);
         prove_index(e, &a, in);
         return constants(e->lo, e->hi);
-    case E_NOT:
+    case E_NOT: case E_FLIP:
         preflight_expr(e->a, false, in);
         return no_range();
     case E_NEG:
@@ -2246,6 +2635,10 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         if (e->fn == B_READ_AT || e->fn == B_WRITE_AT || e->fn == B_SYNC) {
             pre.files = true;
             return no_range();
+        }
+        if (e->fn >= B_NEW) { /* the same as for the bit operators below */
+            for (int i = 0; i < e->nargs; i++) preflight_expr(e->args[i], false, in);
+            return wanted ? static_range(e->lo, e->hi) : no_range();
         }
         a = preflight_expr(e->args[0], wanted, in);
         b = preflight_expr(e->args[1], wanted, in);
@@ -2274,6 +2667,11 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         for (int i = 0; i < e->nargs; i++) preflight_expr(e->args[i], false, in);
         return wanted ? static_range(e->lo, e->hi) : no_range();
     default: /* E_BIN */
+        if (is_bits(e->op)) { /* the checker may know a range of the result; the operands can be anything, and can trap */
+            preflight_expr(e->a, false, in);
+            preflight_expr(e->b, false, in);
+            return wanted ? static_range(e->lo, e->hi) : no_range();
+        }
         if (!is_arith(e->op)) wanted = false;
         a = preflight_expr(e->a, wanted, in);
         b = preflight_expr(e->b, wanted, in);
@@ -2338,8 +2736,10 @@ static void preflight_block(Stmt *s, int in) {
             preflight_expr(s->e, false, in);
             preflight_block(s->then_body, in);
             break;
-        case S_RETURN:
-            preflight_expr(s->e, false, in);
+        case S_RETURN: case S_CALL: case S_DROP:
+            if (s->e) preflight_expr(s->e, false, in);
+            break;
+        case S_BREAK: case S_CONTINUE: /* the ranges cover all passes, also those that do not run */
             break;
         }
     }
@@ -2440,6 +2840,9 @@ static const char *gen_call(const Expr *e, int in) {
         put_at(in, "int64_t %s;\n", t);
         put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(H_CLAMP), arg[0], arg[1], arg[2], t);
         break;
+    case B_WRAP_ADD: case B_WRAP_MUL:
+        put_at(in, "const int64_t %s = ok_%s((uint64_t)%s %s (uint64_t)%s);\n", t, use(H_SIGNED), arg[0], e->fn == B_WRAP_ADD ? "+" : "*", arg[1]);
+        break;
     default: /* read_at, write_at */
         put_at(in, "int64_t %s;\n", t);
         put_checked(in, "ok_%s(%s, %s, %s, %s, &%s)", use(e->fn == B_READ_AT ? H_READ_AT : H_WRITE_AT), arg[0], arg[1], arg[2], arg[3], t);
@@ -2453,14 +2856,17 @@ static const char *gen_call(const Expr *e, int in) {
  * function is not one of ours: whatever it is, if not 0, the caller gives OK_HOST. */
 static const char *gen_fn_call(const Expr *e, int in) {
     const Fn *f = e->callee;
-    const char *args = "";
-    for (int i = 0; i < e->nargs; i++) args = text("%s%s, ", args, gen_arg(e->args[i], parameter(e, i), in));
-    const char *t = new_temp();
+    const char *args = "", *t = NULL;
+    for (int i = 0; i < e->nargs; i++) args = text("%s%s%s", args, i ? ", " : "", gen_arg(e->args[i], parameter(e, i), in));
     const int len = (int)f->name.len;
-    put_at(in, "%s%s = %s;\n", f->ret->c, t, is_record(f->ret) ? "{ 0 }" : "0");
-    if (f->host) put_trap(ST_HOST, in, "ok_host_%.*s(%s&%s) != 0", len, f->name.s, args, t);
-    else put_checked(in, "ok_fn_%.*s(%s&%s)", len, f->name.s, args, t);
-    return t;
+    if (has_result(f)) {
+        t = new_temp();
+        put_at(in, "%s%s = %s;\n", f->ret->c, t, is_record(f->ret) ? "{ 0 }" : "0");
+        args = text("%s%s&%s", args, e->nargs ? ", " : "", t);
+    }
+    if (f->host) put_trap(ST_HOST, in, "ok_host_%.*s(%s) != 0", len, f->name.s, args);
+    else put_checked(in, "ok_fn_%.*s(%s)", len, f->name.s, args);
+    return t; /* NULL without a result */
 }
 
 static const char *gen_literal(const Expr *e, int in) {
@@ -2492,6 +2898,29 @@ static const char *gen_arith(const Expr *e, Tok op, const Expr *x, const char *a
     } else {
         put_at(in, "int64_t %s;\n", t);
         put_checked(in, "ok_%s(%s, %s, &%s)", use(by_op[op - T_PLUS]), a, b, t);
+    }
+    return t;
+}
+
+/* A new temporary = a op b for a bit operator. The operations are on unsigned numbers. A known range starts
+ * at 0, so the result then needs no more than a cast. */
+static const char *gen_bits(const Expr *e, const char *a, const char *b, int in) {
+    const char *t = new_temp(), *op = tok_text[e->op];
+    const bool shift = e->op == T_SHL || e->op == T_SHR;
+    if (shift && !e->safe) {
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, %s, &%s)", use(e->op == T_SHL ? H_SHL : H_SHR), a, b, t);
+    } else if (e->op == T_SHR && e->a->lo < 0) {
+        put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(H_SHIFT_DOWN), a, b);
+    } else if (shift && e->a->lo >= 0) {
+        put_at(in, "const int64_t %s = (int64_t)((uint64_t)%s %s %s);\n", t, a, op, b);
+    } else if (is_small(e) && is_small(e->a) && is_small(e->b)) {
+        put_at(in, "const int32_t %s = (int32_t)((uint32_t)%s %s (uint32_t)%s);\n", t, a, op, b);
+    } else if (e->lo >= 0) {
+        put_at(in, "const %s%s = (%s)((uint64_t)%s %s (uint64_t)%s);\n", is_small(e) ? "int32_t " : "int64_t ", t,
+               is_small(e) ? "int32_t" : "int64_t", a, op, b);
+    } else {
+        put_at(in, "const int64_t %s = ok_%s((uint64_t)%s %s (uint64_t)%s);\n", t, use(H_SIGNED), a, op, b);
     }
     return t;
 }
@@ -2528,6 +2957,11 @@ static const char *gen_expr(const Expr *e, int in) {
     case E_NEG:
         a = gen_expr(e->a, in);
         return gen_arith(e, T_MINUS, NULL, "INT64_C(0)", e->a, a, in);
+    case E_FLIP:
+        a = gen_expr(e->a, in);
+        t = new_temp();
+        put_at(in, "const int64_t %s = ok_%s(~(uint64_t)%s);\n", t, use(H_SIGNED), a);
+        return t;
     case E_NOT:
         a = gen_expr(e->a, in);
         t = new_temp();
@@ -2571,6 +3005,7 @@ static const char *gen_expr(const Expr *e, int in) {
     }
     b = gen_expr(e->b, in);
     if (is_arith(e->op)) return gen_arith(e, e->op, e->a, a, e->b, b, in);
+    if (is_bits(e->op)) return gen_bits(e, a, b, in);
     if (e->a->type == &ty_int && is_small(e->a) && is_small(e->b)) { /* comparisons */
         cast = "(int32_t)";
     } else if (e->a->type == &ty_int) { /* C compilers warn about an int32_t and a constant beyond it */
@@ -2675,8 +3110,21 @@ static void gen_block(Stmt *s, int in) {
             gen_let(s, in);
             break;
         case S_RETURN:
-            value = gen_expr(s->e, in);
+            value = s->e ? gen_expr(s->e, in) : NULL;
             put_return(in, value);
+            break;
+        case S_BREAK:
+            put_at(in, "break;\n");
+            break;
+        case S_CONTINUE:
+            put_at(in, "continue;\n");
+            break;
+        case S_CALL:
+            gen_fn_call(s->e, in);
+            break;
+        case S_DROP:
+            value = gen_expr(s->e, in);
+            put_at(in, "(void)%s;\n", value);
             break;
         case S_IF:
             value = gen_expr(s->e, in);
@@ -2704,18 +3152,22 @@ static void gen_block(Stmt *s, int in) {
 
 /* ---------- C file and header ---------- */
 
-static void print_signature(const Fn *f) { printf("%sfn %s -> %s", f->host ? "host " : "", f->usage, f->ret->name); }
+static void print_signature(const Fn *f) {
+    printf("%sfn %s%s%s", f->host ? "host " : "", f->usage, has_result(f) ? " -> " : "", f->ret->name);
+}
 
 static void print_c_signature(const Fn *f) {
     printf("int ok_%s_%.*s(", f->host ? "host" : "fn", (int)f->name.len, f->name.s);
     for (int i = 0; i < f->params.count; i++) {
         const Member *p = member(&f->params, i);
         const int len = (int)p->name.len;
-        if (is_record(p->type)) printf("const %s*ok_p_%.*s, ", p->type->c, len, p->name.s);
-        else printf("%sok_v_%.*s, ", p->type->c, len, p->name.s);
-        if (is_buffer(p->type)) printf("int64_t ok_n_%.*s, ", len, p->name.s);
+        if (i > 0) printf(", ");
+        if (is_record(p->type)) printf("const %s*ok_p_%.*s", p->type->c, len, p->name.s);
+        else printf("%sok_v_%.*s", p->type->c, len, p->name.s);
+        if (is_buffer(p->type)) printf(", int64_t ok_n_%.*s", len, p->name.s);
     }
-    printf("%s*ok_out)", f->ret->c);
+    if (has_result(f)) printf("%s%s*ok_out)", f->params.count ? ", " : "", f->ret->c);
+    else printf("%s)", f->params.count ? "" : "void");
 }
 
 /* The C types of the records. The host can include the headers of several files,
@@ -2745,6 +3197,13 @@ static void print_declaration(const Fn *f) {
     puts(";");
 }
 
+/* One more sentence for the comment about ok_out, if the program needs it. */
+static const char *no_result_note(bool host) {
+    for (int i = 0; i < fns.count; i++)
+        if (fn_at(i)->host == host && !has_result(fn_at(i))) return "\n * One without a result has no ok_out.";
+    return "";
+}
+
 static bool has_host(void) { /* a host function */
     for (int i = 0; i < fns.count; i++)
         if (fn_at(i)->host) return true;
@@ -2756,8 +3215,8 @@ static void print_host(void) {
     if (!host_type) return;
     puts("/* The context of the C program behind a Host. Never NULL; only passed on. */\ntypedef struct ok_host ok_host;\n");
     if (!has_host()) return;
-    puts("/* The C program defines these. Each returns 0 and stores the result in *ok_out. Any\n"
-         " * other status stops the function that called it, which then returns 8 (OK_HOST). */");
+    printf("/* The C program defines these. Each returns 0 and stores the result in *ok_out. Any\n"
+           " * other status stops the function that called it, which then returns 8 (OK_HOST).%s */\n", no_result_note(true));
     for (int i = 0; i < fns.count; i++)
         if (fn_at(i)->host) print_declaration(fn_at(i));
     puts("");
@@ -2778,8 +3237,8 @@ static void emit_header(void) {
     puts("\n#include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     print_records();
     print_host();
-    puts("/* Each function returns 0 and stores the result in *ok_out, or returns another\n"
-         " * status and leaves *ok_out untouched. ok_n_ is a length in elements. */");
+    printf("/* Each function returns 0 and stores the result in *ok_out, or returns another\n"
+           " * status and leaves *ok_out untouched. ok_n_ is a length in elements.%s */\n", no_result_note(false));
     for (int i = 0; i < fns.count; i++)
         if (!fn_at(i)->host) print_declaration(fn_at(i));
     puts("\n#ifdef __cplusplus\n}\n#endif\n#endif");
@@ -2916,6 +3375,7 @@ static void emit_file(void) {
         if (has_borrowed(f)) borrowed = true;
         f->code = body.len;
         gen_block(f->body, 1);
+        if (f->reaches_end) put_return(1, NULL);
         f->code_len = body.len - f->code;
     }
     if (borrowed) used.status[ST_INDEX] = used.status[ST_NARROW] = used.status[ST_TRANSFER] = true;
@@ -2947,9 +3407,9 @@ static void emit_file(void) {
     print_host();
     puts(fns.count == 1 ? "/* The function itself. Returns OK_OK and stores the result in *ok_out, or"
                         : "/* The functions. Each returns OK_OK and stores the result in *ok_out, or");
-    puts(more ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
-                " * data written before that stay written. ok_n_ is a length in elements. */"
-              : " * returns OK_OVERFLOW / OK_DIV_ZERO and leaves *ok_out untouched. */");
+    printf("%s%s */\n", more ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
+                              " * data written before that stay written. ok_n_ is a length in elements."
+                            : " * returns OK_OVERFLOW / OK_DIV_ZERO and leaves *ok_out untouched.", no_result_note(false));
     for (int i = 0; i < fns.count; i++) {
         if (fn_at(i)->host) continue;
         if (i > 0) puts("");
@@ -2961,6 +3421,8 @@ static void emit_file(void) {
         puts("\n/* No command-line wrapper: only native code can pass Bytes, Samples and File. */");
     else if (has_record(fn))
         puts("\n/* No command-line wrapper: only native code can pass and receive records. */");
+    else if (!has_result(fn))
+        puts("\n/* No command-line wrapper: the function has no result to print. */");
     else
         emit_main();
 }
