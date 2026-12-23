@@ -50,6 +50,7 @@ base, fuzz = v7.base, v7.fuzz
 from run import BUILDS, CC, C_FLAGS, build, check, run
 import cases
 import float_model
+import guarded
 import legacy
 import malformed
 import model
@@ -215,7 +216,7 @@ class Tests(v7.Tests):
             [re.sub(r" bool (ok_w\d+) = true", r" bool \1 = false", text)] * (twin and " bool ok_w" in text)  # not narrow
         for mode in self.modes:
             for i, t in enumerate(texts):
-                (self.tmp / "table.gen.c").write_text(t)
+                (self.tmp / "table.gen.c").write_text(guarded.guarded(t)[0] if any("sanitize" in flag for flag in mode) else t)
                 build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "table", self.tmp / "table.c", self.compile_module("table", mode))
                 r = run(self.tmp / "table")
                 check(r.returncode == 0 and not r.stdout and not r.stderr, f"{about} {mode}{['', ' without fast copies', ' without narrow copies'][i]}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}")
@@ -258,15 +259,15 @@ class Tests(v7.Tests):
             print(f"{len(functions)} functions with operators, {len(functions) * len(EDGES) ** 2} calls, "
                   f"{sum(s != 0 for row in rows for s, _ in row)} with a runtime error")
 
-    def operator_file(self, functions, rows):
-        source = "".join(f"fn f{i}(a: Int, b: Int) -> Int {{ {text} }}\n" for i, (text, _) in enumerate(functions))
+    def operator_file(self, functions, rows, form="fn op{i}(a: Int, b: Int) -> Int {{ {text} }}\n"):
+        source = "".join(form.format(i=i, text=text) for i, (text, _) in enumerate(functions))
         path = self.program({"ops": source})
-        self.generate(path)
+        text = self.generate(path).read_text()
         (self.tmp / "ops.c").write_text('#include "ops.h"\n#include <stdio.h>\n'
             f"static const int64_t edges[] = {{ {', '.join(map(c_int, EDGES))} }};\n"
             f"static const struct {{ int status; int64_t value; }} want[][{len(EDGES) ** 2}] = {{\n"
             + ",\n".join("{ " + ", ".join(f"{{ {s}, {c_int(v if s == 0 else 77)} }}" for s, v in row) + " }" for row in rows) + " };\n"
-            f"static int (*const fns[])(int64_t, int64_t, int64_t *) = {{ {', '.join(f'ok_fn_f{i}' for i in range(len(functions)))} }};\n"
+            f"static int (*const fns[])(int64_t, int64_t, int64_t *) = {{ {', '.join(f'ok_fn_op{i}' for i in range(len(functions)))} }};\n"
             "int main(void) {\n    int bad = 0;\n"
             f"    for (int f = 0; f < {len(functions)}; f++)\n        for (int i = 0; i < {len(EDGES) ** 2}; i++) {{\n            int64_t r = 77;\n"
             f"            const int64_t a = edges[i / {len(EDGES)}], b = edges[i % {len(EDGES)}];\n            const int status = fns[f](a, b, &r);\n"
@@ -276,7 +277,8 @@ class Tests(v7.Tests):
         for mode in self.modes:
             build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "ops", self.tmp / "ops.c", self.compile_module("ops", mode))
             r = run(self.tmp / "ops")
-            check(r.returncode == 0 and not r.stdout and not r.stderr, f"operators {mode}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}\n{source[:200]}")
+            check(r.returncode == 0 and not r.stdout and not r.stderr, f"operators {mode}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}\n{source[:300]}")
+        return text
 
     def constants(self):
         """A constant is what the same operators give in a function, or an error where the function stops."""

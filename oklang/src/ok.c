@@ -410,7 +410,7 @@ typedef enum {
     H_TO_INT, H_ROUND_EVEN, H_ROUND_SAT, H_F32_BITS, H_F32_FROM_BITS,
     H_GET_I8, H_GET_U16, H_GET_U32, H_GET_I32, H_GET_U64, H_GET_I64, H_GET_F32, H_GET_F64,
     H_PUT_I8, H_PUT_U16, H_PUT_U32, H_PUT_I32, H_PUT_U64, H_PUT_I64, H_PUT_F32, H_PUT_F64,
-    H_SLICE, H_COPY, H_TEXT_LEN, H_TEXT_IS,
+    H_SLICE, H_COPY, H_TEXT_LEN, H_TEXT_IS, H_COUNTER,
     NHELPERS
 } Helper;
 
@@ -487,6 +487,7 @@ static bool is_wide(const Type *stored) { return stored->lo < INT32_MIN || store
 static bool is_u64(const Type *stored) { return stored->get == H_GET_U64; }
 
 static bool typed_buffers; /* whether the program has any with a type of v0.8 */
+static bool bit_operators; /* or an operator on bits */
 
 /* The type T[] or mut T[], or T[size] of an array or a table. */
 static const Type *buffer_type(const Type *elem, bool writable, int64_t size) {
@@ -614,11 +615,14 @@ typedef struct Sym {
     const Type *type;
     SymKind kind;
     int64_t lo, hi;     /* Int: range of its values */
+    int64_t low, high;  /* and the closer one of Expr */
     struct Stmt *let;   /* K_LET */
     struct Sym *outer;  /* the one before it that is still visible */
     int visible;        /* how many are visible, this one included */
     int loop;           /* the last preflight of a loop that contains the definition */
     Range range;        /* what that preflight knows about its value */
+    int narrow;         /* K_INDEX: the last preflight of a loop whose narrow copy computes with it in int32_t */
+    const char *counter; /* and the int32_t with its value, while that copy is written; else NULL */
     const char *c;      /* K_TABLE: its name in C */
     bool used;          /* K_TABLE: whether the C mentions it */
 } Sym;
@@ -661,6 +665,13 @@ typedef struct Expr {
     int proven;         /* the last loop preflight whose success proves the same; E_INDEX: that the index is valid;
                          * f32 and f64 of an Int: that it fits in int32_t */
     int narrow;         /* + - *: the last loop preflight that says whether both operands and the result fit in int32_t */
+    int64_t low, high;  /* Int: lo..hi, or less of it, and 'safe' by these ranges; only loops with a fast copy use */
+    bool sure;          /* them: see "closer ranges" */
+    bool masked;        /* >>: nobody looks at the bits that come from the sign */
+    int grouped;        /* E_INDEX: the last loop preflight that has put it into this group; see "neighbours" */
+    struct Group *group;
+    struct Expr *rest;  /* and its index is rest + offset */
+    int64_t offset;
 } Expr;
 
 /* The name that a place starts with. */
@@ -684,6 +695,7 @@ typedef struct Stmt {
     Expr *e3;           /* S_FOR step, or NULL */
     int64_t lo, hi;     /* S_FOR: range of the loop index */
     bool never;         /* S_FOR: the ranges prove that the body never runs */
+    int counted;        /* S_FOR: the last loop preflight that says whether start and end fit in int32_t */
     bool indexes;       /* S_LET: an index or the bound of a loop depends on it */
     struct Stmt *prev;  /* S_LET: the one before it in the source */
     struct Stmt *then_body, *else_body; /* S_IF, S_FOR, S_WHILE; else-if is a one-statement body */
@@ -936,6 +948,7 @@ static Expr *binary(const Token *op, Expr *a, Expr *b) {
     e->ocol = op->col;
     e->a = a;
     e->b = b;
+    bit_operators |= is_bits(op->kind);
     e->depth = 1 + (a->depth > b->depth ? a->depth : b->depth);
     if (e->depth > MAX_DEPTH)
         fail(op->line, op->col, "expression nests more than %d operations; split it with 'let'", MAX_DEPTH);
@@ -1980,6 +1993,9 @@ static void range_arith(Expr *e, Tok op, const Expr *a, const Expr *b) {
     }
 }
 
+/* The same Int in two's complement, without a cast of what does not fit. */
+static int64_t to_signed(uint64_t v) { return v <= INT64_MAX ? (int64_t)v : -(int64_t)(UINT64_MAX - v) - 1; }
+
 /* a << n, if that fits. It is a * 2^n: the bits that go must all be copies of the sign, and the new sign too. */
 static bool shift_fits(int64_t a, int64_t n) { return (a < 0 ? ~(uint64_t)a : (uint64_t)a) >> (63 - n) == 0; }
 
@@ -2066,6 +2082,112 @@ static void mark_lets(const Expr *e) {
     mark_lets(e->b);
     mark_lets(e->c);
     for (int i = 0; i < e->nargs; i++) mark_lets(e->args[i]);
+}
+
+/* ---------- closer ranges ---------- */
+
+/* The checker says little about the result of a bit operator: nothing about a shift, and nothing about an | or ^ of
+ * shifts. What it says decides about all C, so it stays like that. Loops with a fast copy need more: bytes that
+ * are put together with | and << must be known to fit in int32_t. So each Int has a second range, low..high. It
+ * is computed by the same rules from the second ranges of the operands, and by better ones for & | ^ << >>. Without these
+ * operators it is the first one. Only a preflight and the fast copies behind it use it: see low(). */
+
+/* Shifts a, which is known to fit. */
+static int64_t shifted(int64_t a, int64_t n) { return to_signed((uint64_t)a << n); }
+static int64_t shifted_down(int64_t a, int64_t n) { return a < 0 ? -1 - (int64_t)((uint64_t)(-1 - a) >> n) : (int64_t)((uint64_t)a >> n); }
+
+static void range_bits_closer(Expr *e, Tok op, const Expr *a, const Expr *b) {
+    range_bits(e, op, a, b);
+    if (op == T_AND_BITS && (a->lo >= 0 || b->lo >= 0)) { /* it has no bit that the operand does not have */
+        e->lo = 0;
+        e->hi = a->lo < 0 ? b->hi : b->lo < 0 ? a->hi : min64(a->hi, b->hi);
+    } else if (op == T_SHL && e->safe) { /* more bits: further from 0 */
+        e->lo = shifted(a->lo, a->lo < 0 ? b->hi : b->lo);
+        e->hi = shifted(a->hi, a->hi < 0 ? b->lo : b->hi);
+    } else if (op == T_SHR && e->safe) {
+        e->lo = shifted_down(a->lo, a->lo < 0 ? b->lo : b->hi);
+        e->hi = shifted_down(a->hi, a->hi < 0 ? b->hi : b->lo);
+    }
+}
+
+/* Whether (a >> n) & m is the same with zeros instead of copies of the sign, in 32 bits: m has none of these bits. For
+ * n > 0 the shifted number then fits in int32_t, too. */
+static bool is_masked(const Expr *shift, const Expr *m) {
+    if (shift->kind != E_BIN || shift->op != T_SHR || shift->a->low < INT32_MIN || shift->a->high > INT32_MAX) return false;
+    const Expr *n = shift->b;
+    return n->low > 0 && n->high < 32 && m->low >= 0 && m->high < INT64_C(1) << (32 - n->high);
+}
+
+/* e with its second range as the first one, for the functions above. */
+static Expr closer(const Expr *e) {
+    Expr r = *e;
+    r.lo = e->low;
+    r.hi = e->high;
+    return r;
+}
+
+static void range_closer(Expr *e) {
+    if (!e) return;
+    Expr r = { .kind = e->kind, .fn = e->fn, .lo = INT64_MIN, .hi = INT64_MAX }, a, b, args[MAX_ARGS], *list[MAX_ARGS];
+    range_closer(e->a);
+    range_closer(e->b);
+    range_closer(e->c);
+    for (int i = 0; i < e->nargs; i++) range_closer(e->args[i]);
+    e->low = e->lo;
+    e->high = e->hi;
+    e->sure = e->safe;
+    if (e->type != &ty_int) return;
+    if (e->kind == E_VAR) {
+        e->low = e->sym->low;
+        e->high = e->sym->high;
+    }
+    if (e->kind == E_BIN || e->kind == E_IF) {
+        a = closer(e->kind == E_IF ? e->c : e->a);
+        b = closer(e->b);
+        if (e->kind == E_IF) r.lo = min64(a.lo, b.lo), r.hi = max64(a.hi, b.hi);
+        else if (is_arith(e->op)) range_arith(&r, e->op, &a, &b);
+        else range_bits_closer(&r, e->op, &a, &b);
+        if (e->kind == E_BIN && e->op == T_AND_BITS) {
+            e->a->masked = is_masked(e->a, e->b);
+            e->b->masked = is_masked(e->b, e->a);
+        }
+    } else if (e->kind == E_NEG) {
+        a = (Expr){ .kind = E_INT };
+        b = closer(e->a);
+        range_arith(&r, T_MINUS, &a, &b);
+    } else if (e->kind == E_CALL) {
+        for (int i = 0; i < e->nargs; i++) args[i] = closer(e->args[i]), list[i] = &args[i];
+        r.args = list;
+        range_call(&r);
+    } else {
+        return;
+    }
+    e->sure |= r.safe;
+    if (max64(e->low, r.lo) > min64(e->high, r.hi)) return; /* in a loop that never runs */
+    e->low = max64(e->low, r.lo);
+    e->high = min64(e->high, r.hi);
+}
+
+/* A 'let' and the index of a loop have the second range of their values, too. */
+static void ranges_closer(Stmt *s) {
+    for (; s; s = s->next) {
+        range_closer(s->target);
+        range_closer(s->e);
+        range_closer(s->e2);
+        range_closer(s->e3);
+        if (s->kind == S_LET) {
+            s->sym->low = s->e->low;
+            s->sym->high = s->e->high;
+        } else if (s->kind == S_FOR) {
+            Expr start = closer(s->e), end = closer(s->e2), step = s->e3 ? closer(s->e3) : start;
+            Stmt loop = { .e = &start, .e2 = &end, .e3 = s->e3 ? &step : NULL };
+            range_index(&loop);
+            s->sym->low = s->never || loop.never ? s->lo : max64(s->lo, loop.lo);
+            s->sym->high = s->never || loop.never ? s->hi : min64(s->hi, loop.hi);
+        }
+        ranges_closer(s->then_body);
+        ranges_closer(s->else_body);
+    }
 }
 
 /* ---------- float literals ---------- */
@@ -2226,7 +2348,7 @@ static Sym *define(const Token *name, const Type *type, SymKind kind) {
              (int)name->len, name->s, old->name.line, old->name.col);
     if (visible == MAX_SYMS) fail(name->line, name->col, "more than %d names in scope", MAX_SYMS);
     Sym *s = alloc(sizeof *s);
-    *s = (Sym){ .name = *name, .type = type, .kind = kind, .lo = INT64_MIN, .hi = INT64_MAX, .outer = scope, .visible = visible + 1 };
+    *s = (Sym){ .name = *name, .type = type, .kind = kind, .lo = INT64_MIN, .hi = INT64_MAX, .low = INT64_MIN, .high = INT64_MAX, .outer = scope, .visible = visible + 1 };
     return scope = s;
 }
 
@@ -2545,9 +2667,6 @@ static const Type *check_open(Expr *e) {
     return e->type = want == &ty_bool || is_compare(e->op) ? &ty_bool : &ty_int;
 }
 
-/* The same Int in two's complement, without a cast of what does not fit. */
-static int64_t to_signed(uint64_t v) { return v <= INT64_MAX ? (int64_t)v : -(int64_t)(UINT64_MAX - v) - 1; }
-
 /* The value of an Int constant, by the rules of the operators. What stops a function is an error here. */
 static int64_t constant_value(const Expr *e) {
     int64_t a, b, r = 0;
@@ -2579,7 +2698,7 @@ static int64_t constant_value(const Expr *e) {
         case T_OR_BITS: return to_signed((uint64_t)a | (uint64_t)b);
         case T_XOR: return to_signed((uint64_t)a ^ (uint64_t)b);
         case T_SHL: return to_signed((uint64_t)a << b);
-        case T_SHR: return a < 0 ? -1 - (int64_t)((uint64_t)(-1 - a) >> b) : (int64_t)((uint64_t)a >> b);
+        case T_SHR: return shifted_down(a, b);
         default: return r; /* + - * */
         }
     default: break;
@@ -2781,6 +2900,7 @@ static void check_file(void) {
         scope = NULL;
         for (int i = 0; i < fn->params.count; i++) define(&member(&fn->params, i)->name, member(&fn->params, i)->type, K_PARAM);
         if (!fn->host && check_block(fn->body) != RETURNS) fn->reaches_end = true;
+        ranges_closer(fn->body);
         if (fn->reaches_end && has_result(fn))
             fail(fn->end_line, fn->end_col, "function '%.*s' can reach its end without a 'return'; every path must return %s",
                  (int)fn->name.len, fn->name.s, fn->ret->name);
@@ -3102,6 +3222,18 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
         "    *r = strlen(t) == (size_t)len && memcmp(p, t, (size_t)len) == 0;\n"
         "    return OK_OK;\n"
         "}\n" },
+    [H_COUNTER] = { "counter",
+        "/* The index i of a loop, which fits in int32_t. n counts along with it, so both are the same number. From i, GCC makes\n"
+        " * vectors of int64_t and narrows them in each pass; Clang does that if it gets n. */\n"
+        "static int32_t ok_counter(int64_t i, int32_t n) {\n"
+        "#ifdef __clang__\n"
+        "    (void)n;\n"
+        "    return (int32_t)i;\n"
+        "#else\n"
+        "    (void)i;\n"
+        "    return n;\n"
+        "#endif\n"
+        "}\n" },
 };
 
 typedef struct {
@@ -3276,9 +3408,18 @@ static const char *length(const Expr *e) {
     return text("ok_n_%.*s", (int)e->name.len, e->name.s);
 }
 
+static int fast;        /* writing the fast copy after this preflight */
+static bool narrow;     /* and the one for ok_w */
+static bool planning;   /* writing a preflight */
+
+/* The range of an Int, and whether an operation cannot trap, here: with "closer ranges" for a loop with a fast copy. */
+static int64_t low(const Expr *e) { return fast || planning ? e->low : e->lo; }
+static int64_t high(const Expr *e) { return fast || planning ? e->high : e->hi; }
+static bool is_safe(const Expr *e) { return e->safe || ((fast || planning) && e->sure); }
+
 /* Values that always fit are computed in int32_t: C compilers vectorize that
  * far better than int64_t. */
-static bool is_small(const Expr *e) { return e->lo >= INT32_MIN && e->hi <= INT32_MAX; }
+static bool is_small(const Expr *e) { return low(e) >= INT32_MIN && high(e) <= INT32_MAX; }
 
 /* ---------- loop preflight ---------- */
 
@@ -3313,7 +3454,29 @@ static bool is_small(const Expr *e) { return e->lo >= INT32_MIN && e->hi <= INT3
  * both operands and the result fit, which is then exact. Whether that is so for all of them is another
  * question, ok_w: there can be a fast copy that is narrow and one that is not, where these operations
  * stay in int64_t and only the results are narrowed. What does not change in the loop is no
- * matter of vectors: it is computed as ever. Nor are / % and << here: for them it is not enough that everything fits. */
+ * matter of vectors: it is computed as ever. Nor are / % and << here: for them it is not enough that everything fits.
+ *
+ * Where the index of a loop is such an operand, the narrow copy also has an int32_t that counts along with it: see
+ * ok_counter for which compiler uses it. The counter gets as far as the end of the loop, so the start and the
+ * end have to fit, and not only the last index. (An index of 32 bits is no way: Clang widens it, and the sum with it.)
+ *
+ * ---- neighbours
+ *
+ * card[at] | (card[at + 1] << 8) is one load for a C compiler only if it sees that the two are next to each other. With an
+ * index of its own for each it often does not. So where the indexes of some elements of a buffer differ by a
+ * constant, the fast copy makes a pointer to the first one, and the others are p[1], p[2], ... C has pointers
+ * only into the buffer. That one is: it points to an element of the group, and that this index is valid holds for
+ * everything that its names can be in the loop, also in a pass or a branch that does not come to that element. */
+
+/* Elements of a buffer whose indexes are 'rest' and a constant, which is different for some of them. */
+typedef struct Group {
+    struct Group *older;
+    const Sym *buffer;
+    const Expr *rest;
+    int64_t first;      /* the smallest constant */
+    bool several;
+} Group;
+#define MAX_GROUPS 256  /* that an element is compared with */
 
 static struct {
     int id;             /* of the current or last preflight; what it proves is marked with it */
@@ -3324,9 +3487,8 @@ static struct {
     bool wide;          /* it computes ok_w */
     bool nested, files; /* the loop contains another loop, a file operation or a call of the host */
     Table assigned;     /* of Token: each name of a 'var' that the loop assigns */
+    struct Group *groups; /* the last one of its elements */
 } pre = { .assigned = TABLE(Token) };
-static int fast;        /* writing the fast copy after this preflight */
-static bool narrow;     /* and the one for ok_w */
 static bool checked;    /* writing the copy with all checks: no more preflights */
 
 static Range no_range(void) { return (Range){ .ok = false }; }
@@ -3339,6 +3501,9 @@ static Range constants(int64_t lo, int64_t hi) {
 static Range static_range(int64_t lo, int64_t hi) {
     return lo > INT64_MIN && hi < INT64_MAX ? constants(lo, hi) : no_range();
 }
+
+/* What is known about e itself. */
+static Range known_range(const Expr *e) { return static_range(low(e), high(e)); }
 
 /* Of something that has one value during the whole loop. */
 static Range operand_range(const char *operand) { return (Range){ .ok = true, .lo = operand, .hi = operand }; }
@@ -3375,6 +3540,7 @@ static Range field_range(const Expr *e) {
 }
 
 static Range name_range(const Expr *e) {
+    if (e->sym->loop == pre.id && !e->sym->range.ok && (e->low > e->lo || e->high < e->hi)) return known_range(e);
     if (e->sym->loop == pre.id) return e->sym->range;
     if (is_constant(e)) return constants(e->lo, e->hi);
     if (e->sym->kind == K_VAR && find_name(&e->name) < pre.assigned.count) return no_range();
@@ -3407,6 +3573,48 @@ static void prove_index(Expr *e, const Range *i, int in) {
     put("%s < %s;\n", i->hi, length(e->a));
 }
 
+/* Whether two indexes are the same expression, of names, fields, numbers and operators. */
+static bool is_same(const Expr *a, const Expr *b) {
+    if (a->kind != b->kind || a->op != b->op) return false;
+    if (a->kind == E_VAR) return a->sym == b->sym;
+    if (a->kind == E_INT) return a->ival == b->ival;
+    if (a->kind == E_FIELD) return same_name(&a->name, &b->name) && is_same(a->a, b->a);
+    return (a->kind == E_NEG || (a->kind == E_BIN && is_same(a->b, b->b))) && is_same(a->a, b->a);
+}
+
+/* Whether e is a number, not too large to add some. */
+static bool is_literal(const Expr *e, int64_t *v) {
+    if (e->kind != E_INT && !(e->kind == E_NEG && e->a->kind == E_INT)) return false;
+    *v = e->lo;
+    return is_constant(e) && e->lo >= INT32_MIN && e->lo <= INT32_MAX;
+}
+
+/* Puts the element e, whose index is valid in the fast copy, into a group. In v0.7 there were none. */
+static void group_element(Expr *e) {
+    int64_t offset = 0, v;
+    Expr *rest = e->b;
+    if (!typed_buffers && !bit_operators) return;
+    for (; rest->kind == E_BIN && (rest->op == T_PLUS || rest->op == T_MINUS); ) {
+        if (is_literal(rest->b, &v)) offset += rest->op == T_PLUS ? v : -v, rest = rest->a;
+        else if (rest->op == T_PLUS && is_literal(rest->a, &v)) offset += v, rest = rest->b;
+        else break;
+    }
+    if (is_constant(rest)) return;
+    Group *g = pre.groups;
+    for (int i = 0; g && (g->buffer != e->a->sym || !is_same(g->rest, rest)); i++) g = i < MAX_GROUPS ? g->older : NULL;
+    if (!g) {
+        g = alloc(sizeof *g);
+        *g = (Group){ .older = pre.groups, .buffer = e->a->sym, .rest = rest, .first = offset };
+        pre.groups = g;
+    }
+    g->several |= offset != g->first;
+    g->first = min64(g->first, offset);
+    e->grouped = pre.id;
+    e->group = g;
+    e->rest = rest;
+    e->offset = offset;
+}
+
 static Range preflight_expr(Expr *e, bool wanted, int in);
 
 /* Whether the value of e can be another one in the next pass. */
@@ -3433,8 +3641,8 @@ static void put_fits(char flag, const Range *r, int in) {
 
 /* What the range of an operation e with these ranges of its operands is; marks e if it then cannot trap. */
 static Range operation_range(Expr *e, Helper h, const Range *a, const Range *b, int in) {
-    if (!a->ok || !b->ok || (a->fixed && b->fixed)) return static_range(e->lo, e->hi);
-    if ((h == H_DIV_RANGE || h == H_MOD_RANGE) && starts_below(e->b, b, 1)) return static_range(e->lo, e->hi);
+    if (!a->ok || !b->ok || (a->fixed && b->fixed)) return known_range(e);
+    if ((h == H_DIV_RANGE || h == H_MOD_RANGE) && starts_below(e->b, b, 1)) return known_range(e);
     e->proven = pre.id;
     return combine(h, a, b, in);
 }
@@ -3448,7 +3656,7 @@ static Range preflight_operand(Expr *e, int in) {
     Expr *const x = minus ? NULL : e->a, *const y = minus ? e->a : e->b;
     const Range a = x ? preflight_operand(x, in) : constants(0, 0), b = preflight_operand(y, in);
     const Range r = operation_range(e, e->op == T_PLUS ? H_ADD_RANGE : e->op == T_STAR ? H_MUL_RANGE : H_SUB_RANGE, &a, &b, in);
-    if (!may_fit(&a) || !may_fit(&b) || !may_fit(&r) || !(e->safe || e->proven == pre.id)) {
+    if (!may_fit(&a) || !may_fit(&b) || !may_fit(&r) || !(is_safe(e) || e->proven == pre.id)) {
         if (x) x->narrow = 0;
         y->narrow = 0;
         return r;
@@ -3459,18 +3667,41 @@ static Range preflight_operand(Expr *e, int in) {
     return r;
 }
 
+/* Marks the loops whose index is an operand of what the narrow copy computes in int32_t. */
+static void mark_counters(const Expr *e) {
+    if (e->kind == E_VAR && e->sym->kind == K_INDEX && e->sym->loop == pre.id) e->sym->narrow = pre.id;
+    if (e->kind != E_NEG && !(e->kind == E_BIN && (e->op == T_PLUS || e->op == T_MINUS || e->op == T_STAR))) return;
+    if (e->narrow != pre.id && !is_small(e)) return;
+    mark_counters(e->a);
+    if (e->b) mark_counters(e->b);
+}
+
 /* f32(x) or f64(x) of an Int. */
 static void preflight_conversion(Expr *e, int in) {
     Expr *x = e->args[0];
     if (is_small(x)) {
+        if (x->lo < INT32_MIN || x->hi > INT32_MAX) pre.converted++; /* only the fast copy knows that */
         preflight_expr(x, false, in);
+        mark_counters(x);
         return;
     }
     const Range r = varies(x) ? preflight_operand(x, in) : preflight_expr(x, true, in);
     if (!may_fit(&r) || !varies(x)) return;
     put_fits('f', &r, in);
+    mark_counters(x);
     e->proven = pre.id;
     pre.converted++;
+}
+
+static bool has_step(const Stmt *s) { return s->e3 && !(s->e3->kind == E_INT && s->e3->ival == 1); }
+
+/* Asks whether the narrow copy can count from start to end in int32_t, if it wants to: the ranges of both must fit,
+ * also in a loop inside another one that does not run each time. */
+static void preflight_counter(Stmt *s, const Range *start, const Range *end, int in) {
+    if (s->sym->narrow != pre.id || has_step(s) || !may_fit(start) || !may_fit(end)) return;
+    put_fits(pre.wide ? 'w' : 'f', start, in);
+    put_fits(pre.wide ? 'w' : 'f', end, in);
+    s->counted = pre.id;
 }
 
 /* Covers the indexes in e. If wanted, also computes the range of e itself, and
@@ -3489,7 +3720,8 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         a = preflight_expr(e->b, true, in);
         if (e->safe) pre.valid++;
         else prove_index(e, &a, in);
-        return e->type == &ty_int ? static_range(e->lo, e->hi) : no_range();
+        if (e->safe || e->proven == pre.id) group_element(e);
+        return e->type == &ty_int ? known_range(e) : no_range();
     case E_SLICE: /* its check stays; next to the call that gets the slice it does not matter */
         preflight_expr(e->b, false, in);
         preflight_expr(e->c, false, in);
@@ -3526,7 +3758,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         if (e->fn == B_ABS && e->type == &ty_int) { /* max(x, 0 - x, 0) */
             const Range zero = constants(0, 0);
             a = preflight_expr(e->args[0], wanted, in);
-            if (!wanted || !a.ok || a.fixed) return wanted ? static_range(e->lo, e->hi) : no_range();
+            if (!wanted || !a.ok || a.fixed) return wanted ? known_range(e) : no_range();
             e->proven = pre.id;
             b = combine(H_SUB_RANGE, &zero, &a, in);
             a = combine(H_MAX_RANGE, &a, &b, in);
@@ -3534,7 +3766,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         }
         if (e->fn >= B_NEW && !(e->fn == B_MAX && e->type == &ty_int)) { /* the same as for the bit operators below */
             for (int i = 0; i < e->nargs; i++) preflight_expr(e->args[i], false, in);
-            return wanted ? static_range(e->lo, e->hi) : no_range();
+            return wanted ? known_range(e) : no_range();
         }
         a = preflight_expr(e->args[0], wanted, in);
         b = preflight_expr(e->args[1], wanted, in);
@@ -3549,7 +3781,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
                 a = combine(H_MAX_RANGE, &a, &b, in);
                 return combine(H_MIN_RANGE, &a, &c, in);
             }
-            return wanted ? static_range(e->lo, e->hi) : no_range();
+            return wanted ? known_range(e) : no_range();
         }
         break;
     case E_FIELD:
@@ -3561,12 +3793,12 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
             return no_range();
         }
         for (int i = 0; i < e->nargs; i++) preflight_expr(e->args[i], false, in);
-        return wanted ? static_range(e->lo, e->hi) : no_range();
+        return wanted ? known_range(e) : no_range();
     default: /* E_BIN */
         if (is_bits(e->op)) { /* the checker may know a range of the result; the operands can be anything, and can trap */
             preflight_expr(e->a, false, in);
             preflight_expr(e->b, false, in);
-            return wanted ? static_range(e->lo, e->hi) : no_range();
+            return wanted ? known_range(e) : no_range();
         }
         if (!is_arith(e->op)) wanted = false;
         a = preflight_expr(e->a, wanted, in);
@@ -3587,7 +3819,7 @@ static void preflight_inner(Stmt *s, int in) {
     pre.nested = true;
     if (s->never) return;
     if (!a.ok || !b.ok || (a.fixed && b.fixed && (!s->e3 || c.fixed))) {
-        i = static_range(s->lo, s->hi);
+        i = static_range(s->sym->low, s->sym->high);
     } else {
         i = new_range();
         put_at(in, "int64_t %s = 0;\n", i.hi);
@@ -3600,6 +3832,7 @@ static void preflight_inner(Stmt *s, int in) {
     }
     define_range(s->sym, i);
     preflight_block(s->then_body, in);
+    preflight_counter(s, &a, &b, in);
 }
 
 static void preflight_block(Stmt *s, int in) {
@@ -3657,14 +3890,16 @@ static bool find_assigned(const Stmt *s) {
 typedef struct {
     const char *start, *end, *step;
     const char *count;  /* how many passes */
+    const char *counter; /* the int32_t that counts along in the narrow copy, if it is declared already */
 } Loop;
 
 /* Writes the preflight of loop s, unless a fast copy is not worth it: then it
  * writes nothing and returns false. */
-static bool preflight(Stmt *s, const Loop *l, int in) {
+static bool try_preflight(Stmt *s, const Loop *l, int in) {
     if (s->never || (uint64_t)s->hi - (uint64_t)s->lo < 8) return false; /* a few passes at most */
     pre.proven = pre.open = pre.valid = pre.converted = pre.assigned.count = 0;
     pre.nested = pre.files = pre.wide = false;
+    pre.groups = NULL;
     if (!find_assigned(s->then_body)) return false;
     const size_t old_len = body.len;
     const int old_tmp = ntmp;
@@ -3686,6 +3921,9 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
     }
     define_range(s->sym, index);
     preflight_block(s->then_body, in + 1);
+    const Range from = is_small(s->e) ? constants(low(s->e), high(s->e)) : operand_range(l->start);
+    const Range to = is_small(s->e2) ? constants(low(s->e2), high(s->e2)) : operand_range(l->end);
+    preflight_counter(s, &from, &to, in + 1);
     put_at(in, "}\n");
     if (pre.wide) insert(declared, text("%*sbool ok_w%d = true; /* and whether all operands of f32 and f64 fit in int32_t */\n", 4 * in, "", pre.flag));
     if ((pre.proven > 0 || (pre.valid > 0 && pre.converted > 0)) && !pre.files && !(pre.nested && pre.open > 0)) return true;
@@ -3694,6 +3932,13 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
     used = old_used;
     release(mark);
     return false;
+}
+
+static bool preflight(Stmt *s, const Loop *l, int in) {
+    planning = true;
+    const bool worth = try_preflight(s, l, in);
+    planning = false;
+    return worth;
 }
 
 /* ---------- statements and expressions ---------- */
@@ -3738,6 +3983,12 @@ static const char *gen_arg(const Expr *e, const Type *type, int in) {
     return is_record(type) ? text("&%s", value) : value;
 }
 
+/* The operand of e as an int32_t, in which it fits: with the counter of a loop for its index. */
+static const char *small_operand(const Expr *e, const char *operand) {
+    if (e->kind != E_VAR || !e->sym->counter) return text("(int32_t)%s", operand);
+    return text("ok_%s(%s, %s)", use(H_COUNTER), operand, e->sym->counter);
+}
+
 /* A call of a built-in function with a float argument or result. The helpers for conversions compute in F64,
  * which has every value of F32. The functions of <math.h> have an f at the end of their names for F32. */
 static const char *gen_float_call(const Expr *e, const char *const *arg, int in) {
@@ -3747,8 +3998,8 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
     const char *wide = f32 ? text("(double)%s", a) : a;
     switch (e->fn) {
     case B_F32: case B_F64: /* a CPU can convert many int32_t at once, and one int64_t */
-        put_at(in, "const %s%s = %s%s%s;\n", e->type->c, t, e->type->cast,
-               type == &ty_int && (is_small(e->args[0]) || (fast && e->proven == fast)) ? "(int32_t)" : "", a);
+        if (type == &ty_int && (is_small(e->args[0]) || (fast && e->proven == fast))) a = small_operand(e->args[0], a);
+        put_at(in, "const %s%s = %s%s;\n", e->type->c, t, e->type->cast, a);
         break;
     case B_TRUNC: case B_ROUND_EVEN:
         if (e->fn == B_ROUND_EVEN) wide = text("ok_%s(%s)", use(H_ROUND_EVEN), wide);
@@ -3763,7 +4014,7 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
         put_at(in, "const int32_t %s = ok_%s(%s);\n", t, use(H_F32_BITS), a);
         break;
     case B_F32_FROM_BITS:
-        if (!e->safe) put_trap(ST_NARROW, in, "%s < INT32_MIN || %s > UINT32_MAX", a, a);
+        if (!is_safe(e)) put_trap(ST_NARROW, in, "%s < INT32_MIN || %s > UINT32_MAX", a, a);
         put_at(in, "const float %s = ok_%s(%s);\n", t, use(H_F32_FROM_BITS), a);
         break;
     case B_MIN: case B_MAX:
@@ -3786,7 +4037,7 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
  * fail, so only what can happen is tested; for a Bytes and a Samples, the C stays what it was. */
 static void put_narrow(const Type *elem, const Expr *e, const char *value, int in) {
     if (is_float(e->type)) return;
-    const bool below = e->lo < elem->lo, above = e->hi > elem->hi;
+    const bool below = low(e) < elem->lo, above = high(e) > elem->hi;
     if ((below && above) || ((below || above) && (elem == &ty_u8 || elem == &ty_i16)))
         put_trap(ST_NARROW, in, "%s < %" PRId64 " || %s > %" PRId64, value, elem->lo, value, elem->hi);
     else if (below) put_trap(ST_NARROW, in, "%s < %" PRId64, value, elem->lo);
@@ -3841,7 +4092,7 @@ static const char *gen_call(const Expr *e, int in) {
             put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(e->fn == B_MIN ? H_MIN : H_MAX), arg[0], arg[1]);
         break;
     case B_ABS:
-        if (e->safe || (fast && e->proven == fast)) { /* in int32_t if the result fits: then the operand does too */
+        if (is_safe(e) || (fast && e->proven == fast)) { /* in int32_t if the result fits: then the operand does too */
             const char *type = is_small(e) ? "int32_t" : "int64_t";
             put_at(in, "const %s %s = %s < 0 ? -(%s)%s : (%s)%s;\n", type, t, arg[0], type, arg[0], type, arg[0]);
             break;
@@ -3850,7 +4101,7 @@ static const char *gen_call(const Expr *e, int in) {
         put_checked(in, "ok_%s(%s, &%s)", use(H_ABS), arg[0], t);
         break;
     case B_CLAMP:
-        if (e->safe && is_small(e->args[0]) && is_small(e->args[1]) && is_small(e->args[2])) {
+        if (is_safe(e) && is_small(e->args[0]) && is_small(e->args[1]) && is_small(e->args[2])) {
             put_at(in, "const int32_t %s = ok_%s((int32_t)%s, (int32_t)%s, (int32_t)%s);\n", t, use(H_CLAMP32), arg[0], arg[1], arg[2]);
             break;
         }
@@ -3917,10 +4168,10 @@ static const char *gen_arith(const Expr *e, Tok op, const Expr *x, const char *a
         else put_at(in, "const %s%s = -%s;\n", e->type->c, t, b);
         return t;
     }
-    if ((e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) || (narrow && e->narrow == fast)) {
-        if (x) put_at(in, "const int32_t %s = (int32_t)%s %s (int32_t)%s;\n", t, a, tok_text[op], b);
-        else put_at(in, "const int32_t %s = -(int32_t)%s;\n", t, b);
-    } else if (e->safe || (fast && e->proven == fast && op != T_SLASH && op != T_PERCENT)) {
+    if ((is_safe(e) && is_small(e) && (!x || is_small(x)) && is_small(y)) || (narrow && e->narrow == fast)) {
+        if (x) put_at(in, "const int32_t %s = %s %s %s;\n", t, small_operand(x, a), tok_text[op], small_operand(y, b));
+        else put_at(in, "const int32_t %s = -%s;\n", t, small_operand(y, b));
+    } else if (is_safe(e) || (fast && e->proven == fast && op != T_SLASH && op != T_PERCENT)) {
         /* The operands may be int32_t, but the result may not fit it. A division
          * is too slow for a check to matter, unless the divisor is a constant. */
         if (x) put_at(in, "const int64_t %s = (int64_t)%s %s (int64_t)%s;\n", t, a, tok_text[op], b);
@@ -3937,16 +4188,20 @@ static const char *gen_arith(const Expr *e, Tok op, const Expr *x, const char *a
 static const char *gen_bits(const Expr *e, const char *a, const char *b, int in) {
     const char *t = new_temp(), *op = tok_text[e->op];
     const bool shift = e->op == T_SHL || e->op == T_SHR;
-    if (shift && !e->safe) {
+    if (shift && !is_safe(e)) {
         put_at(in, "int64_t %s;\n", t);
         put_checked(in, "ok_%s(%s, %s, &%s)", use(e->op == T_SHL ? H_SHL : H_SHR), a, b, t);
-    } else if (e->op == T_SHR && e->a->lo < 0) {
+    } else if (fast && e->masked) {
+        put_at(in, "const int32_t %s = (int32_t)((uint32_t)%s >> %s);\n", t, a, b);
+    } else if (e->op == T_SHR && low(e->a) < 0) {
         put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(H_SHIFT_DOWN), a, b);
-    } else if (shift && e->a->lo >= 0) {
+    } else if (shift && is_small(e) && is_small(e->a) && low(e->a) >= 0 && high(e->b) <= 31) {
+        put_at(in, "const int32_t %s = (int32_t)((uint32_t)%s %s %s);\n", t, a, op, b);
+    } else if (shift && low(e->a) >= 0) {
         put_at(in, "const int64_t %s = (int64_t)((uint64_t)%s %s %s);\n", t, a, op, b);
-    } else if (is_small(e) && is_small(e->a) && is_small(e->b)) {
+    } else if (low(e) >= 0 && is_small(e) && is_small(e->a) && is_small(e->b)) {
         put_at(in, "const int32_t %s = (int32_t)((uint32_t)%s %s (uint32_t)%s);\n", t, a, op, b);
-    } else if (e->lo >= 0) {
+    } else if (low(e) >= 0) {
         put_at(in, "const %s%s = (%s)((uint64_t)%s %s (uint64_t)%s);\n", is_small(e) ? "int32_t " : "int64_t ", t,
                is_small(e) ? "int32_t" : "int64_t", a, op, b);
     } else {
@@ -3957,6 +4212,23 @@ static const char *gen_bits(const Expr *e, const char *a, const char *b, int in)
 
 /* Whether nothing has to test the index of an element: here never, or not in this copy of a loop. */
 static bool is_valid_index(const Expr *e) { return e->safe || (fast && e->proven == fast); }
+
+/* An element behind a pointer to the first one of its group: see "neighbours". */
+static bool is_neighbour(const Expr *e) { return fast && e->grouped == fast && e->group->several; }
+
+/* The index of an element, or what element() needs of it. */
+static const char *gen_index(const Expr *e, int in) { return gen_expr(is_neighbour(e) ? e->rest : e->b, in); }
+
+/* An element with a valid index, in C. */
+static const char *element(const Expr *e, const char *index, int in) {
+    const char *const buffer = place(e->a);
+    if (!is_neighbour(e)) return text("%s[%s]", buffer, index);
+    const int64_t first = e->group->first;
+    const char *const p = new_temp();
+    if (first == 0) put_at(in, "%sconst %s = %s + %s;\n", e->a->type->c, p, buffer, index);
+    else put_at(in, "%sconst %s = %s + ((int64_t)%s + %s);\n", e->a->type->c, p, buffer, index, int_constant(first));
+    return text("%s[%" PRId64 "]", p, e->offset - first);
+}
 
 /* An int64_t operand for an int32_t one. */
 static const char *widen(const char *operand, int in) {
@@ -4017,15 +4289,17 @@ static const char *gen_expr(const Expr *e, int in) {
         put_at(in, "}\n");
         return t;
     case E_INDEX:
-        b = gen_expr(e->b, in);
-        t = new_temp();
+        b = gen_index(e, in);
         elem = e->a->type->elem;
-        a = place(e->a);
         if (is_valid_index(e)) {
-            if (is_u64(elem)) put_at(in, "const int64_t %s = ok_%s(%s[%s]);\n", t, use(H_SIGNED), a, b);
-            else put_at(in, "const %s%s = %s[%s];\n", is_float(e->type) ? e->type->c : is_wide(elem) ? "int64_t " : "int32_t ", t, a, b);
+            a = element(e, b, in);
+            t = new_temp();
+            if (is_u64(elem)) put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SIGNED), a);
+            else put_at(in, "const %s%s = %s;\n", is_float(e->type) ? e->type->c : is_wide(elem) ? "int64_t " : "int32_t ", t, a);
             return t;
         }
+        t = new_temp();
+        a = place(e->a);
         put_at(in, "%s%s;\n", e->type->c, t);
         put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(elem->get), a, length(e->a), b, t);
         return t;
@@ -4064,7 +4338,11 @@ static void gen_block(Stmt *s, int in);
 /* One copy of a loop. */
 static void gen_loop(Stmt *s, const Loop *l, int in) {
     const char *i = variable(&s->name);
-    if (l->count) { /* counting passes: the index itself never goes past the last value */
+    if (narrow && s->counted == fast) {
+        const char *const k = s->sym->counter = l->counter ? l->counter : text("ok_i%d", ++ntmp);
+        if (!l->counter) put_at(in, "int32_t %s = (int32_t)%s;\n", k, l->start);
+        put_at(in, "for (int64_t %s = %s; %s < %s; %s++, %s++) {\n", i, l->start, i, l->end, i, k);
+    } else if (l->count) { /* counting passes: the index itself never goes past the last value */
         const int k = ++ntmp;
         put_at(in, "for (uint64_t ok_k%d = 0; ok_k%d < %s; ok_k%d++) {\n", k, k, l->count, k);
         put_at(in + 1, "const int64_t %s = (int64_t)((uint64_t)%s + ok_k%d * (uint64_t)%s);\n", i, l->start, k, l->step);
@@ -4073,6 +4351,7 @@ static void gen_loop(Stmt *s, const Loop *l, int in) {
         put_at(in, "for (int64_t %s = %s; %s < %s; %s++) {\n", i, l->start, i, l->end, i);
     }
     gen_block(s->then_body, in + 1);
+    s->sym->counter = NULL;
     put_at(in, "}\n");
 }
 
@@ -4082,7 +4361,7 @@ static void gen_for(Stmt *s, int in) {
     const char *start = gen_expr(s->e, in), *end = gen_expr(s->e2, in), *step = s->e3 ? gen_expr(s->e3, in) : NULL;
     Loop l = { .start = start, .end = new_temp() };
     put_at(in, "const int64_t %s = %s;\n", l.end, end);
-    if (s->e3 && !(s->e3->kind == E_INT && s->e3->ival == 1)) {
+    if (has_step(s)) {
         l.start = new_temp();
         l.step = new_temp();
         l.count = new_temp();
@@ -4094,8 +4373,13 @@ static void gen_for(Stmt *s, int in) {
         gen_loop(s, &l, in);
         return;
     }
-    if (pre.wide) put_at(in, "if (ok_f%d && ok_w%d) {\n", pre.flag, pre.flag);
-    else put_at(in, "if (ok_f%d) {\n", pre.flag);
+    const char *const test = pre.wide ? text("ok_f%d && ok_w%d", pre.flag, pre.flag) : text("ok_f%d", pre.flag);
+    if (s->counted == pre.id) { /* before the test, which then stands next to the loop */
+        l.counter = text("ok_i%d", ++ntmp);
+        if (is_small(s->e)) put_at(in, "int32_t %s = (int32_t)%s;\n", l.counter, start);
+        else put_at(in, "int32_t %s = %s ? (int32_t)%s : 0;\n", l.counter, test, start);
+    }
+    put_at(in, "if (%s) {\n", test);
     fast = pre.id;
     narrow = true;
     gen_loop(s, &l, in + 1);
@@ -4125,7 +4409,7 @@ static void gen_while(Stmt *s, int in) {
 /* The index of the target, then the value, then the check of both, then the store. */
 static void gen_assign(const Stmt *s, int in) {
     const Expr *to = s->target;
-    const char *index = to->kind == E_INDEX ? gen_expr(to->b, in) : NULL, *value = gen_expr(s->e, in);
+    const char *index = to->kind == E_INDEX ? gen_index(to, in) : NULL, *value = gen_expr(s->e, in);
     if (!index) {
         put_at(in, "%s = %s;\n", place(to), value);
         return;
@@ -4136,7 +4420,8 @@ static void gen_assign(const Stmt *s, int in) {
         return;
     }
     put_narrow(elem, s->e, value, in);
-    put_at(in, "%s[%s] = %s%s;\n", place(to->a), index, elem->cast, value);
+    const char *const target = element(to, index, in);
+    put_at(in, "%s = %s%s;\n", target, elem->cast, value);
 }
 
 static void gen_let(const Stmt *s, int in) {

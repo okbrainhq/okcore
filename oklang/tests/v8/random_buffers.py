@@ -29,6 +29,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import float_model
 import fuzz
+import guarded
 import random_loops
 
 MIN, MAX, UNSET = fuzz.MIN, fuzz.MAX, fuzz.UNSET
@@ -327,6 +328,50 @@ class Program(random_loops.NewProgram):
             i, e = self.subscript(b), self.stored(b)
             self.line(depth, f"{b}[{i[0]}] = {e[0]};", f"{b}.put({i[1]}, {e[1]})")
 
+    def neighbours(self, depth, loops):
+        """A loop over groups of elements that are next to each other: bytes that are put together, or taken apart, or both."""
+        r = self.r
+        width, first = r.choice([1, 1, 2, 3, 4]), r.choice([0, 0, 0, 1, -1, -2])
+        some = [n for n, (t, _) in self.kinds.items() if t in ("U8", "I8", "U16")]
+        out = [n for n, (_, can) in self.kinds.items() if can]
+        b = r.choice(some or [None])
+        if not b or not out:
+            return
+        i, at, u, size = self.new("i"), self.new("t"), self.new("t"), (f"len({b})", f"{b}.length")
+        end = self.arith("/", size, self.number(width)) if r.random() < 0.8 else self.name()
+        self.line(depth, f"for {i} in {-min(first, 0)}..{end[0]} {{", f"for {i} in loop({-min(first, 0)}, {end[1]}):")
+        base = self.arith("*", (i, i), self.number(width)) if width > 1 or r.random() < 0.3 else (i, i)
+        if first:
+            base = self.arith("+", base, self.number(first))
+        if r.random() < 0.6:  # a name for the first index
+            self.line(depth + 1, f"let {at} = {base[0]};", f"{at} = {base[1]}")
+            base = (at, at)
+        def near(name):
+            k = r.randrange(width + (r.random() < 0.3))
+            index = base if k == 0 and r.random() < 0.8 else self.arith("+", *r.choice([(base, self.number(k)), (self.number(k), base)])) if r.random() < 0.9 else self.arith("-", base, self.number(-k))
+            return self.element(index, name), index
+        parts = [near(b)[0] for _ in range(r.randint(1, 4))]
+        v = parts[0]
+        for n, part in enumerate(parts[1:], 1):
+            part = self.bits("<<", part, self.number(r.choice([8, 8 * n, 8 * n, 15, 24]))) if r.random() < 0.8 else part
+            v = self.bits(r.choice("||^&"), v, part)
+        if r.random() < 0.5:
+            sign = self.number(r.choice([0x80, 0x8000, 0x800000, 0x80000000]))
+            v = self.arith("-", self.bits("^", v, sign), sign)
+        self.line(depth + 1, f"let {u} = {v[0]};", f"{u} = {v[1]}")
+        for _ in range(r.randint(1, 3)):
+            c = b if r.random() < 0.3 and self.kinds[b][1] else r.choice(out)
+            t, index = self.kinds[c][0], near(c)[1] if r.random() < 0.6 else (i, i)
+            if t in RANGES:
+                low = self.bits(">>", (u, u), self.number(r.choice([0, 1, 4, 8, 16, 24, 31, 33]))) if r.random() < 0.7 else (u, u)
+                value = self.bits("&", *r.choice([(low, self.number(127)), (self.number(127), low), (low, self.number(127)), (low, self.number(0xFFFF))])) if t != "I64" or r.random() < 0.5 else low
+                if RANGES[t][1] < 0xFFFF:
+                    value = self.bits("&", value, self.number(127))
+            else:
+                value = (f"{t.lower()}({u})", f"{t.lower()}({u})")
+            self.line(depth + 1, f"{c}[{index[0]}] = {value[0]};", f"{c}.put({index[1]}, {value[1]})")
+        self.line(depth, "}", "    pass")
+
     def move(self, depth):
         r = self.r
         t = r.choice(list(CODES))
@@ -360,6 +405,9 @@ class Program(random_loops.NewProgram):
                 self.declare(depth)
             elif x < 0.13:
                 self.move(depth)
+            elif x < 0.16 and loops < 2 and self.loops < 7:
+                self.loops += 1
+                self.neighbours(depth, loops)
             elif x < 0.18:
                 call = self.call(None)
                 if call:
@@ -549,7 +597,7 @@ int main(int argc, char **argv) {
 }
 """
 VARIANTS = {  # how the C is changed, and the flags
-    "san": (lambda c: c, "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
+    "san": (lambda c: guarded.guarded(c)[0], "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
     "o3": (lambda c: c, "-O3 -ffp-contract=off"),
     "checked": (lambda c: re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", c), "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
     "wide": (lambda c: re.sub(r" bool (ok_w\d+) = true;", r" bool \1 = false;", c), "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
