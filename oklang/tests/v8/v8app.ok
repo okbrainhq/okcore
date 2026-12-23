@@ -1,0 +1,38 @@
+// The C interface of functions without a result; host.c calls them.
+use v8bits;
+
+record Pair { x: Int, y: Bool }
+
+const STOP = -1;
+const GREETING = "hello";
+
+host fn v8_note(ctx: Host, n: Int);                       // without a result; it can fail
+host fn v8_say(ctx: Host, t: Text, p: Pair, b: Bytes);
+host fn v8_next(ctx: Host) -> Int;
+
+fn v8_nothing() { }
+fn v8_only_return() { return; }
+fn v8_store(b: Bytes, i: Int, v: Int) { b[i] = v; }       // can stop in two ways
+
+fn v8_run(ctx: Host, b: Bytes) {
+    v8_nothing();
+    v8_say(ctx, GREETING, Pair { x: STOP, y: true }, b);
+    while true {
+        let n = v8_next(ctx);
+        if n == STOP { break; }
+        if n % 2 == 1 { continue; }
+        v8_note(ctx, n);
+        v8_store(b, n, low(n));
+    }
+    drop v8_next(ctx);
+    v8_note(ctx, 1000);
+}
+
+fn v8_find(b: Bytes, n: Int, wanted: Int) -> Int {        // reads past the end only if nothing is found
+    var at = -1;
+    for i in 0..n {
+        if b[i] == wanted { at = i; break; }
+        b[i] = 0;
+    }
+    return at;
+}
