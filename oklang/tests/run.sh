@@ -824,9 +824,11 @@ EOF
 typed 2:13 "$(by_mode "function calls are not supported" "function 'f' cannot call itself")" << 'EOF'
 return f(1);
 EOF
-typed 2:13 "Int literals have no decimal point" << 'EOF'
+if [ -n "$V" ]; then # a float literal since v0.8; the test for v0.7 is in v8/legacy.py
+    typed 2:13 "Int literals have no decimal point" << 'EOF'
 return 1.5;
 EOF
+fi
 typed 2:14 "unexpected 'a' in Int literal" << 'EOF'
 return 12abc;
 EOF
@@ -1400,9 +1402,6 @@ EOF
     typed 2:14 "expected ';' but found '..'" << 'EOF'
 let x = 1..2;
 EOF
-    typed 2:14 "Int literals have no decimal point" << 'EOF'
-let x = 1.5;
-EOF
     typed 2:13 "'a' is Int; only a record has fields" << 'EOF'
 let x = a.b;
 EOF
@@ -1727,9 +1726,6 @@ if min(a, a) { }
 EOF
     typed 2:5 "a call is not a statement; use its result, for example: let result = clamp(...);" << 'EOF'
 clamp(a, 1, 2);
-EOF
-    typed 2:16 "unknown function 'max'; only len, read_at, write_at, sync, add_fits, min, clamp and functions defined earlier in this file can be called" << 'EOF'
-let x = max(a, 1);
 EOF
 fi
 
@@ -2428,7 +2424,7 @@ if [ -z "$V" ]; then
         checked=$((checked + 1))
         if "$OK" check "$f" > /dev/null 2> "$T/stderr"; then ok; else bad "GUIDE.md: $(cat "$T/stderr")"; fi
     done
-    if [ "$checked" -eq 8 ]; then ok; else bad "GUIDE.md: found $checked examples, want 8"; fi
+    if [ "$checked" -eq 10 ]; then ok; else bad "GUIDE.md: found $checked examples, want 10"; fi
 fi
 
 # ---------------------------------------------------------------- v0.1 rules behind check-v1 / emit-v1

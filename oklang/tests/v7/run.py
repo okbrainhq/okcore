@@ -148,7 +148,6 @@ ERRORS = [
     ({"root": body("return Host(1);")}, "2:12", "unknown function 'Host'"),
     ({"root": body("return Host { x: 1 };")}, "2:8", "unknown record 'Host'"),
     ({"root": body("buf[0] = ctx;\nreturn 1;")}, "2:10", "'ctx' is a Host; it can only be passed to a function"),
-    ({"root": "record R { ctx: Host }"}, "1:17", "a field must be Int or Bool, but found 'Host'"),
     ({"root": "record R { x: Int }\n" + body("let r = R { x: ctx };\nreturn 1;")}, "3:16", "'ctx' is a Host; it can only be passed to a function"),
     ({"root": body("return 1;") + "record Host { x: Int }"}, "4:8", "'Host' is a built-in type"),
     ({"root": "fn f(s: String) -> Int { return 1; }"}, "1:9", "but found 'String'; a context of the C program is a Host"),

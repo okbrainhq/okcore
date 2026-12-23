@@ -1,0 +1,50 @@
+// The C interface of functions with floats, and the ways that a number can take without a change of its bits;
+// floats.c calls them.
+const HALF = 0.5;
+
+record Point { x: F32, n: Int, y: F64 }
+
+host fn v8_give(ctx: Host, i: Int) -> F32;                // any bits
+host fn v8_give64(ctx: Host) -> F64;
+host fn v8_take(ctx: Host, x: F32, p: Point, y: F64);
+host fn v8_point(ctx: Host) -> Point;
+
+fn v8_mixed(x: F32, y: F64) -> F64 { return f64(x * HALF) + y * HALF; }
+
+fn v8_same(x: F32) -> F32 { return x; }
+
+fn v8_bits(x: F32) -> Int { return f32_bits(x); }
+
+fn v8_from_bits(i: Int) -> F32 { return f32_from_bits(i); }
+
+fn v8_carry(x: F32, p: Bool) -> Int {                     // through let, var, records, arms and calls
+    let a = x;
+    var b: F32 = 0.0;
+    for i in 0..3 { b = a; }
+    let r = Point { x: b, n: 1, y: 0.5 };
+    let s = if p then r else Point { x: v8_same(r.x), n: 2, y: 1.5 };
+    let c = if p then v8_same(s.x) else s.x;
+    return f32_bits(c);
+}
+
+fn v8_both(i: Int) -> Int { return f32_bits(f32_from_bits(i)); }
+
+fn v8_hosts(ctx: Host, n: Int) -> Int {
+    var t = 0;
+    for i in 0..n {
+        let x = v8_give(ctx, i);
+        let p = v8_point(ctx);
+        v8_take(ctx, x, p, v8_give64(ctx));
+        t = wrap_add(t, f32_bits(x) ^ f32_bits(p.x));
+    }
+    return t;
+}
+
+fn v8_convert(x: F32, y: F64, out: Bytes) -> Int {        // stops after out[0] or out[1] is stored
+    out[0] = 1;
+    let a = trunc(x);
+    out[1] = 2;
+    let b = round_even(y);
+    out[2] = 3;
+    return a ^ b;
+}

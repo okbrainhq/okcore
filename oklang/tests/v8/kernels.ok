@@ -1,0 +1,146 @@
+// Loops as in an audio program. kernels.c has the same in C and compares every bit.
+// Buffers of F32 come later, so here an F32 is 4 bytes, the lowest first.
+const S24 = 8388608.0;                   // 2^23
+const PI = 3.14159265358979323846;
+const TINY = 1e-20;
+
+record Biquad { b0: F32, b1: F32, b2: F32, a1: F32, a2: F32 }
+
+fn get(b: Bytes, i: Int) -> F32 {
+    return f32_from_bits(b[4 * i] | (b[4 * i + 1] << 8) | (b[4 * i + 2] << 16) | (b[4 * i + 3] << 24));
+}
+
+fn put(b: Bytes, i: Int, x: F32) {
+    let v = f32_bits(x);
+    b[4 * i] = v & 255;
+    b[4 * i + 1] = (v >> 8) & 255;
+    b[4 * i + 2] = (v >> 16) & 255;
+    b[4 * i + 3] = (v >> 24) & 255;
+}
+
+// out = out + in * (start + step * i)
+fn k_ramp(out: Bytes, in: Bytes, start: F32, step: F32, from: Int, n: Int) {
+    for i in 0..n { put(out, i, get(out, i) + get(in, i) * (start + step * f32(from + i))); }
+}
+
+fn k_float_to_s24(out: Bytes, in: Bytes, n: Int) {
+    for i in 0..n {
+        let v = round_sat(get(in, i) * S24, -8388608, 8388607);
+        out[3 * i] = v & 255;
+        out[3 * i + 1] = (v >> 8) & 255;
+        out[3 * i + 2] = (v >> 16) & 255;
+    }
+}
+
+fn k_float_to_s16(out: Samples, in: Bytes, n: Int) {
+    for i in 0..n { out[i] = round_sat(get(in, i) * 32768.0, -32768, 32767); }
+}
+
+fn k_s16_to_float(out: Bytes, in: Samples, n: Int) {
+    for i in 0..n { put(out, i, f32(in[i]) / 32768.0); }
+}
+
+// the largest absolute value, found with the bits; a NaN counts as very large
+fn k_peak(in: Bytes, n: Int, last: F32) -> F32 {
+    var peak = f32_bits(last);
+    for i in 0..n { peak = max(peak, f32_bits(get(in, i)) & 0x7FFFFFFF); }
+    return f32_from_bits(peak);
+}
+
+fn k_rms(in: Bytes, n: Int) -> F64 {
+    var sum = 0.0;
+    for i in 0..n { let x = f64(get(in, i)); sum = sum + x * x; }
+    return if n == 0 then 0.0 else sqrt(sum / f64(n));
+}
+
+// a peaking filter: designed with F64, used with F32
+fn k_design(rate: F64, hz: F64, q: F64, db: F64) -> Biquad {
+    let a = pow(10.0, db / 40.0);
+    let w = 2.0 * PI * min(0.45, hz / rate);
+    let alpha = sin(w) / (2.0 * q);
+    let a0 = 1.0 + alpha / a;
+    return Biquad {
+        b0: f32((1.0 + alpha * a) / a0), b1: f32(-2.0 * cos(w) / a0), b2: f32((1.0 - alpha * a) / a0),
+        a1: f32(-2.0 * cos(w) / a0), a2: f32((1.0 - alpha / a) / a0)
+    };
+}
+
+fn k_biquad(out: Bytes, in: Bytes, n: Int, c: Biquad) -> F32 {
+    var z1: F32 = 0.0;
+    var z2: F32 = 0.0;
+    for i in 0..n {
+        let x = get(in, i);
+        let y = c.b0 * x + z1;
+        z1 = c.b1 * x - c.a1 * y + z2;
+        z2 = c.b2 * x - c.a2 * y;
+        if abs(z1) < TINY { z1 = 0.0; }
+        put(out, i, y);
+    }
+    return z1;
+}
+
+fn k_db_to_linear(db: F32) -> F32 { return if db <= -150.0 then 0.0 else pow(10.0, db * 0.05); }
+
+fn k_soft_clip(out: Bytes, in: Bytes, n: Int, drive_db: F32) {
+    let drive = k_db_to_linear(drive_db);
+    let makeup = 1.0 / tanh(drive);
+    for i in 0..n { put(out, i, tanh(get(in, i) * drive) * makeup); }
+}
+
+// log2 and exp2 from the bits of the number and a polynomial
+fn k_log2(x: F32) -> F32 {
+    let u = f32_bits(x);
+    let e = ((u >> 23) & 255) - 127;
+    let t = f32_from_bits((u & 0x7FFFFF) | 0x3F800000) - 1.0;
+    return f32(e) + t * (1.0 + (t - 1.0) * (-0.42286531 + 0.15922010 * t));
+}
+
+fn k_exp2(x: F32) -> F32 {
+    let c = min(max(-126.0, x), 127.0);
+    let i = trunc(floor(c));
+    let t = c - f32(i);
+    return f32_from_bits((i + 127) << 23) * (1.0 + t * (0.6958 + t * (0.2252 + t * 0.0790)));
+}
+
+// linear interpolation with an F64 position
+fn k_resample(out: Bytes, in: Bytes, n: Int, frames: Int, ratio: F64) -> F64 {
+    var at = 0.0;
+    for i in 0..n {
+        let k = trunc(at);
+        if k + 1 >= frames { break; }
+        let t = f32(at - f64(k));
+        let a = get(in, k);
+        put(out, i, a + (get(in, k + 1) - a) * t);
+        at = at + ratio;
+    }
+    return at;
+}
+
+fn k_bessel(x: F64) -> F64 {
+    let q = x * x / 4.0;
+    var term = 1.0;
+    var sum = 1.0;
+    for k in 1..200 {
+        term = term * (q / (f64(k) * f64(k)));
+        sum = sum + term;
+        if term < sum * 1e-17 { break; }
+    }
+    return sum;
+}
+
+fn k_window(out: Bytes, taps: Int, beta: F64) {        // a filter: sinc with a Kaiser window
+    for i in 0..taps {
+        let t = f64(i) - f64(taps - 1) * 0.5;
+        let r = t / (f64(taps) * 0.5);
+        let sinc = if abs(t) < 1e-9 then 1.0 else sin(PI * t) / (PI * t);
+        put(out, i, f32(sinc * k_bessel(beta * sqrt(max(0.0, 1.0 - r * r))) / k_bessel(beta)));
+    }
+}
+
+fn k_noise(out: Bytes, n: Int, seed: Int) {            // a hash, from -1 to 1
+    var h = seed & 0xFFFFFFFF;
+    for i in 0..n {
+        h = (wrap_mul(h, 1664525) + 1013904223) & 0xFFFFFFFF;
+        put(out, i, f32(h - 0x80000000) * 4.656612873077393e-10);
+    }
+}

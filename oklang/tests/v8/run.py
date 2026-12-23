@@ -48,11 +48,17 @@ v7 = load("v7_run", HERE.parent / "v7" / "run.py")  # it makes ../records, ../v7
 base, fuzz = v7.base, v7.fuzz
 from run import BUILDS, CC, C_FLAGS, build, check, run
 import cases
+import float_model
 import legacy
 import malformed
 import model
 import old
 import random_programs
+
+for _, modes in BUILDS.values():  # GCC's "undefined" does not have it
+    for mode in modes:
+        if any("undefined" in flag for flag in mode) and "-fsanitize=float-cast-overflow" not in mode:
+            mode.append("-fsanitize=float-cast-overflow")
 
 MIN, MAX = fuzz.MIN, fuzz.MAX
 EDGES = [0, 1, -1, 2, 3, -3, 62, 63, 64, 255, 256, -256, 2**31 - 1, 2**31, -2**31, -2**31 - 1, 2**32 - 1, 2**32, 2**62, MAX, MIN, MIN + 1, 0x9E3779B97F4A7C15 - 2**64]
@@ -73,6 +79,13 @@ def c_int(v):
 
 # ---------------------------------------------------------------- a C program that makes the calls of a table
 
+FLOATS = """static float f32_of(uint32_t bits) { float x; memcpy(&x, &bits, sizeof x); return x; }
+static double f64_of(uint64_t bits) { double x; memcpy(&x, &bits, sizeof x); return x; }
+/* Whether x has these bits. A NaN can be any. */
+static int same32(float x, uint32_t bits) { const float y = f32_of(bits); return y != y ? x != x : memcmp(&x, &y, sizeof x) == 0; }
+static int same64(double x, uint64_t bits) { const double y = f64_of(bits); return y != y ? x != x : memcmp(&x, &y, sizeof x) == 0; }
+static void use_floats(void) { (void)same32; (void)same64; }
+"""
 CHECK = """#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,11 +100,22 @@ static uint8_t *buffer(const void *bytes, size_t n) { /* of the exact size, for 
     if (n) memcpy(p, bytes, n);
     return p;
 }
-"""
+""" + FLOATS
+
+
+def c_bits(t, v):
+    """The bits of a float, and whether t can hold it."""
+    if t == "F64":
+        return f"UINT64_C(0x{float_model.bits64(v):016x})"
+    assert v != v or float_model.of32(float_model.bits32(v)) == v, v
+    return f"UINT32_C(0x{float_model.bits32(v):08x})"
 
 
 def c_bytes(b):
     return '"' + "".join(f"\\x{x:02x}" for x in b) + '"'
+
+
+C_TYPES = {"F32": "float", "F64": "double"}
 
 
 def caller(header, calls):
@@ -112,19 +136,22 @@ def caller(header, calls):
                 assert len(want) == len(v), (name, args)
                 end.append(f"    check(memcmp(b{i} ? b{i} : (const void *)\"\", {c_bytes(want)}, {len(v)}) == 0, {label}, \"bytes\");\n    free(b{i});")
             else:
-                passed.append({"Int": c_int, "Bool": lambda v: "true" if v else "false", "Text": lambda v: random_programs.quoted(v, True)}[t](v))
+                passed.append({"Int": c_int, "Bool": lambda v: "true" if v else "false", "Text": lambda v: random_programs.quoted(v, True),
+                               "F32": lambda v: f"f32_of({c_bits(t, v)})", "F64": lambda v: f"f64_of({c_bits(t, v)})"}[t](v))
         if ret:
-            out.append(f"    {random_programs.NewProgram.c_type(ret)} out, before;\n    memset(&out, 0x5a, sizeof out);\n    memcpy(&before, &out, sizeof out);")
+            out.append(f"    {C_TYPES.get(ret) or random_programs.NewProgram.c_type(ret)} out, before;\n    memset(&out, 0x5a, sizeof out);\n    memcpy(&before, &out, sizeof out);")
             passed.append("&out")
         out.append(f"    check(ok_fn_{name}({', '.join(passed)}) == {status}, {label}, \"status\");")
         if ret and status:
             out.append(f"    check(memcmp(&out, &before, sizeof out) == 0, {label}, \"result after an error\");")
         elif ret == "Text":
             out.append(f"    if (!failed) check(strcmp(out, {random_programs.quoted(value, True)}) == 0, {label}, \"result\");")
+        elif ret in C_TYPES:
+            out.append(f"    if (!failed) check(same{ret[1:]}(out, {c_bits(ret, value)}), {label}, \"result\");")
         elif ret:
             out.append(f"    if (!failed) check(out == {c_int(value) if ret == 'Int' else str(value).lower()}, {label}, \"result\");")
         out += end + ["}"]
-    out += ["int main(void) {\n    (void)buffer;"] + [f"    call{n}();" for n in range(len(calls))] + ["    return failed;\n}"]
+    out += ["int main(void) {\n    (void)buffer;\n    use_floats();"] + [f"    call{n}();" for n in range(len(calls))] + ["    return failed;\n}"]
     return "\n".join(out) + "\n"
 
 
@@ -176,9 +203,9 @@ class Tests(v7.Tests):
                 check(r.returncode == 0 and not r.stdout and not r.stderr, f"{about} {mode}{' without fast copies' * i}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}")
         return len(texts) > 1
 
-    def values(self):
+    def values(self, table=cases.CALLS):
         count, traps = 0, 0
-        for about, source, calls in cases.CALLS:
+        for about, source, calls in table:
             full = []
             for name, args, want, *after in calls:
                 status, value = (want.status, None) if isinstance(want, cases.Status) else (0, want)
@@ -186,7 +213,7 @@ class Tests(v7.Tests):
             self.table(source, full, about)
             count += len(calls)
             traps += sum(c[2] != 0 for c in full)
-        print(f"{next(n for n in BUILDS if self.ok == self.tmp / n)}: {len(cases.CALLS)} programs, {count} calls, {traps} with a runtime error")
+        print(f"{next(n for n in BUILDS if self.ok == self.tmp / n)}: {len(table)} programs, {count} calls, {traps} with a runtime error")
 
     def operators(self):
         """Every operator with operands of every range, at every edge. One C function has 23 * 23 calls."""
@@ -354,11 +381,13 @@ class Tests(v7.Tests):
 
 
     def malformed(self):
-        """Every changed program has an answer: an error, or C that compiles. Both builds give the same one."""
-        rnd = random.Random(self.options.seed)
         sources = [files["root"] for files, _, _ in cases.ERRORS if len(files) == 1] + [text for text, _ in cases.VALID + cases.TEXTS] + \
             [source for _, source, _ in cases.CALLS if isinstance(source, str)] * 4 + [(HERE / f"{name}.ok").read_text() for name in ("bits", "v8bits")] * 4
-        sources += [random_programs.NewProgram(self.options.seed + i).source for i in range(self.options.rounds)] * 4
+        self.change(sources + [random_programs.NewProgram(self.options.seed + i).source for i in range(self.options.rounds)] * 4)
+
+    def change(self, sources):
+        """Every changed program has an answer: an error, or C that compiles. Both builds give the same one."""
+        rnd = random.Random(self.options.seed)
         with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
             valid = sum(pool.map(self.answer, range(len(sources)), [malformed.changed(s.encode(), rnd) for s in sources]))
         print(f"{len(sources)} changed programs, {valid} of them valid")

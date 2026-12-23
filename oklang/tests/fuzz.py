@@ -481,7 +481,7 @@ DRIVER = r"""
 #include <string.h>
 typedef int fn_t(uint8_t *, int64_t, uint8_t *, int64_t, int16_t *, int64_t, int16_t *, int64_t, int64_t, int64_t, int64_t, int64_t *);
 long fuzz_loops, fuzz_fast;
-#define F(i) fn_t ok_fn_f##i;
+#define F(i) fn_t ok_fn_p##i;
 @DECLARE@
 static fn_t *const fns[] = { @TABLE@ };
 typedef struct { int64_t fn, number, size, overlap, offset[4], bytes[4], length[4], arg[3], status, result; } Case;
@@ -550,7 +550,7 @@ def main():
     data = open(path("cases.bin"), "wb")
     sources = []
     for i in range(a.programs):
-        programs = random_file(r, a.v3, f"f{i}")
+        programs = random_file(r, a.v3, f"p{i}")  # f32 and f64 are built-in functions since v0.8
         with open(path(f"f{i}.ok"), "w") as f:
             f.write("".join(program.ok_source() for program in programs))
         emitted = subprocess.run([a.ok, "emit", path(f"f{i}.ok")], capture_output=True, text=True)
@@ -561,7 +561,7 @@ def main():
         sources.append(path(f"f{i}.c"))
         env = dict(RULES, MIN=MIN, MAX=MAX)
         exec("".join(program.py_source() for program in programs), env)
-        f = env[f"f{i}"]
+        f = env[f"p{i}"]
         for number in range(a.cases):
             arena, overlap, views, lengths, numbers = random_case(r)
             try:
@@ -574,7 +574,7 @@ def main():
     data.close()
     with open(path("driver.c"), "w") as f:
         f.write(DRIVER.replace("@DECLARE@", "\n".join(f"F({i})" for i in range(a.programs)))
-                .replace("@TABLE@", ", ".join(f"ok_fn_f{i}" for i in range(a.programs))))
+                .replace("@TABLE@", ", ".join(f"ok_fn_p{i}" for i in range(a.programs))))
     sources.append(path("driver.c"))
 
     failed = False
@@ -583,7 +583,7 @@ def main():
     strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option",
               "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-array-bounds", "-Wno-stringop-overflow",
               "-Wno-stringop-overread", "-Wno-maybe-uninitialized"]
-    for tag, flags in (("san", "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"), ("o3", "-O3")):
+    for tag, flags in (("san", "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"), ("o3", "-O3")):
         def build(source):
             run = subprocess.run([a.cc, *strict, *flags.split(), "-c", source, "-o", f"{source}.{tag}.o"],
                                  capture_output=True, text=True)
@@ -593,7 +593,7 @@ def main():
         if errors:
             sys.exit(f"fuzz: {a.cc} {flags}:\n{errors[0]}")
         objects = [f"{s}.{tag}.o" for s in sources]
-        subprocess.run([a.cc, *flags.split(), *objects, "-o", path(tag)], check=True)
+        subprocess.run([a.cc, *flags.split(), *objects, "-o", path(tag), "-lm"], check=True)
         run = subprocess.run([path(tag), path("cases.bin")], capture_output=True, text=True, timeout=900)
         print(f"fuzz seed {a.seed} {tag}: {run.stdout.strip()}")
         if run.returncode != 0:

@@ -54,9 +54,6 @@ ERRORS = [
     ("record Edit { a: Int, }\nfn f() -> Int { return 1; }", "1:23", "expected a field name but found '}'"),
     ("record Edit { a: Int b: Int }", "1:22", "expected ',' or '}' but found 'b'"),
     ("record Edit { a: Int, b: Bool, a: Int }", "1:32", "field 'a' is already declared"),
-    ("record Edit { a: Text }", "1:18", "a field must be Int or Bool, but found 'Text'"),
-    ("record Edit { a: Bytes }", "1:18", "a field must be Int or Bool, but found 'Bytes'"),
-    (R + "record Two { e: Edit }", "2:17", "a field must be Int or Bool, but found 'Edit'"),
     ("record Edit { a }", "1:17", "expected ':' and a type after the field name but found '}'"),
     ("record Edit { let: Int }", "1:15", "expected a field name, but 'let' is a reserved word"),
     ("record Bool { a: Int }", "1:8", "expected a record name, but 'Bool' is a reserved word"),
@@ -121,7 +118,6 @@ ERRORS = [
     (body("return e.pick;"), "3:8", "function 'f' returns Int, but this value is Bool"),
     (body("return n.rating;"), "3:8", "'n' is Int; only a record has fields"),
     (body("return x.rating;"), "3:8", "unknown name 'x'"),
-    (body("return e.rating.x;"), "3:16", "a field is an Int or a Bool; it has no fields of its own"),
     (body("return (e).rating;"), "3:11", "a field can only be read from a name"),
     (body("return Edit { rating: 1, pick: b }.rating;"), "3:35", "a field can only be read from a name"),
     (R + "fn g(e: Edit) -> Edit { return e; }\nfn f(e: Edit) -> Int { return g(e).rating; }", "3:35",
@@ -179,6 +175,8 @@ def run(*argv, leaks=True):
 
 
 def build(*argv):
+    if "-c" not in argv:  # it links
+        argv += "-lm",
     r = run(*CC, *argv)
     if r.returncode != 0 or r.stderr:
         sys.exit(f"{shlex.join(map(str, [*CC, *argv]))}\n{r.stdout}{r.stderr}")

@@ -6,13 +6,14 @@
  * a statement that has been written: the compiler is a short-lived process working
  * on a few small files.
  *
- * User text never reaches the C output raw: names get an ok_ prefix, Int
+ * User text never reaches the C output raw: names get an ok_ prefix, Int and float
  * literals are re-printed from their value and Text literals are re-escaped.
  *
  * The words added after v0.2 (var, for, in, step, record, use, host, while, const,
  * break, continue, drop, Bytes, Samples, File, Host and the built-in function names)
  * are recognized by position and are not reserved, so every older program keeps its
- * meaning.
+ * meaning. F32, F64 and the functions that came with them are not reserved either: a record
+ * or a function of the program with such a name is used instead, where it is visible.
  *
  * A function can call the ones before it in the file, and nothing else besides
  * the built-in functions. So a call is resolved while it is parsed, there is no
@@ -180,7 +181,8 @@ typedef enum {
     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT,
     T_LBRACKET, T_RBRACKET, T_DOTDOT, /* v0.3 */
     T_DOT, /* v0.6 */
-    T_AND_BITS, T_OR_BITS, T_XOR, T_SHL, T_SHR, T_FLIP /* v0.8; T_AND_BITS..T_SHR have two operands */
+    T_AND_BITS, T_OR_BITS, T_XOR, T_SHL, T_SHR, T_FLIP, /* v0.8; T_AND_BITS..T_SHR have two operands */
+    T_FLOAT
 } Tok;
 
 static const char *const tok_text[] = {
@@ -191,7 +193,8 @@ static const char *const tok_text[] = {
     "=", "==", "!=", "<", "<=", ">", ">=",
     "+", "-", "*", "/", "%",
     "[", "]", "..", ".",
-    "&", "|", "^", "<<", ">>", "~"
+    "&", "|", "^", "<<", ">>", "~",
+    "float literal"
 };
 
 typedef struct {
@@ -228,7 +231,7 @@ static const char *describe(void) {
     case T_ASSIGN:
         return v1 ? "'=' (there is no assignment; '==' compares)"
                   : "'=' (an assignment is a statement of its own; '==' compares)";
-    case T_NAME: case T_INT:
+    case T_NAME: case T_INT: case T_FLOAT:
         snprintf(buf, sizeof buf, "'%.*s'", (int)(tok.len > 80 ? 80 : tok.len), tok.s);
         return buf;
     default:
@@ -306,8 +309,31 @@ static int digit(unsigned char c, unsigned base) {
     return v < (int)base ? v : -1;
 }
 
-/* Decimal digits, or 0x and hexadecimal ones. Only a decimal literal can be 2^63, for a '-' before it. */
-static void lex_int(size_t start) {
+static bool is_digit_at(size_t p) { return p < src_len && is_digit(src[p]); }
+
+/* Whether a part of a float literal starts here: a point or an exponent, each with a digit after it. */
+static bool at_fraction(void) { return pos < src_len && src[pos] == '.' && is_digit_at(pos + 1); }
+static bool at_exponent(void) {
+    return pos < src_len && src[pos] == 'e' && (is_digit_at(pos + 1) || (pos + 1 < src_len && src[pos + 1] == '-' && is_digit_at(pos + 2)));
+}
+
+/* The rest of a float literal: DIGITS [ "." DIGITS ] [ "e" [ "-" ] DIGITS ], after the first digits, with at least
+ * one of the two parts. Its value depends on the type that it gets; see "float literals". */
+static void lex_float(size_t start) {
+    if (at_fraction())
+        for (pos++; is_digit_at(pos); pos++) { }
+    if (at_exponent())
+        for (pos += 2; is_digit_at(pos); pos++) { }
+    if (pos < src_len && is_word(src[pos]))
+        fail(line, col + (int)(pos - start), "unexpected '%c' in float literal (it is like 0.5, 1e-10 or 2.5e3, and what it is used with "
+             "decides its type)", src[pos]);
+    tok.kind = T_FLOAT;
+    tok.len = pos - start;
+}
+
+/* Decimal digits, or 0x and hexadecimal ones. Only a decimal literal can be 2^63, for a '-' before it.
+ * With a point or an exponent, it is a float literal. */
+static void lex_number(size_t start) {
     const bool hex = !v1 && src[pos] == '0' && pos + 1 < src_len && src[pos + 1] == 'x';
     const unsigned base = hex ? 16 : 10;
     uint64_t v = 0;
@@ -321,8 +347,12 @@ static void lex_int(size_t start) {
     }
     const int at = col + (int)(pos - start);
     if (pos == first) fail(line, at, "expected a hexadecimal digit after '0x'");
-    if (pos < src_len && src[pos] == '.' && pos + 1 < src_len && is_digit(src[pos + 1]))
-        fail(line, at, "Int literals have no decimal point; there are no fractional numbers");
+    if (!hex && !v1 && (at_fraction() || at_exponent())) {
+        lex_float(start);
+        return;
+    }
+    if (at_fraction())
+        fail(line, at, hex ? "hexadecimal literals have no decimal point" : "Int literals have no decimal point; there are no fractional numbers");
     if (pos < src_len && is_word(src[pos]))
         fail(line, at, "unexpected '%c' in Int literal (%s digits only)", src[pos], hex ? "hexadecimal" : "decimal");
     if (big || v > (uint64_t)INT64_MAX + !hex) fail(line, col, INT_RANGE_MSG);
@@ -355,7 +385,7 @@ static void next(void) {
         if (tok.kind == T_NAME && tok.len > MAX_NAME)
             fail(line, col, "name is longer than %d characters", MAX_NAME);
     } else if (is_digit(c)) {
-        lex_int(start);
+        lex_number(start);
     } else if (c == '"') {
         lex_text(start);
     } else {
@@ -373,6 +403,8 @@ typedef enum {
     H_GET_U8, H_GET_I16, H_PUT_U8, H_PUT_I16, H_READ_AT, H_WRITE_AT, H_SYNC,
     H_ADD_RANGE, H_SUB_RANGE, H_MUL_RANGE, H_DIV_RANGE, H_MOD_RANGE, H_MIN_RANGE, H_MAX_RANGE, H_JOIN_RANGE,
     H_SIGNED, H_SHIFT_DOWN, H_SHL, H_SHR,
+    H_ABS, H_MAX, H_MAX32, H_MIN_F32, H_MIN_F64, H_MAX_F32, H_MAX_F64,
+    H_TO_INT, H_ROUND_EVEN, H_ROUND_SAT, H_F32_BITS, H_F32_FROM_BITS,
     NHELPERS
 } Helper;
 
@@ -385,8 +417,11 @@ typedef enum {
  * TK_STORED is the form of a value in memory. No expression has such a type: an
  * element is read as a 'value', and has to fit lo..hi when it is stored.
  *
- * TK_NONE is the result of a function without one. A call of it is a statement. */
-typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE } TypeKind;
+ * TK_NONE is the result of a function without one. A call of it is a statement.
+ *
+ * TK_FLOAT is F32 and F64, and ty_open for an expression whose float literals can still become
+ * both; see "types of float literals". No other part of the compiler sees ty_open. */
+typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE, TK_FLOAT } TypeKind;
 
 typedef struct Type {
     TypeKind kind;
@@ -395,7 +430,7 @@ typedef struct Type {
     const struct Record *record; /* TK_RECORD */
     const struct Type *elem;     /* TK_BUFFER: the TK_STORED type of its elements */
     const struct Type *value;    /* these are for TK_STORED */
-    const char *cast;
+    const char *cast;            /* also for TK_FLOAT */
     int64_t lo, hi;
     Helper get, put;             /* checked access to an element */
 } Type;
@@ -412,11 +447,19 @@ static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int
 static const Type ty_file = { .kind = TK_FILE, .name = "File", .c = "int " };
 static const Type ty_host = { .kind = TK_HOST, .name = "Host", .c = "ok_host *" };
 static const Type ty_none = { .kind = TK_NONE, .name = "" };
+static const Type ty_f32 = { .kind = TK_FLOAT, .name = "F32", .c = "float ", .cast = "(float)" };
+static const Type ty_f64 = { .kind = TK_FLOAT, .name = "F64", .c = "double ", .cast = "(double)" };
+static const Type ty_open = { .kind = TK_FLOAT, .name = "F64", .c = "double " };
+
+/* In the table of built-in functions: what an argument can be, and "the type of the first argument" for a result. */
+static const Type ty_any_float = { .kind = TK_FLOAT, .name = "F32 or F64" };
+static const Type ty_any_number = { .kind = TK_FLOAT, .name = "Int, F32 or F64" };
 
 static Table types = TABLE(Type);
 
 static bool is_buffer(const Type *t) { return t->kind == TK_BUFFER; }
 static bool is_record(const Type *t) { return t->kind == TK_RECORD; }
+static bool is_float(const Type *t) { return t->kind == TK_FLOAT; }
 static bool is_borrowed(const Type *t) { return is_buffer(t) || t->kind == TK_FILE || t->kind == TK_HOST; }
 
 /* A file of the program. The given one is the first. */
@@ -452,7 +495,7 @@ static void add_member(Table *t, Token name, const Type *type) {
 /* A record is a flat value that never changes. */
 typedef struct Record {
     Token name;
-    Table fields;          /* of Member: Int or Bool */
+    Table fields;          /* of Member: Int, Bool, F32 or F64 */
     const Type *type;
     const char *usage;     /* NAME { FIELD: TYPE, ... } */
     uint64_t shape;        /* hash of the usage */
@@ -464,8 +507,15 @@ static Record *record_at(int i) { return entry(&records, i); }
 
 /* A program can have functions with the names of those from B_NEW on. They came with v0.8, and
  * where such a function is visible, the name means it and not the built-in one. */
-typedef enum { B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, B_WRAP_ADD, B_WRAP_MUL, NBUILTINS } Builtin;
+typedef enum {
+    B_LEN, B_READ_AT, B_WRITE_AT, B_SYNC, B_ADD_FITS, B_MIN, B_CLAMP, B_WRAP_ADD, B_WRAP_MUL, B_ABS, B_MAX,
+    B_F32, B_F64, B_TRUNC, B_ROUND_EVEN, B_ROUND_SAT, B_F32_BITS, B_F32_FROM_BITS, B_IS_NAN, B_IS_FINITE,
+    B_SQRT, B_FLOOR, B_CEIL, B_ROUND, B_SIN, B_COS, B_TAN, B_EXP, B_EXP2, B_EXPM1, B_LOG, B_LOG1P, B_LOG2, B_LOG10, B_TANH,
+    B_POW, B_COPYSIGN, /* B_SQRT and all after it have the name of their C function */
+    NBUILTINS
+} Builtin;
 #define B_NEW B_WRAP_ADD
+#define MATH(name) { name, name "(x)", &ty_any_float, 1, { &ty_any_float } }
 static const struct {
     const char *name, *usage;
     const Type *result;
@@ -477,10 +527,25 @@ static const struct {
     { "write_at", "write_at(file, bytes, offset, count)", &ty_int, 4, { &ty_file, &ty_bytes, &ty_int, &ty_int } },
     { "sync", "sync(file)", &ty_int, 1, { &ty_file } },
     { "add_fits", "add_fits(x, y)", &ty_bool, 2, { &ty_int, &ty_int } },
-    { "min", "min(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
+    { "min", "min(a, b)", &ty_any_number, 2, { &ty_any_number, &ty_any_number } },
     { "clamp", "clamp(x, lo, hi)", &ty_int, 3, { &ty_int, &ty_int, &ty_int } },
     { "wrap_add", "wrap_add(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
     { "wrap_mul", "wrap_mul(a, b)", &ty_int, 2, { &ty_int, &ty_int } },
+    { "abs", "abs(x)", &ty_any_number, 1, { &ty_any_number } },
+    { "max", "max(a, b)", &ty_any_number, 2, { &ty_any_number, &ty_any_number } },
+    { "f32", "f32(x)", &ty_f32, 1, { &ty_any_number } },
+    { "f64", "f64(x)", &ty_f64, 1, { &ty_any_number } },
+    { "trunc", "trunc(x)", &ty_int, 1, { &ty_any_float } },
+    { "round_even", "round_even(x)", &ty_int, 1, { &ty_any_float } },
+    { "round_sat", "round_sat(x, lo, hi)", &ty_int, 3, { &ty_any_float, &ty_int, &ty_int } },
+    { "f32_bits", "f32_bits(x)", &ty_int, 1, { &ty_f32 } },
+    { "f32_from_bits", "f32_from_bits(i)", &ty_f32, 1, { &ty_int } },
+    { "is_nan", "is_nan(x)", &ty_bool, 1, { &ty_any_float } },
+    { "is_finite", "is_finite(x)", &ty_bool, 1, { &ty_any_float } },
+    MATH("sqrt"), MATH("floor"), MATH("ceil"), MATH("round"), MATH("sin"), MATH("cos"), MATH("tan"), MATH("exp"), MATH("exp2"),
+    MATH("expm1"), MATH("log"), MATH("log1p"), MATH("log2"), MATH("log10"), MATH("tanh"),
+    { "pow", "pow(x, y)", &ty_any_float, 2, { &ty_any_float, &ty_any_float } },
+    { "copysign", "copysign(x, y)", &ty_any_float, 2, { &ty_any_float, &ty_any_float } },
 };
 
 /* What a loop preflight knows about an Int; see "loop preflight". */
@@ -513,7 +578,7 @@ typedef struct Sym {
  * be read; the target of an assignment is one too. The parser allows only a name
  * before the '[' or the '.'. */
 typedef enum {
-    E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_FLIP, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD
+    E_INT, E_TEXT, E_BOOL, E_VAR, E_NEG, E_FLIP, E_NOT, E_BIN, E_IF, E_INDEX, E_CALL, E_FN_CALL, E_FIELD, E_RECORD, E_FLOAT
 } EKind; /* E_FLIP is ~a */
 
 typedef struct Expr {
@@ -524,8 +589,8 @@ typedef struct Expr {
     int line, col;      /* where the expression starts */
     int oline, ocol;    /* where its operator is */
     int depth;          /* height of the tree below this node; the place before a '[' or '.' does not count */
-    int64_t ival;       /* E_INT value, E_BOOL 0/1 */
-    const char *s;      /* E_TEXT bytes */
+    int64_t ival;       /* E_INT value, E_BOOL 0/1, E_FLOAT 1 after a '-' */
+    const char *s;      /* E_TEXT bytes; E_FLOAT the literal in the source, and its C text once the type is known */
     size_t len;
     Token name;         /* E_VAR; E_FIELD: that of the field */
     Sym *sym;           /* E_VAR: what the name means, set by the checker */
@@ -591,7 +656,7 @@ static bool has_result(const Fn *f) { return f->ret != &ty_none; }
 /* A constant of a file. It has no name in C, so another file can have one with the same name. */
 typedef struct {
     Token name;
-    const Expr *value;    /* E_INT or E_TEXT */
+    const Expr *value;    /* E_INT, E_TEXT, or E_FLOAT without a type: each use gets its own */
     const Module *module; /* where it is declared */
 } Const;
 
@@ -675,20 +740,27 @@ static const Type *find_borrowed(const Token *name) {
     return NULL;
 }
 
+/* F32 or F64, or NULL. A visible record of that name comes first. */
+static const Type *find_float(const Token *name) {
+    if (v1 || find_record(name)) return NULL;
+    return is_name(name, ty_f32.name) ? &ty_f32 : is_name(name, ty_f64.name) ? &ty_f64 : NULL;
+}
+
 static const Type *parse_type(bool param) {
     const Type *t = &ty_int;
     if (tok.kind == T_KTEXT) t = &ty_text;
     else if (tok.kind == T_KBOOL) t = &ty_bool;
+    else if (find_float(&tok)) t = find_float(&tok);
     else if (tok.kind != T_KINT) {
         const Record *r = tok.kind == T_NAME ? find_any_record(&tok) : NULL; /* also one named Host, as in v0.6 */
         t = find_borrowed(&tok);
         if (r) fail_if_hidden("record", &tok, r->module);
         if (r) t = r->type;
         else if (v1 || !t)
-            fail(tok.line, tok.col, "expected a type (%s) but found %s%s",
+            fail(tok.line, tok.col, "expected a type (%s) but found %s%s%s",
                  v1 ? "Int, Text or Bool" : param ? "Int, Text, Bool, Bytes, Samples, File or a record declared above"
                                                   : "Int, Text, Bool or a record declared above", describe(),
-                 !v1 && param ? "; a context of the C program is a Host" : "");
+                 !v1 && param ? "; a context of the C program is a Host" : "", v1 ? "" : "; F32 and F64 are types too");
         else if (!param)
             fail(tok.line, tok.col, "only a parameter can have type %s; use Int, Text, Bool or a record here", t->name);
         if (t == &ty_host) host_type = true;
@@ -780,6 +852,13 @@ static const Fn *find_fn(const Token *name) {
     return NULL;
 }
 
+/* The names of the built-in functions that came with v0.8. */
+static const char *new_builtins(void) {
+    Buf b = { 0 };
+    for (int f = B_NEW; f < NBUILTINS; f++) add(&b, "%s%s", f > B_NEW ? ", " : "", builtins[f].name);
+    return b.s;
+}
+
 /* The current token is the "(" after the function name. */
 static Expr *parse_call(Token name) {
     int f = find_builtin(&name);
@@ -792,8 +871,8 @@ static Expr *parse_call(Token name) {
         fail(tok.line, tok.col, "function '%.*s' cannot call itself; there is no recursion", len, name.s);
     if (f == NBUILTINS && !callee)
         fail(tok.line, tok.col, "unknown function '%.*s'; only len, read_at, write_at, sync, add_fits, min, clamp "
-                                "and functions defined earlier in this file can be called%s (and wrap_add, wrap_mul)", len, name.s,
-             module->uses.count ? ", or in a module that it uses" : "");
+                                "and functions defined earlier in this file can be called%s (and %s)", len, name.s,
+             module->uses.count ? ", or in a module that it uses" : "", new_builtins());
     if (callee) fail_if_hidden("function", &name, callee->module);
     const int nargs = callee ? callee->params.count : builtins[f].nargs;
     const char *usage = callee ? callee->usage : builtins[f].usage;
@@ -896,6 +975,15 @@ static Expr *parse_field(Expr *place) {
     return e;
 }
 
+/* The current token is a float literal; start is that token or the '-' before it. */
+static Expr *new_float(const Token *start) {
+    Expr *e = new_expr(E_FLOAT, start->line, start->col);
+    e->ival = start->kind == T_MINUS;
+    e->s = tok.s;
+    e->len = tok.len;
+    return e;
+}
+
 static Expr *parse_operand(void) {
     Expr *e;
     Token name;
@@ -905,6 +993,9 @@ static Expr *parse_operand(void) {
         if (tok.num > (uint64_t)INT64_MAX) fail(l, c, INT_RANGE_MSG);
         e = new_expr(E_INT, l, c);
         e->ival = (int64_t)tok.num;
+        break;
+    case T_FLOAT:
+        e = new_float(&tok);
         break;
     case T_TEXT:
         e = new_expr(E_TEXT, l, c);
@@ -952,7 +1043,7 @@ static Expr *parse_operand(void) {
 static Expr *parse_primary(void) {
     Expr *e = parse_operand();
     if (tok.kind == T_DOT)
-        fail(tok.line, tok.col, e->kind == E_FIELD ? "a field is an Int or a Bool; it has no fields of its own"
+        fail(tok.line, tok.col, e->kind == E_FIELD ? "a field is a number or a Bool; it has no fields of its own"
                                                    : "a field can only be read from a name; give the value one with 'let' first");
     return e;
 }
@@ -964,6 +1055,11 @@ static Expr *parse_unary(void) {
     if (op.kind == T_MINUS && tok.kind == T_INT) { /* fold, so that -9223372036854775808 can be written */
         Expr *e = new_expr(E_INT, op.line, op.col);
         e->ival = tok.num > (uint64_t)INT64_MAX ? INT64_MIN : -(int64_t)tok.num;
+        next();
+        return e;
+    }
+    if (op.kind == T_MINUS && tok.kind == T_FLOAT) { /* so that it is one literal, for a constant */
+        Expr *e = new_float(&op);
         next();
         return e;
     }
@@ -1353,7 +1449,7 @@ static _Noreturn void fail_const_record(const Token *name) {
     fail(name->line, name->col, "'%.*s' cannot be the name of a constant and of a record", (int)name->len, name->s);
 }
 
-static const Expr *check_const(Expr *e);
+static const Expr *check_const(Expr *e, bool literal);
 
 /* "const" NAME "=" expr ";" */
 static void parse_const(void) {
@@ -1371,7 +1467,8 @@ static void parse_const(void) {
     if (find_record(&k->name)) fail_const_record(&k->name);
     expect(T_ASSIGN, "'='");
     fn = NULL; /* a call is not in a function */
-    k->value = tok.kind == T_TEXT ? parse_operand() : check_const(parse_expr());
+    const bool literal = tok.kind == T_FLOAT || tok.kind == T_MINUS; /* and not a name, a call or a parenthesis */
+    k->value = tok.kind == T_TEXT ? parse_operand() : check_const(parse_expr(), literal);
     expect(T_SEMI, "';'");
     consts.count++; /* from here on it can be used */
 }
@@ -1399,9 +1496,9 @@ static void parse_record(void) {
         if (find_field(r, &name) < r->fields.count)
             fail(name.line, name.col, "field '%.*s' is already declared", (int)name.len, name.s);
         expect(T_COLON, "':' and a type after the field name");
-        if (tok.kind != T_KINT && tok.kind != T_KBOOL)
-            fail(tok.line, tok.col, "a field must be Int or Bool, but found %s", describe());
-        add_member(&r->fields, name, tok.kind == T_KINT ? &ty_int : &ty_bool);
+        const Type *type = tok.kind == T_KINT ? &ty_int : tok.kind == T_KBOOL ? &ty_bool : find_float(&tok);
+        if (!type) fail(tok.line, tok.col, "a field must be Int, Bool, F32 or F64, but found %s", describe());
+        add_member(&r->fields, name, type);
         next();
     }
     next();
@@ -1723,11 +1820,31 @@ static void range_bits(Expr *e, Tok op, const Expr *a, const Expr *b) {
     }
 }
 
+/* -v, or the largest Int if that does not fit: then abs has no result for v. */
+static int64_t negated(int64_t v) { return v == INT64_MIN ? INT64_MAX : -v; }
+
+/* A float has no range: lo..hi of such an expression is that of Int, and says nothing. */
 static void range_call(Expr *e) {
     Expr *const *x = e->args;
     if (e->fn == B_MIN) {
         e->lo = min64(x[0]->lo, x[1]->lo);
         e->hi = min64(x[0]->hi, x[1]->hi);
+    } else if (e->fn == B_MAX) {
+        e->lo = max64(x[0]->lo, x[1]->lo);
+        e->hi = max64(x[0]->hi, x[1]->hi);
+    } else if (e->fn == B_ABS && x[0]->type == &ty_int) {
+        const int64_t a = negated(x[0]->lo), b = negated(x[0]->hi);
+        e->safe = x[0]->lo > INT64_MIN;
+        e->lo = x[0]->lo > 0 ? x[0]->lo : x[0]->hi < 0 ? b : 0;
+        e->hi = max64(a, x[0]->hi);
+    } else if (e->fn == B_ROUND_SAT) {
+        e->lo = x[1]->ival;
+        e->hi = x[2]->ival;
+    } else if (e->fn == B_F32_BITS) {
+        e->lo = INT32_MIN;
+        e->hi = INT32_MAX;
+    } else if (e->fn == B_F32_FROM_BITS) {
+        e->safe = x[0]->lo >= INT32_MIN && x[0]->hi <= UINT32_MAX;
     } else if (e->fn == B_CLAMP) {
         e->safe = x[1]->hi <= x[2]->lo; /* lo <= hi always holds */
         e->lo = min64(max64(x[0]->lo, x[1]->lo), x[2]->lo);
@@ -1764,6 +1881,145 @@ static void mark_lets(const Expr *e) {
     for (int i = 0; i < e->nargs; i++) mark_lets(e->args[i]);
 }
 
+/* ---------- float literals ---------- */
+
+/* The digits of a literal are an integer n and a power of 10. They are rounded to F32 or F64 in one
+ * step and with integers only, so neither the floats nor the locale of the machine that runs this
+ * compiler matter: value = n / d with whole numbers n and d, and the bits of the result are those of
+ * a long division. What is left of n then says how to round. */
+
+#define BIG_WORDS 136 /* 32 bits each; the largest number here is about 10^1131 * 2^55 */
+#define MAX_DIGITS 800 /* that count; a number in the middle between two of F64 has at most 768 */
+typedef struct {
+    uint32_t w[BIG_WORDS]; /* the lowest first */
+    int n;                 /* the words above are 0 */
+} Big;
+
+/* b = b * by + plus */
+static void big_multiply(Big *b, uint32_t by, uint32_t plus) {
+    uint64_t v = plus;
+    for (int i = 0; i < b->n || v > 0; i++) {
+        if (i == BIG_WORDS) fail_file("a float literal needs too many digits");
+        v += (uint64_t)b->w[i] * by;
+        b->w[i] = (uint32_t)v;
+        v >>= 32;
+        if (i >= b->n) b->n = i + 1;
+    }
+}
+
+static void big_power(Big *b, uint32_t base, int64_t exponent) {
+    for (; exponent > 0; exponent--) big_multiply(b, base, 0);
+}
+
+/* b = b * 2^bits */
+static void big_shift(Big *b, int bits) {
+    big_power(b, UINT32_C(1) << 31, bits / 31);
+    big_multiply(b, UINT32_C(1) << bits % 31, 0);
+}
+
+static int big_compare(const Big *a, const Big *b) {
+    int i = BIG_WORDS - 1;
+    while (i > 0 && a->w[i] == b->w[i]) i--;
+    return (a->w[i] > b->w[i]) - (a->w[i] < b->w[i]);
+}
+
+/* a = a - b, for a >= b */
+static void big_subtract(Big *a, const Big *b) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < BIG_WORDS; i++) {
+        const uint64_t v = (uint64_t)a->w[i] - b->w[i] - borrow;
+        a->w[i] = (uint32_t)v;
+        borrow = v >> 63;
+    }
+}
+
+/* How many bits the number has, without zeros at the front. */
+static int big_bits(const Big *b) {
+    int n = 32 * b->n;
+    while (n > 0 && !(b->w[(n - 1) / 32] >> (n - 1) % 32 & 1)) n--;
+    return n;
+}
+
+static _Noreturn void fail_float(const Expr *e, const Type *type, bool large) {
+    fail(e->line, e->col, "%.*s%s is too %s for %s%s", (int)(e->len > 40 ? 40 : e->len), e->s, e->len > 40 ? "..." : "",
+         large ? "large" : "small", type->name, large ? "" : ": it would become 0");
+}
+
+/* The C text of a literal with this type, which is a hexadecimal one with exactly the bits of the value. */
+static const char *float_text(const Expr *e, const Type *type) {
+    const bool f32 = type == &ty_f32;
+    const int bits = f32 ? 24 : 53, lowest = f32 ? -149 : -1074, highest = f32 ? 127 : 1023; /* of the smallest and the largest number */
+    const char *const sign = e->ival ? "-" : "", *const suffix = f32 ? "f" : "", *p = e->s, *const end = p + e->len;
+    Big n = { { 0 }, 0 }, d = { { 1 }, 1 };
+    int64_t power = 0, exponent = 0; /* the value is n * 10^power */
+    int digits = 0;
+    Buf text = { 0 };
+    bool point = false, more = false; /* whether a digit that is not in n is not 0 */
+    for (; p < end && *p != 'e'; p++) {
+        if (*p == '.') {
+            point = true;
+            continue;
+        }
+        const bool counts = digits > 0 || *p != '0';
+        if (counts && digits < MAX_DIGITS) {
+            big_multiply(&n, 10, (uint32_t)(*p - '0'));
+            digits++;
+        } else if (counts) {
+            more |= *p != '0';
+            power++;
+        }
+        if (point) power--;
+    }
+    if (digits == 0) {
+        add(&text, "%s0x0p+0%s", sign, suffix);
+        return text.s;
+    }
+    if (more) { /* any digit will do: it is the 801st, so it only says that the value is more than n */
+        big_multiply(&n, 10, 1);
+        digits++;
+        power--;
+    }
+    if (p < end) {
+        const bool negative = p[1] == '-';
+        for (p += 1 + negative; p < end; p++)
+            if (exponent < 2 * MAX_SRC) exponent = 10 * exponent + (*p - '0'); /* else it is too much for any number of digits */
+        power += negative ? -exponent : exponent;
+    }
+    if (digits + power > 310) fail_float(e, type, true); /* the value is at least 10^(digits + power - 1) */
+    if (digits + power < -330) fail_float(e, type, false);
+    big_power(power < 0 ? &d : &n, 10, power < 0 ? -power : power);
+
+    /* 2^top <= n / d < 2^(top + 1), and the last bit of the result stands for 2^last */
+    int top = big_bits(&n) - big_bits(&d);
+    Big a = n, b = d;
+    big_shift(top < 0 ? &a : &b, top < 0 ? -top : top);
+    if (big_compare(&a, &b) < 0) top--;
+    int last = top - bits + 1 > lowest ? top - bits + 1 : lowest;
+    big_shift(last < 0 ? &n : &d, last < 0 ? -last : last);
+    big_shift(&d, bits - 1);
+    uint64_t q = 0; /* n / d */
+    for (int i = 0; i < bits; i++) {
+        const bool one = big_compare(&n, &d) >= 0;
+        q = 2 * q + one;
+        if (one) big_subtract(&n, &d);
+        big_multiply(&n, 2, 0);
+    }
+    const int half = big_compare(&n, &d); /* n / d is the part after the last bit now, times 2 */
+    if (half > 0 || (half == 0 && q % 2 == 1)) q++;
+    if (q == 0) fail_float(e, type, false);
+    if (q >> bits) { /* it has been rounded up to the next power of 2 */
+        q >>= 1;
+        last++;
+    }
+    for (; !(q >> 52); last--) q <<= 1;
+    if (last + 52 > highest) fail_float(e, type, true);
+    char hex[14]; /* the 52 bits after the first one, without zeros at the end */
+    int len = snprintf(hex, sizeof hex, "%013" PRIx64, q & ((UINT64_C(1) << 52) - 1));
+    while (len > 0 && hex[len - 1] == '0') len--;
+    add(&text, "%s0x1%s%.*sp%+d%s", sign, len ? "." : "", len, hex, last + 52, suffix);
+    return text.s;
+}
+
 /* ---------- type checker ---------- */
 
 static Sym *scope;      /* the last name that is visible */
@@ -1787,11 +2043,57 @@ static Sym *define(const Token *name, const Type *type, SymKind kind) {
     return scope = s;
 }
 
-static const Type *check_expr(Expr *e);
+/* ---- types of float literals
+ *
+ * A float literal has no type of its own. It is ty_open until something around it decides, and
+ * so is an operation, a conditional expression or a mathematical function whose operands
+ * are all open. check_open gives that type; adapt lets an operand with a type decide
+ * for the other one; settle ends it, for all literals in the expression: with the type that
+ * is expected there, or F64. Only expressions are open, never a name. */
 
-/* The type of a place or an argument: it may also be the name of a borrowed parameter. */
+static const Type *check_open(Expr *e);
+
+static void settle(Expr *e, const Type *want) {
+    if (!e || e->type != &ty_open) return;
+    e->type = want == &ty_f32 ? &ty_f32 : &ty_f64;
+    if (e->kind == E_FLOAT) e->s = float_text(e, e->type);
+    settle(e->a, e->type);
+    settle(e->b, e->type);
+    settle(e->c, e->type);
+    for (int i = 0; i < e->nargs; i++) settle(e->args[i], e->type);
+}
+
+static void adapt(Expr *a, Expr *b) {
+    if (a->type == b->type) return;
+    settle(a, b->type);
+    settle(b, a->type);
+}
+
+/* The type of e, where want is expected. NULL if nothing is. */
+static const Type *check_as(Expr *e, const Type *want) {
+    check_open(e);
+    settle(e, want);
+    return e->type;
+}
+
+static const Type *check_expr(Expr *e) { return check_as(e, NULL); }
+
+/* What to do if a number has another type than it needs. */
+static const char *convert_hint(const Type *want, const Type *got) {
+    if (is_float(want) && is_float(got)) return "; f32(...) and f64(...) convert";
+    if (is_float(want) && got == &ty_int) return "; f32(...) and f64(...) convert, and a literal needs a point: 2.0";
+    if (want == &ty_int && is_float(got)) return "; trunc(...) and round_even(...) give an Int";
+    return "";
+}
+
+/* The same for two operands that must have one type. */
+static const char *match_hint(const Type *a, const Type *b) { return is_float(a) ? convert_hint(a, b) : convert_hint(b, a); }
+
+static int64_t constant_value(const Expr *e);
+
+/* The type of a place or an argument: it may also be the name of a borrowed parameter, or open. */
 static const Type *check_place(Expr *e) {
-    if (e->kind != E_VAR) return check_expr(e);
+    if (e->kind != E_VAR) return check_open(e);
     e->sym = lookup(&e->name);
     for (int i = 0; !e->sym && i < consts.count; i++)
         if (same_name(&const_at(i)->name, &e->name)) fail_if_hidden("constant", &e->name, const_at(i)->module);
@@ -1806,19 +2108,50 @@ static const Type *parameter(const Expr *call, int i) {
     return call->callee ? member(&call->callee->params, i)->type : builtins[call->fn].args[i];
 }
 
+static bool is_any(const Type *t) { return t == &ty_any_float || t == &ty_any_number; }
+
+/* A limit of round_sat, which is computed now. Between -2^51 and 2^51, ok_round_sat gets by with one addition. */
+static void check_limit(Expr *e) {
+    const int64_t v = constant_value(e), most = INT64_C(1) << 51;
+    if (v < -most || v > most) fail(e->line, e->col, "a limit of round_sat must be -2^51 to 2^51, but this one is %" PRId64, v);
+    *e = (Expr){ .kind = E_INT, .line = e->line, .col = e->col, .type = &ty_int, .ival = v, .lo = v, .hi = v };
+}
+
 static const Type *check_call(Expr *e) {
     const Fn *f = e->callee;
+    const char *const usage = f ? f->usage : builtins[e->fn].usage;
     const bool any_buffer = !f && e->fn == B_LEN;
     for (int i = 0; i < e->nargs; i++) {
         Expr *arg = e->args[i];
         const Type *got = check_place(arg), *want = parameter(e, i);
+        if (is_any(want) && i > 0) { /* the arguments have one type */
+            adapt(e->args[0], arg);
+            want = e->args[0]->type;
+            if (arg->type == want) continue; /* maybe open */
+        } else if (is_any(want) && (is_float(got) || (want == &ty_any_number && got == &ty_int))) {
+            continue;
+        }
+        settle(arg, want);
+        got = arg->type;
         if (any_buffer ? !is_buffer(got) : got != want)
-            fail(arg->line, arg->col, "argument %d of %s must be %s but is %s", i + 1, f ? f->usage : builtins[e->fn].usage,
-                 any_buffer ? "a Bytes or Samples parameter" : want->name, got->name);
+            fail(arg->line, arg->col, "argument %d of %s must be %s but is %s%s", i + 1, usage,
+                 any_buffer ? "a Bytes or Samples parameter" : want == &ty_any_number && e->fn == B_MIN ? "Int" : want->name, got->name,
+                 convert_hint(want, got));
+    }
+    const Type *result = f ? f->ret : builtins[e->fn].result;
+    const bool open = e->nargs > 0 && e->args[0]->type == &ty_open;
+    if (is_any(result)) result = e->args[0]->type; /* maybe open */
+    else if (e->nargs > 0) settle(e->args[0], NULL);
+    if (!f && (e->fn == B_F32 || e->fn == B_F64) && e->args[0]->type == result && !open)
+        fail(e->args[0]->line, e->args[0]->col, "argument 1 of %s is %s already", usage, result->name);
+    if (!f && e->fn == B_ROUND_SAT) {
+        check_limit(e->args[1]);
+        check_limit(e->args[2]);
+        if (e->args[1]->ival > e->args[2]->ival) fail(e->args[1]->line, e->args[1]->col, "round_sat with lo above hi");
     }
     if (!f) range_call(e);
     else if (OKLANG_OPTIMIZE && f->ret == &ty_int) e->lo = f->lo, e->hi = f->hi;
-    return e->type = f ? f->ret : builtins[e->fn].result;
+    return e->type = result;
 }
 
 /* PLACE.FIELD */
@@ -1839,10 +2172,10 @@ static const Type *check_literal(Expr *e) {
     for (int i = 0; i < e->nargs; i++) {
         const Expr *value = e->args[i];
         const Member *m = member(&r->fields, i);
-        const Type *t = check_expr(e->args[i]);
+        const Type *t = check_as(e->args[i], m->type);
         if (t != m->type)
-            fail(value->line, value->col, "field '%.*s' of %s is %s, but this value is %s", (int)m->name.len, m->name.s,
-                 r->type->name, m->type->name, t->name);
+            fail(value->line, value->col, "field '%.*s' of %s is %s, but this value is %s%s", (int)m->name.len, m->name.s,
+                 r->type->name, m->type->name, t->name, convert_hint(m->type, t));
     }
     return e->type = r->type;
 }
@@ -1861,10 +2194,12 @@ static const Type *check_element(Expr *e) {
     return e->type = t->elem->value;
 }
 
-static const Type *check_expr(Expr *e) {
+/* The type of e; ty_open if only float literals decide it. */
+static const Type *check_open(Expr *e) {
     static const Expr zero = { .kind = E_INT };
     const Type *a, *b, *want;
     switch (e->kind) {
+    case E_FLOAT: return e->type = &ty_open;
     case E_INT:
         e->lo = e->hi = e->ival;
         return e->type = &ty_int;
@@ -1887,7 +2222,8 @@ static const Type *check_expr(Expr *e) {
     case E_FIELD: return check_field(e);
     case E_RECORD: return check_literal(e);
     case E_NEG:
-        a = check_expr(e->a);
+        a = check_open(e->a);
+        if (is_float(a)) return e->type = a;
         if (a != &ty_int) fail(e->oline, e->ocol, "unary '-' needs an Int operand but got %s", a->name);
         range_arith(e, T_MINUS, &zero, e->a);
         return e->type = &ty_int;
@@ -1902,19 +2238,35 @@ static const Type *check_expr(Expr *e) {
     case E_IF:
         a = check_expr(e->a);
         if (a != &ty_bool) fail(e->a->line, e->a->col, "'if' condition must be Bool but is %s", a->name);
-        a = check_expr(e->b);
-        b = check_expr(e->c);
+        check_open(e->b);
+        check_open(e->c);
+        adapt(e->b, e->c);
+        a = e->b->type;
+        b = e->c->type;
         if (a != b)
             fail(e->c->line, e->c->col, "both branches of a conditional expression must have the same type, "
-                                        "but 'then' gives %s and 'else' gives %s", a->name, b->name);
+                                        "but 'then' gives %s and 'else' gives %s%s", a->name, b->name, match_hint(a, b));
         e->lo = min64(e->b->lo, e->c->lo);
         e->hi = max64(e->b->hi, e->c->hi);
         return e->type = a;
     case E_BIN:
         break;
     }
-    a = check_expr(e->a);
-    b = check_expr(e->b);
+    check_open(e->a);
+    check_open(e->b);
+    adapt(e->a, e->b);
+    if (!is_arith(e->op) || e->op == T_PERCENT) { /* the result says nothing about the operands */
+        settle(e->a, NULL);
+        settle(e->b, NULL);
+    }
+    a = e->a->type;
+    b = e->b->type;
+    if ((is_float(a) || is_float(b)) && (is_compare(e->op) || (is_arith(e->op) && e->op != T_PERCENT))) {
+        if (a != b)
+            fail(e->oline, e->ocol, "'%s' needs both sides to have the same type, but the left is %s and the right is %s%s",
+                 tok_text[e->op], a->name, b->name, match_hint(a, b));
+        return e->type = is_compare(e->op) ? &ty_bool : a;
+    }
     if (e->op == T_EQ || e->op == T_NE) {
         if (a != b)
             fail(e->oline, e->ocol, "'%s' needs both sides to have the same type, but the left is %s and the right is %s",
@@ -1980,11 +2332,17 @@ static int64_t constant_value(const Expr *e) {
     fail(e->line, e->col, "an Int constant is made of Int literals, constants declared above, - + * / %% ~ & | ^ << >>, wrap_add and wrap_mul");
 }
 
-/* The value of a constant that is not a Text literal. */
-static const Expr *check_const(Expr *e) {
-    const Type *t = check_expr(e);
+/* The value of a constant that is not a Text literal. With 'literal', it starts as a number does, and not with a name. */
+static const Expr *check_const(Expr *e, bool literal) {
+    const Type *t = check_open(e);
+    if (is_float(t)) { /* it keeps its digits: each use of the constant rounds them to the type that it needs */
+        if (e->kind != E_FLOAT || !literal) fail(e->line, e->col, "a float constant is one literal, such as 0.5 or -1e-10");
+        Expr any = *e;
+        settle(&any, NULL); /* what is too large or too small for F64 is so for F32 */
+        return e;
+    }
     if (t == &ty_text) fail(e->line, e->col, "a Text constant is one literal");
-    if (t != &ty_int) fail(e->line, e->col, "a constant is an Int or a Text, but this value is %s", t->name);
+    if (t != &ty_int) fail(e->line, e->col, "a constant is an Int, a Text or a float literal, but this value is %s", t->name);
     Expr *value = new_expr(E_INT, e->line, e->col);
     value->ival = constant_value(e);
     return value;
@@ -2011,11 +2369,11 @@ static void check_assign(Stmt *s) {
     const bool element = s->target->kind == E_INDEX;
     if (element) check_element(s->target);
     else check_target(s->target);
-    const Type *t = check_expr(s->e), *want = s->target->type;
+    const Type *want = s->target->type, *t = check_as(s->e, want);
     const Token *name = &root(s->target)->name;
     if (t != want)
-        fail(s->e->line, s->e->col, "%s'%.*s' is %s, but this value is %s", element ? "an element of " : "", (int)name->len, name->s,
-             want->name, t->name);
+        fail(s->e->line, s->e->col, "%s'%.*s' is %s, but this value is %s%s", element ? "an element of " : "", (int)name->len, name->s,
+             want->name, t->name, convert_hint(want, t));
 }
 
 static void check_for(Stmt *s, const Type *start) {
@@ -2044,8 +2402,9 @@ static void check_call_stmt(Expr *e, bool drop) {
         fail(e->line, e->col, "function '%.*s' has no result to drop; write: %.*s(...);", len, name, len, name);
     if (!drop && (!f || has_result(f)))
         fail(e->line, e->col, "function '%.*s' returns %s, and such a call is not a statement; use its result, for example: "
-             "let result = %.*s(...); or write: drop %.*s(...);", len, name, (f ? f->ret : builtins[e->fn].result)->name, len, name, len, name);
+             "let result = %.*s(...); or write: drop %.*s(...);", len, name, (f ? f->ret : check_expr(e))->name, len, name, len, name);
     check_call(e);
+    settle(e, NULL);
 }
 
 /* Where the paths through the block go: FALLS if one of them reaches its end, RETURNS if all of them return. */
@@ -2074,14 +2433,14 @@ static Flow check_block(Stmt *s) {
             flow = RETURNS;
             continue;
         }
-        const Type *t = check_expr(s->e);
+        const Type *t = check_as(s->e, s->kind == S_RETURN ? fn->ret : s->type);
         switch (s->kind) {
         case S_LET: case S_VAR:
             if (s->type && s->type != t)
-                fail(s->e->line, s->e->col, "'%.*s' is declared %s but its value is %s", (int)s->name.len, s->name.s,
-                     s->type->name, t->name);
+                fail(s->e->line, s->e->col, "'%.*s' is declared %s but its value is %s%s", (int)s->name.len, s->name.s,
+                     s->type->name, t->name, convert_hint(s->type, t));
             if (s->kind == S_VAR && is_record(t))
-                fail(s->e->line, s->e->col, "a 'var' holds an Int, a Bool or a Text, but this value is %s; use 'let'", t->name);
+                fail(s->e->line, s->e->col, "a 'var' cannot hold a record, but this value is %s; use 'let'", t->name);
             s->sym = define(&s->name, t, s->kind == S_VAR ? K_VAR : K_LET);
             if (s->kind == S_VAR) break; /* any value: a loop can assign it later */
             s->sym->lo = s->e->lo;
@@ -2097,8 +2456,8 @@ static Flow check_block(Stmt *s) {
             break;
         case S_RETURN:
             if (t != fn->ret)
-                fail(s->e->line, s->e->col, "function '%.*s' returns %s, but this value is %s", (int)fn->name.len,
-                     fn->name.s, fn->ret->name, t->name);
+                fail(s->e->line, s->e->col, "function '%.*s' returns %s, but this value is %s%s", (int)fn->name.len,
+                     fn->name.s, fn->ret->name, t->name, convert_hint(fn->ret, t));
             fn->lo = min64(fn->lo, s->e->lo);
             fn->hi = max64(fn->hi, s->e->hi);
             flow = RETURNS;
@@ -2150,7 +2509,7 @@ static int ntmp;
  * always defines the first three, and the others if something in the program can give them. */
 typedef enum {
     ST_OK, ST_OVERFLOW, ST_DIV_ZERO, ST_INDEX, ST_NARROW, ST_TRANSFER, ST_STEP, ST_CLAMP, ST_HOST,
-    ST_SHIFT = 10, /* 9 is reserved for conversions of F32 and F64 */
+    ST_CONVERT, ST_SHIFT,
     NSTATUSES
 } Status;
 static const struct { const char *name, *text; } statuses[NSTATUSES] = {
@@ -2163,6 +2522,7 @@ static const struct { const char *name, *text; } statuses[NSTATUSES] = {
     [ST_STEP] = { "OK_STEP", "loop step is not positive" },
     [ST_CLAMP] = { "OK_CLAMP", "clamp with lo above hi" },
     [ST_HOST] = { "OK_HOST", "a function of the C program failed" },
+    [ST_CONVERT] = { "OK_CONVERT", "float has no Int value" },
     [ST_SHIFT] = { "OK_SHIFT", "shift count not in 0..63" },
 };
 
@@ -2185,6 +2545,7 @@ static const struct { const char *name, *text; } statuses[NSTATUSES] = {
     "    p[i] = (" type ")v;\n" \
     "    return OK_OK;\n" \
     "}\n"
+#define CHOOSE(name, type, compare) "static " type " ok_" name "(" type " a, " type " b) { return b " compare " a ? b : a; }\n"
 #define TRANSFER(what, name, qualifier, function) \
     "/* One positional " what " of count bytes at p[0]; EINTR is the only retry. */\n" \
     "static int ok_" name "(int fd, " qualifier "uint8_t *p, int64_t n, int64_t offset, int64_t count, int64_t *r) {\n" \
@@ -2343,11 +2704,66 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
         "    *r = ok_shift_down(a, n);\n"
         "    return OK_OK;\n"
         "}\n" },
+    [H_ABS] = { "abs",
+        "static int ok_abs(int64_t a, int64_t *r) {\n"
+        "    if (a == INT64_MIN) return OK_OVERFLOW;\n"
+        "    *r = a < 0 ? -a : a;\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_MAX] = { "max", CHOOSE("max", "int64_t", ">") },
+    [H_MAX32] = { "max32", CHOOSE("max32", "int32_t", ">") },
+    /* With a NaN no comparison is true, so these four then give a. C's fmin is another function. */
+    [H_MIN_F32] = { "min_f32", CHOOSE("min_f32", "float", "<") },
+    [H_MIN_F64] = { "min_f64", CHOOSE("min_f64", "double", "<") },
+    [H_MAX_F32] = { "max_f32", CHOOSE("max_f32", "float", ">") },
+    [H_MAX_F64] = { "max_f64", CHOOSE("max_f64", "double", ">") },
+    /* A cast to an integer type is defined in C only if the value fits, so each one comes after a comparison. */
+    [H_TO_INT] = { "to_int",
+        "/* x without its fraction. 2^63 is the first number that is too large; a NaN fails both tests. */\n"
+        "static int ok_to_int(double x, int64_t *r) {\n"
+        "    if (!(x >= -0x1p+63 && x < 0x1p+63)) return OK_CONVERT;\n"
+        "    *r = (int64_t)x;\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_ROUND_EVEN] = { "round_even",
+        "/* The nearest integer, ties to even. From 2^52 on a double has no fraction, so the sum is rounded to one. */\n"
+        "static double ok_round_even(double x) {\n"
+        "    const double shift = x < 0 ? -0x1p+52 : 0x1p+52;\n"
+        "    const double sum = x + shift;\n"
+        "    const double r = sum - shift;\n"
+        "    return x > -0x1p+52 && x < 0x1p+52 ? r : x;\n"
+        "}\n" },
+    [H_ROUND_SAT] = { "round_sat",
+        "/* The nearest integer in lo..hi, ties to even; lo for a NaN. lo and hi are integers from -2^51 to 2^51, so\n"
+        " * the sum is from 2^52 to 2^53, where a double has no fraction. */\n"
+        "static double ok_round_sat(double x, double lo, double hi) {\n"
+        "    const double a = x > lo ? x : lo;\n"
+        "    const double b = a < hi ? a : hi;\n"
+        "    const double sum = b + 0x1.8p+52;\n"
+        "    return sum - 0x1.8p+52;\n"
+        "}\n" },
+    [H_F32_BITS] = { "f32_bits",
+        "static int32_t ok_f32_bits(float x) {\n"
+        "    int32_t r;\n"
+        "    _Static_assert(sizeof r == sizeof x, \"OkLang needs a float of 32 bits\");\n"
+        "    memcpy(&r, &x, sizeof r);\n"
+        "    return r;\n"
+        "}\n" },
+    [H_F32_FROM_BITS] = { "f32_from_bits",
+        "/* The float with the lowest 32 bits of i, which is -2^31 to 2^32 - 1. */\n"
+        "static float ok_f32_from_bits(int64_t i) {\n"
+        "    const uint32_t bits = (uint32_t)i;\n"
+        "    float r;\n"
+        "    _Static_assert(sizeof r == sizeof bits, \"OkLang needs a float of 32 bits\");\n"
+        "    memcpy(&r, &bits, sizeof r);\n"
+        "    return r;\n"
+        "}\n" },
 };
 
 typedef struct {
     bool helper[NHELPERS];
     bool status[NSTATUSES];
+    bool floats, math;  /* F32 or F64; a function of <math.h> */
 } Used;
 static Used used;
 
@@ -2359,7 +2775,14 @@ static const char *use(Helper h) {
     if (h == H_SHL) use(H_SIGNED);
     if (h == H_SHR) use(H_SHIFT_DOWN);
     if (h == H_SHL || h == H_SHR) used.status[ST_SHIFT] = true;
+    if (h == H_TO_INT) used.status[ST_CONVERT] = true;
     return helpers[h].name;
+}
+
+/* What a status means in this program. */
+static const char *status_text(int i) {
+    if (i == ST_NARROW && used.helper[H_F32_FROM_BITS]) return "value does not fit the buffer element, or is not the bits of an F32";
+    return statuses[i].text;
 }
 
 /* ---------- writing C ---------- */
@@ -2608,7 +3031,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
     switch (e->kind) {
     case E_INT:
         return constants(e->ival, e->ival);
-    case E_TEXT: case E_BOOL:
+    case E_TEXT: case E_BOOL: case E_FLOAT:
         return no_range();
     case E_VAR:
         return wanted ? name_range(e) : no_range();
@@ -2814,10 +3237,54 @@ static const char *gen_arg(const Expr *e, const Type *type, int in) {
     return is_record(type) ? text("&%s", value) : value;
 }
 
+/* A call of a built-in function with a float argument or result. The helpers for conversions compute in F64,
+ * which has every value of F32. The functions of <math.h> have an f at the end of their names for F32. */
+static const char *gen_float_call(const Expr *e, const char *const *arg, int in) {
+    const char *a = arg[0], *t = new_temp();
+    const Type *type = e->args[0]->type;
+    const bool f32 = type == &ty_f32;
+    const char *wide = f32 ? text("(double)%s", a) : a;
+    switch (e->fn) {
+    case B_F32: case B_F64:
+        put_at(in, "const %s%s = %s%s;\n", e->type->c, t, e->type->cast, a);
+        break;
+    case B_TRUNC: case B_ROUND_EVEN:
+        if (e->fn == B_ROUND_EVEN) wide = text("ok_%s(%s)", use(H_ROUND_EVEN), wide);
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, &%s)", use(H_TO_INT), wide, t);
+        break;
+    case B_ROUND_SAT:
+        put_at(in, "const %s %s = (%s)ok_%s(%s, (double)%s, (double)%s);\n", is_small(e) ? "int32_t" : "int64_t", t,
+               is_small(e) ? "int32_t" : "int64_t", use(H_ROUND_SAT), wide, arg[1], arg[2]);
+        break;
+    case B_F32_BITS:
+        put_at(in, "const int32_t %s = ok_%s(%s);\n", t, use(H_F32_BITS), a);
+        break;
+    case B_F32_FROM_BITS:
+        if (!e->safe) put_trap(ST_NARROW, in, "%s < INT32_MIN || %s > UINT32_MAX", a, a);
+        put_at(in, "const float %s = ok_%s(%s);\n", t, use(H_F32_FROM_BITS), a);
+        break;
+    case B_MIN: case B_MAX:
+        put_at(in, "const %s%s = ok_%s(%s, %s);\n", type->c, t,
+               use(e->fn == B_MIN ? (f32 ? H_MIN_F32 : H_MIN_F64) : (f32 ? H_MAX_F32 : H_MAX_F64)), a, arg[1]);
+        break;
+    case B_IS_NAN: case B_IS_FINITE:
+        used.math = true;
+        put_at(in, "const bool %s = %s(%s);\n", t, e->fn == B_IS_NAN ? "isnan" : "isfinite", a);
+        break;
+    default:
+        used.math = true;
+        put_at(in, "const %s%s = %s%s(%s%s%s);\n", type->c, t, e->fn == B_ABS ? "fabs" : builtins[e->fn].name, f32 ? "f" : "", a,
+               e->nargs > 1 ? ", " : "", e->nargs > 1 ? arg[1] : "");
+    }
+    return t;
+}
+
 static const char *gen_call(const Expr *e, int in) {
     if (e->fn == B_LEN) return length(e->args[0]);
     const char *arg[MAX_ARGS];
     for (int i = 0; i < e->nargs; i++) arg[i] = gen_arg(e->args[i], parameter(e, i), in);
+    if (is_float(e->type) || is_float(e->args[0]->type)) return gen_float_call(e, arg, in);
     const char *t = new_temp();
     switch (e->fn) {
     case B_SYNC:
@@ -2826,11 +3293,20 @@ static const char *gen_call(const Expr *e, int in) {
     case B_ADD_FITS:
         put_at(in, "const bool %s = ok_%s(%s, %s);\n", t, use(H_ADD_FITS), arg[0], arg[1]);
         break;
-    case B_MIN:
+    case B_MIN: case B_MAX:
         if (is_small(e->args[0]) && is_small(e->args[1]))
-            put_at(in, "const int32_t %s = ok_%s((int32_t)%s, (int32_t)%s);\n", t, use(H_MIN32), arg[0], arg[1]);
+            put_at(in, "const int32_t %s = ok_%s((int32_t)%s, (int32_t)%s);\n", t, use(e->fn == B_MIN ? H_MIN32 : H_MAX32), arg[0], arg[1]);
         else
-            put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(H_MIN), arg[0], arg[1]);
+            put_at(in, "const int64_t %s = ok_%s(%s, %s);\n", t, use(e->fn == B_MIN ? H_MIN : H_MAX), arg[0], arg[1]);
+        break;
+    case B_ABS:
+        if (e->safe) { /* in int32_t if the result fits: then the operand does too */
+            const char *type = is_small(e) ? "int32_t" : "int64_t";
+            put_at(in, "const %s %s = %s < 0 ? -(%s)%s : (%s)%s;\n", type, t, arg[0], type, arg[0], type, arg[0]);
+            break;
+        }
+        put_at(in, "int64_t %s;\n", t);
+        put_checked(in, "ok_%s(%s, &%s)", use(H_ABS), arg[0], t);
         break;
     case B_CLAMP:
         if (e->safe && is_small(e->args[0]) && is_small(e->args[1]) && is_small(e->args[2])) {
@@ -2887,6 +3363,11 @@ static const char *gen_literal(const Expr *e, int in) {
 static const char *gen_arith(const Expr *e, Tok op, const Expr *x, const char *a, const Expr *y, const char *b, int in) {
     static const Helper by_op[] = { H_ADD, H_SUB, H_MUL, H_DIV, H_MOD };
     const char *t = new_temp();
+    if (is_float(e->type)) { /* one operation in a statement, so the C compiler cannot make one of two; -a is not 0 - a */
+        if (x) put_at(in, "const %s%s = %s %s %s;\n", e->type->c, t, a, tok_text[op], b);
+        else put_at(in, "const %s%s = -%s;\n", e->type->c, t, b);
+        return t;
+    }
     if (e->safe && is_small(e) && (!x || is_small(x)) && is_small(y)) {
         if (x) put_at(in, "const int32_t %s = (int32_t)%s %s (int32_t)%s;\n", t, a, tok_text[op], b);
         else put_at(in, "const int32_t %s = -(int32_t)%s;\n", t, b);
@@ -2941,7 +3422,9 @@ static const char *widen(const char *operand, int in) {
  * assign. Int operands can be int32_t or int64_t. */
 static const char *gen_expr(const Expr *e, int in) {
     const char *a, *b, *t, *cast = "";
+    if (is_float(e->type)) used.floats = true;
     switch (e->kind) {
+    case E_FLOAT: return e->ival ? text("(%s)", e->s) : e->s;
     case E_INT: return int_constant(e->ival);
     case E_BOOL: return e->ival ? "true" : "false";
     case E_VAR: case E_FIELD: return place(e);
@@ -3222,6 +3705,12 @@ static void print_host(void) {
     puts("");
 }
 
+static bool has_float(const Table *members) {
+    for (int i = 0; i < members->count; i++)
+        if (is_float(member(members, i)->type)) return true;
+    return false;
+}
+
 /* The include guard names the interface, not only the file, so that it never
  * hides a different one. */
 static void emit_header(void) {
@@ -3230,6 +3719,7 @@ static void emit_header(void) {
     for (int i = 0; i < fns.count; i++) {
         const Fn *f = fn_at(i);
         h = hash(hash(hash(h, f->host ? "host " : ""), f->usage), f->ret->name);
+        if (has_float(&f->params) || is_float(f->ret)) h = hash(h, "float"); /* a record can have the name F32 too */
     }
     puts("/* Generated by OkLang (ok header). Do not edit. */");
     for (int i = 0; i < 2; i++)
@@ -3254,6 +3744,20 @@ static bool has_record(const Fn *f) { /* as a parameter or as the result */
     for (int i = 0; i < f->params.count; i++)
         if (is_record(member(&f->params, i)->type)) return true;
     return is_record(f->ret);
+}
+
+/* What C11 leaves open about float and double, as far as a file can see it. GCC defines all of these macros,
+ * Clang only the first and the last one, and neither says what -ffp-contract is. So the rest is up to who
+ * builds the program; see "Floats in C" in the guide. */
+static void print_float_guards(void) {
+    puts("#if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || DBL_MANT_DIG != 53\n"
+         "#error \"OkLang needs a float with 24 bits of precision and a double with 53\"\n#endif\n"
+         "#if FLT_EVAL_METHOD != 0\n"
+         "#error \"OkLang needs a target that computes float and double without extra precision\"\n#endif\n"
+         "#if defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__) || defined(__RECIPROCAL_MATH__) || defined(__NO_SIGNED_ZEROS__) \\\n"
+         "    || defined(__ROUNDING_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ != 0)\n"
+         "#error \"OkLang needs exact floats: no -ffast-math, no part of it, and no -frounding-math\"\n#endif\n"
+         "#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF /* other compilers need -ffp-contract=off */\n#endif\n");
 }
 
 static void print_function(const Fn *f) {
@@ -3334,6 +3838,8 @@ static void emit_main(void) {
     puts("&result);\n"
          "    if (status != OK_OK) {\n"
          "        fprintf(stderr, \"runtime error: %s\\n\", status == OK_OVERFLOW ? \"Int overflow\"");
+    if (used.status[ST_NARROW] && used.helper[H_F32_FROM_BITS])
+        printf("                : status == %s ? \"%s\"\n", statuses[ST_NARROW].name, status_text(ST_NARROW));
     for (int i = ST_STEP; i < NSTATUSES; i++) /* those before it need a buffer, which this function does not have */
         if (used.status[i]) printf("                : status == %s ? \"%s\"\n", statuses[i].name, statuses[i].text);
     puts("                : \"division by zero\");\n"
@@ -3370,9 +3876,12 @@ static void print_helper(Helper h) {
 
 static void emit_file(void) {
     bool borrowed = false;
+    for (int i = 0; i < records.count; i++)
+        if (has_float(&record_at(i)->fields)) used.floats = true;
     for (int i = 0; i < fns.count; i++) {
         Fn *f = fn_at(i);
         if (has_borrowed(f)) borrowed = true;
+        if (has_float(&f->params) || is_float(f->ret)) used.floats = true;
         f->code = body.len;
         gen_block(f->body, 1);
         if (f->reaches_end) put_return(1, NULL);
@@ -3390,13 +3899,16 @@ static void emit_file(void) {
         puts("#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L /* pread, pwrite, fsync */\n#endif\n"
              "#ifndef _FILE_OFFSET_BITS\n#define _FILE_OFFSET_BITS 64\n#endif\n"
              "#include <errno.h>\n#include <sys/types.h>\n#include <unistd.h>");
+    if (used.floats) puts("#include <float.h>");
+    if (used.math) puts("#include <math.h>");
     puts("#include <inttypes.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n");
+    if (used.floats) print_float_guards();
     puts("#define OK_OK 0\n#define OK_OVERFLOW 1\n#define OK_DIV_ZERO 2");
     bool more = false; /* than overflow and division by zero */
     for (int i = ST_INDEX; i < NSTATUSES; i++) {
         if (!used.status[i]) continue;
         const int n = printf("#define %s %d", statuses[i].name, i);
-        printf("%*s/* %s */\n", 22 - n, "", statuses[i].text);
+        printf("%*s/* %s */\n", 22 - n, "", status_text(i));
         more = true;
     }
     puts("");
@@ -3421,6 +3933,8 @@ static void emit_file(void) {
         puts("\n/* No command-line wrapper: only native code can pass Bytes, Samples and File. */");
     else if (has_record(fn))
         puts("\n/* No command-line wrapper: only native code can pass and receive records. */");
+    else if (has_float(&fn->params) || is_float(fn->ret))
+        puts("\n/* No command-line wrapper: only native code can pass and receive F32 and F64. */");
     else if (!has_result(fn))
         puts("\n/* No command-line wrapper: the function has no result to print. */");
     else
