@@ -1,9 +1,9 @@
-# OkLang guide (v0.7)
+# OkLang guide (v0.8-dev)
 
 OkLang is a tiny typed language. **A file holds one function, or several that
 call each other** (see [Several functions](#several-functions)), and can declare
-[records](#records) for them. It can use the functions and records of
-[other files](#modules). The `ok` tool type-checks it and translates it to C11. A function computes its result from its
+[records](#records) and [constants](#constants) for them. It can use the functions, records and
+constants of [other files](#modules). The `ok` tool type-checks it and translates it to C11. A function computes its result from its
 parameters. It can also change buffers and use open files, but only those that a
 C caller passes in: it cannot open files or allocate memory. For everything else it
 calls [host functions](#host-functions), which the C program defines.
@@ -56,23 +56,27 @@ fn stamp(file: File, record: Bytes, offset: Int) -> Int {
 ## Syntax
 
 ```
-file   := { use } { fn | record | host }          at least one fn or host
+file   := { use } { fn | record | const | host }  at least one fn or host
 use    := "use" NAME ";"
-host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" "->" TYPE ";"
+const  := "const" NAME "=" ( TEXT | expr ) ";"     see Constants
+host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" [ "->" TYPE ] ";"
 record := "record" NAME "{" NAME ":" FTYPE { "," NAME ":" FTYPE } "}"
 FTYPE  := "Int" | "Bool"
-fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" "->" TYPE block
+fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYPE ] block
 TYPE   := "Int" | "Text" | "Bool" | NAME          the name of a record
 PTYPE  := TYPE | "Bytes" | "Samples" | "File" | "Host"
 block  := "{" { stmt } "}"
 stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
-        | "var" NAME [ ":" "Int" ] "=" expr ";"
+        | "var" NAME [ ":" ( "Int" | "Bool" | "Text" ) ] "=" expr ";"
         | NAME "=" expr ";"
         | NAME "[" expr "]" "=" expr ";"
         | "if" expr block [ "else" ( block | if-stmt ) ]
         | "for" NAME "in" expr ".." expr [ "step" expr ] block
         | "while" expr block                      only with a Host parameter
-        | "return" expr ";"
+        | ( "break" | "continue" ) ";"            only in a loop
+        | NAME "(" [ expr { "," expr } ] ")" ";"  a function without a result
+        | "drop" NAME "(" [ expr { "," expr } ] ")" ";"   one with a result
+        | "return" [ expr ] ";"                   no value in a function without a result
 expr   := "if" expr "then" expr "else" expr
         | operators, literals, names, NAME "[" expr "]", "(" expr ")" and calls
           NAME "(" [ expr { "," expr } ] ")"; see Expressions
@@ -80,15 +84,15 @@ expr   := "if" expr "then" expr "else" expr
         | NAME "{" NAME ":" expr { "," NAME ":" expr } "}"
 ```
 
-- `let`, `var`, assignments, `return`, `use` and `host fn` end with `;`. Blocks always
+- `let`, `var`, assignments, calls, `return`, `break`, `continue`, `use`, `const` and `host fn` end with `;`. Blocks always
   use `{ }`. No `;` after the `}` of a block, a function or a record declaration.
 - `// ...` comments run to the end of the line. There are no block comments.
 - Names: letters, digits, `_`; not starting with a digit; at most 63
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step record use host Bytes Samples File Host` and the built-in
-  function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
+- `var for while in step break continue drop record const use host Bytes Samples File Host` and
+  the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
 ## Several functions
@@ -130,19 +134,69 @@ fn levels(pixels: Bytes, header: Bytes, count: Int, lift: Int) -> Int {
   two names for the same elements.
 - **A runtime error in a called function stops the calling functions too**, with
   the same status. Elements and file data written before it stay written.
-- A call is an expression, so its result must be used: write
-  `let done = fill(buf, 0);`, not `fill(buf, 0);`. Like everything else, a call
+- A result must be used, for example in `let done = fill(buf, 0);`. To throw it away on purpose,
+  write `drop fill(buf, 0);`. Only [functions without a result](#functions-without-a-result) are
+  called as `fill(buf, 0);`. Like everything else, a call
   on the right of `and` / `or` or in a branch of a conditional expression runs
   only when it is needed.
 - Function names must differ from each other. In a file with several functions,
-  none can have the name of a built-in function. There is no overloading.
+  none can have the name of a built-in function of v0.7: `len`, `read_at`, `write_at`, `sync`,
+  `add_fits`, `min` or `clamp`. A function with the name of a newer one, `wrap_add` or `wrap_mul`,
+  is used instead of it wherever it is visible. There is no overloading.
 - Names of parameters and variables belong to one function; another function
   can use them again.
 
+### Functions without a result
+
+A function that only changes buffers, or calls others that do, needs no result. It has no `->`:
+
+```
+// meter.ok: keep the largest value of each of 8 lanes
+fn raise(peaks: Bytes, lane: Int, value: Int) {
+    if value <= peaks[lane] { return; }     // no value after 'return'
+    peaks[lane] = value;
+}
+
+fn meter(peaks: Bytes, samples: Bytes) {
+    for i in 0..len(samples) { raise(peaks, i & 7, samples[i]); }
+}
+```
+
+- The end of the body returns. `return;` returns earlier.
+- **A call of such a function is a statement:** `raise(peaks, 0, 9);`. It cannot be part of an
+  expression.
+- For a function with a result it is the other way round, so that no result is lost by accident:
+  `sync(file);` is an error, and `drop sync(file);` throws the result away. `drop` needs a call.
+- A runtime error in it stops the calling functions, as with every function.
+
+## Constants
+
+```
+const LANES = 8;
+const LANE_MASK = LANES - 1;            // computed by the compiler
+const CHUNK = 1 << 16;
+const DONE = "done";
+
+fn chunks(size: Int) -> Int { return (size + CHUNK - 1) / CHUNK; }
+```
+
+- A constant is declared outside the functions, **above** everything that uses it. It is an `Int`
+  or a `Text`, and has no type annotation.
+- An `Int` constant is made of `Int` literals, other constants, parentheses, the operators
+  `+ - * / % & | ^ << >> ~`, `wrap_add` and `wrap_mul`. There are no other calls, comparisons or
+  `if` in it. A `Text` constant is one literal.
+- **What would be a runtime error is a compile error in a constant**, for example an overflow. The
+  same expression in a function still stops the function when it runs.
+- A use of a constant is exactly the same as a literal with its value.
+- Its name must differ from the other constants, records, parameters and variables that are visible.
+  It can be that of a function or a field.
+- [Modules](#modules) share constants like functions: a file sees those of the modules that it names
+  itself. Two modules can have different constants with one name, but one file cannot use both modules.
+
 ## Modules
 
-`use NAME;` makes the functions and records of the file `NAME.ok` available, as if they
-were declared at the top of this file:
+`use NAME;` makes the functions, records and [constants](#constants) of the file `NAME.ok`
+available, as if they were declared at the top of this file:
 
 ```
 use edit;           // edit.ok, in the same directory
@@ -150,8 +204,8 @@ use edit;           // edit.ok, in the same directory
 fn star(old: Edit) -> Edit { return apply(old, Change { rating: 5, clear: false }); }
 ```
 
-- The `use` lines come first in a file, before every function and record. Any file
-  can be a module; it needs no mark. One without functions, only with records, can be
+- The `use` lines come first in a file, before every function, record and constant. Any file
+  can be a module; it needs no mark. One without functions, only with records and constants, can be
   a module too.
 - A module is only a name: no path, no `.ok`, no quotes. Its file is in the directory of
   **the file given to `ok`**, and is a regular file, not a symbolic link.
@@ -168,7 +222,7 @@ fn star(old: Edit) -> Edit { return apply(old, Change { rating: 5, clear: false 
   every file of the program.
 - So a module **with functions** can be part of only one of the C files that are linked
   into a program; otherwise these functions are defined twice. A module with only
-  records and [host functions](#host-functions) can be part of any number.
+  records, constants and [host functions](#host-functions) can be part of any number.
 
 ## Records
 
@@ -257,7 +311,7 @@ fn sync_run(ctx: Host, buffer: Bytes) -> Int {
 
 - `host fn` declares a function without a body, **above** the functions that call it.
   Its first parameter is a `Host`. The others can have any type. The result is an `Int`,
-  a `Bool` or a record, not a `Text`.
+  a `Bool` or a record, not a `Text`, or there is none: `host fn log(ctx: Host, code: Int);`.
 - **A `Host` is only passed on.** It is a parameter of a function, never a variable, a
   field or a result. It cannot be compared, or made from an `Int`. A normal function can
   have a `Host` parameter in any place, and calls host functions only if it has one.
@@ -274,8 +328,9 @@ fn sync_run(ctx: Host, buffer: Bytes) -> Int {
 calls in it, and ends when it is `false`. The body may run zero times. Only a function with
 a `Host` parameter can contain a `while`, because nothing else could end some of them.
 
-- There is no `break` or `continue`. `return` leaves the loop and the function. The end of
-  the function needs a `return` even after `while true { ... }`.
+- `break;` ends the loop and `continue;` goes on with the condition, as in every
+  [loop](#variables-and-loops). The end of a function with a result needs a `return` even after
+  `while true { ... }`.
 - Use `for` wherever the number of passes is known at the start, and ask in it whether to
   stop: `for i in 0..n { if sync_stopping(ctx) { return i; } ... }`. `while` is for waiting,
   and for work that goes on until the program ends.
@@ -292,11 +347,13 @@ the C program calls the function that belongs to the tag.
 
 | Type   | Values                         | Literals                    |
 |--------|--------------------------------|-----------------------------|
-| `Int`  | signed 64-bit integers         | `0`, `42`, `-7` (decimal)   |
+| `Int`  | signed 64-bit integers         | `0`, `42`, `-7`, `0xFF`     |
 | `Bool` | truth values                   | `true`, `false`             |
 | `Text` | byte strings                   | `"go"`, `""`, `"a \"b\""`   |
 
 - `Int` range: `-9223372036854775808` to `9223372036854775807`.
+- `0x` starts a hexadecimal literal, with digits in upper or lower case. The largest one is
+  `0x7FFFFFFFFFFFFFFF`, the largest `Int`.
 - `Text` literals are on one line, in double quotes, at most 1024 bytes. The
   only escapes are `\"`, `\\`, `\n`, `\t`.
 - There are no conversions between types, implicit or explicit.
@@ -318,8 +375,9 @@ can be passed to another function.
 
 ## Variables and loops
 
-- `let x = expr;` never changes. `var x = expr;` holds an `Int` that
-  `x = expr;` can replace. Parameters and loop indexes cannot be assigned.
+- `let x = expr;` never changes. `var x = expr;` holds an `Int`, a `Bool` or a `Text` that
+  `x = expr;` can replace by another one of the same type. Parameters and loop indexes cannot be
+  assigned.
 - `for i in A..B { ... }` runs the body with `i` equal to `A`, `A + 1`, and so on
   up to `B - 1`; when `B <= A` it does not run. `A` and `B` are `Int`
   expressions, each evaluated once, before the first pass. Changing a `var` used
@@ -331,9 +389,22 @@ can be passed to another function.
   positive step is fine. There is no counting down; use `B - 1 - i`.
 - `i` is visible only in the body. A `var` or `let` in the body starts afresh on
   every pass.
-- There is no `break` or `continue`. `return` leaves the loop and the
-  function. Every `for` ends, because its number of passes is fixed at the start.
-- `while` exists only in functions with a `Host` parameter; see [while](#while).
+- `break;` ends the innermost loop, and `continue;` its current pass. `return` leaves the loop and
+  the function. Nothing can follow one of them in the same block.
+- Every `for` ends, because its number of passes is fixed at the start.
+- `while` exists only in functions with a `Host` parameter; see [while](#while). Elsewhere, give the
+  loop a limit. This one gives the position of the first 0, or `len(buf)`:
+
+```
+fn first_zero(buf: Bytes) -> Int {
+    var at = 0;
+    for pass in 0..len(buf) {
+        if buf[at] == 0 { break; }
+        at = at + 1;
+    }
+    return at;
+}
+```
 
 ## Buffers
 
@@ -351,9 +422,13 @@ can be passed to another function.
 | `add_fits(x, y)`   | `Bool`: `true` if `x + y` fits in `Int`; never a runtime error    |
 | `min(a, b)`        | the smaller one                                                   |
 | `clamp(x, lo, hi)` | `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`                 |
+| `wrap_add(a, b)`   | the lowest 64 bits of `a + b`: wraps around, never a runtime error |
+| `wrap_mul(a, b)`   | the lowest 64 bits of `a * b`, in the same way                    |
 
 - All arguments are `Int`, and all are evaluated, from left to right.
 - `clamp` with `lo > hi` stops the function with a runtime error.
+- `wrap_add` and `wrap_mul` are for hashes and checksums, for example
+  `hash = wrap_mul(hash ^ buf[i], 1099511628211);`.
 
 This loop goes through a buffer in blocks. The last one may be shorter:
 
@@ -361,6 +436,48 @@ This loop goes through a buffer in blocks. The last one may be shorter:
 for start in 0..count step size {
     let block = min(size, count - start);
     ...
+}
+```
+
+## Bits
+
+The bit operators work on the 64 bits of an `Int` in two's complement, so -1 has all bits set.
+
+| Operator   | Result                                                                       |
+|------------|------------------------------------------------------------------------------|
+| `a & b`    | the bits that are set in both                                                |
+| `a \| b`   | the bits that are set in one of them, or in both                             |
+| `a ^ b`    | the bits that are set in only one of them                                    |
+| `~a`       | all bits of `a` changed: `-a - 1`                                            |
+| `a << n`   | `a * 2^n`; a runtime error if that does not fit in an `Int`                  |
+| `a >> n`   | `a / 2^n`, rounded down, so the sign stays: `-7 >> 1` is `-4`                |
+
+- **A shift count that is not 0 to 63 stops the function** with a runtime error of its own. It is
+  tested before the overflow of `<<`.
+- **Next to another operator that computes an `Int`, a bit operator needs parentheses**, on both
+  sides, whichever comes first: `(a << 8) | b`, `(x + 7) & 0xF8`, `(~a) & b`, `x & (-x)`. Only a series
+  of the same one does not: `a | b | c`, computed from left to right. A negative literal such as `-1` is no
+  operator. Comparisons, `and`, `or` and `not` need none: `flags & 4 != 0 and ready`
+  means `((flags & 4) != 0) and ready`.
+- For `Bool` there are `and`, `or`, `not` and `!=`.
+
+`Int` is signed and has 64 bits. What needs 32 bits, or 64 without a sign, takes a mask:
+
+```
+// bits.ok: what other languages do with unsigned numbers
+const U32 = 0xFFFFFFFF;
+
+// v is 0 to 0xFFFFFFFF in the functions with 32 bits, and n is 0 to 31
+fn rotate_left32(v: Int, n: Int) -> Int { return ((v << n) | (v >> (32 - n))) & U32; }
+fn add32(a: Int, b: Int) -> Int { return (a + b) & U32; }
+fn multiply32(a: Int, b: Int) -> Int { return wrap_mul(a, b) & U32; }      // the product need not fit an Int
+
+// 64 bits of two halves, each 0 to 0xFFFFFFFF. The result is negative if the highest bit is set.
+fn join64(high: Int, low: Int) -> Int { return wrap_mul(high, 0x100000000) | low; }
+
+// a >> n that brings in zeros and not copies of the sign, for n from 0 to 63
+fn shift_right64(a: Int, n: Int) -> Int {
+    return if n == 0 then a else (a >> n) & (0x7FFFFFFFFFFFFFFF >> (n - 1));
 }
 ```
 
@@ -379,8 +496,8 @@ for start in 0..count step size {
   it. **The result can be smaller than `count`**: at the end of the file a read
   returns what is left, then 0. Compare the result with `count`.
 - The cause of a -1 is not available.
-- A call is an expression, not a statement, so its result cannot be dropped by
-  accident: write `let status = sync(file);` or `if sync(file) != 0 { ... }`.
+- A result cannot be lost by accident, so `sync(file);` is an error: write
+  `let status = sync(file);` or `if sync(file) != 0 { ... }`, or `drop sync(file);` if it does not matter.
 - There are no paths. These functions reach only the files that were passed in.
 
 ## Expressions
@@ -415,9 +532,10 @@ Operators from lowest to highest precedence:
 | `not`                  | Bool            | Bool   | prefix; `not a == b` is `not (a == b)`|
 | `==` `!=`              | same type: Int, Bool or Text | Bool | Text is compared by content |
 | `<` `<=` `>` `>=`      | Int, Int        | Bool   |                                       |
+| `&` `\|` `^` `<<` `>>`  | Int, Int        | Int    | left to right; mixed only with parentheses, see [Bits](#bits) |
 | `+` `-`                | Int, Int        | Int    | left to right                         |
 | `*` `/` `%`            | Int, Int        | Int    | left to right                         |
-| `-` (prefix)           | Int             | Int    |                                       |
+| `-` `~` (prefix)       | Int             | Int    |                                       |
 | `( expr )`, literal, name, `name.field`, `buf[i]`, call | | |                          |
 
 - Comparisons do not chain: write `a < b and b < c`, not `a < b < c`.
@@ -434,19 +552,21 @@ Operators from lowest to highest precedence:
 
 ## Rules the checker enforces
 
-1. **Every path must end in `return`** with a value of the declared type.
-   A statement after a `return`, or after an `if`/`else` whose branches all
-   return, is an "unreachable" error. A `for` or `while` may run zero times, so a
+1. **Every path must end in `return`** with a value of the declared type, unless the function has
+   no result.
+   A statement after a `return`, `break` or `continue`, or after an `if`/`else` whose branches all
+   end in one of them, is an "unreachable" error. A `for` or `while` may run zero times, so a
    `return` inside it is not enough.
 2. Only a `var` can be assigned. A name cannot be defined twice while it is
-   visible (no shadowing of parameters, loop indexes or outer names).
+   visible (no shadowing of parameters, loop indexes, constants or outer names).
 3. A name defined inside `{ }` is visible only until the closing `}`.
-4. A `let` takes its type from its value, and a `var` is always `Int`. An
+4. A `let` or a `var` takes its type from its value; a `var` cannot hold a record. An
    optional annotation (`let n: Int = x + 1;`) must match. A call has the return
    type of the function, and its arguments must have the types of the parameters.
 5. An `if` condition must be `Bool` (`if n { ... }` with an Int is an error;
    write `if n != 0 { ... }`).
-6. Only `let`, `var`, assignments, `if`, `for`, `while` and `return` are statements.
+6. Only `let`, `var`, assignments, `if`, `for`, `while`, `break`, `continue`, `return`, calls of
+   functions without a result and `drop` are statements.
 7. Only a function with a `Host` parameter can contain a `while` or call a host
    function.
 
@@ -463,12 +583,12 @@ fn grade(score: Int) -> Text {
 
 ## Not in the language
 
-`&&`, `||`, `!` (use `and`, `or`, `not`); `+=`; `break`, `continue`; `while` without a
-`Host`; a `var` that is not `Int`; changing, comparing or nesting records, field defaults,
+`&&`, `||`, `!` (use `and`, `or`, `not`); `+=`; `break` out of two loops; `while` without a
+`Host`; a `var` with a record; `Bool` constants and tables of constants; changing, comparing or nesting records, field defaults,
 updating a copy in one step, methods; built-in functions besides `len`, `add_fits`, `min`,
-`clamp`, `read_at`, `write_at` and `sync` (there is no `max`); recursion, calls
+`clamp`, `wrap_add`, `wrap_mul`, `read_at`, `write_at` and `sync` (there is no `max`); recursion, calls
 of a function defined further down, function values; paths, renaming or private names in
-modules; `?:`; bit operators; slices and allocation; opening or closing files; Text concatenation,
+modules; `?:`; unsigned integers; slices and allocation; opening or closing files; Text concatenation,
 length or ordering (`<`); decimals; single quotes; `/* */`; brace-free bodies in
 `if` statements (except `else if`).
 
@@ -491,7 +611,7 @@ file, for example `fn parking_fee(minutes: Int, vehicle: Text, member: Bool) -> 
 
 If the parameters of the last function are all `Int`, `Bool` or `Text`, the file
 becomes a command-line program that runs that function. If it has a `Bytes`,
-`Samples`, `File`, `Host` or record parameter, or returns a record, there is no `main`; call
+`Samples`, `File`, `Host` or record parameter, or returns a record or nothing, there is no `main`; call
 it from C as described under [Embedding](#embedding-optional). The same goes for every
 program that declares a host function.
 
@@ -510,7 +630,7 @@ It prints the result on one line: an Int in decimal, a Bool as `true` or
 |-------------|------------------------------------------------------------|
 | 0           | result printed on stdout                                   |
 | 2           | wrong number of arguments or an invalid argument           |
-| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, or `clamp` with `lo > hi` |
+| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, or a shift count that is not 0 to 63 |
 
 On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
@@ -518,7 +638,7 @@ On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
 Source at most 1 MiB; ASCII only outside Text literals and comments; at most 256
 functions in a file and 32 parameters in a function; at most 256 records with 64 fields each; at most
-64 files, 1024 functions and 1024 records in a program (host functions count as functions); at most 1024 names visible at once; nesting of blocks and
+64 files, 1024 functions and 1024 records in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program; at most 1024 names visible at once; nesting of blocks and
 expressions at most 100 deep (each `else if` or nested conditional expression
 adds a level), and at most 100 chained operators in one expression. Loops, `[ ]`
 and calls count as nesting. File offsets and buffer lengths are 64-bit; Linux
@@ -526,9 +646,11 @@ transfers at most about 2 GiB in one call and returns the smaller count.
 
 ## Language versions
 
-`check`, `emit` and `header` use v0.7, described here. Every v0.2 to v0.6
-program is a valid v0.7 program with the same results and runtime errors, and gives
-the same C text as with v0.6, also if it uses the new words as names. v0.7 added `use`,
+`check`, `emit` and `header` use v0.8. It is in development: what exists of it is described here. Every v0.2 to v0.7
+program is a valid v0.8 program with the same results and runtime errors, and gives
+the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
+bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
+result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, and constants; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -575,7 +697,9 @@ define `level` do not link.
 | a record `R`     | `const ok_rec_R *`, not `NULL`; it is only read         |
 
 The last parameter, `ok_out`, points to the result: `int64_t`, `bool`,
-`const char *` or `ok_rec_R`. For example, the `stamp` function above is
+`const char *` or `ok_rec_R`. A function without a result does not have it, but returns a status like
+every other: `int ok_fn_raise(uint8_t *peaks, int64_t peaks_len, int64_t lane, int64_t value);`.
+[Constants](#constants) are not in the header. For example, the `stamp` function above is
 
 ```c
 int ok_fn_stamp(int file, uint8_t *record, int64_t record_len, int64_t offset, int64_t *ok_out);
@@ -608,7 +732,7 @@ if (ok_fn_apply(&photo, &change, &photo) != 0) return -1; /* photo is unchanged 
 
 For each [host function](#host-functions), the header declares the C function that the
 program has to define. The parameters follow the table above, and `ok_out` points to an
-`int64_t`, a `bool` or a record:
+`int64_t`, a `bool` or a record; without a result there is no `ok_out`:
 
 ```c
 /* host fn sync_next(ctx: Host, after: Int) -> Job */
@@ -664,6 +788,9 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 | 6      | `step` is not positive                                                |
 | 7      | `clamp` with `lo > hi`                                                |
 | 8      | a host function returned a status other than 0                        |
+| 10     | a shift count is not 0 to 63                                          |
+
+Status 9 is not used yet.
 
 - A runtime error does not undo anything: elements and file data written before
   it stay written.
@@ -680,10 +807,13 @@ Every function returns a status. Only 0 stores a result; any other status leaves
   `-O3`. If not, the copy with every check runs, so an error comes at the same
   element, with the same status and after the same writes.
 - The loops that gain from this have indexes made of loop indexes, parameters,
-  lengths and `let` values. An index that depends on a buffer element or on a
+  lengths and `let` values, or end in a mask: `buf[(i * 7) & 63]` is always 0 to 63. An index that
+  depends on a buffer element, a shift, `wrap_add`, `wrap_mul` or on a
   `var` that the loop assigns, or on the result of a call of another function, may stay
   checked on every pass. So does everything in a loop that calls a host function itself;
   put the work on elements into an inner loop or a function of its own.
+- The test before a loop is about all passes, also those after a `break`. So a loop whose end is
+  too large, and which always ends early, runs in the copy with every check.
 - Nothing is assumed about a called function: the call always happens, its status
   is tested, and its result can be any `Int`, so storing it in a buffer is always
   checked. Only [faster C](#faster-c-optional) uses the range of a result, and never that of a host function. The C compiler can inline small functions; `-O3` does so more often
