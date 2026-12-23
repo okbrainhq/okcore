@@ -6,7 +6,8 @@ EXTRA = [b"0", b"1", b"-", b"(", b")", b"{", b"}", b"[", b"]", b".", b"..", b","
          b"else", b"let", b"var", b"for", b"in", b"step", b"while", b"return", b"fn", b"record", b"host", b"use", b"Int", b"Bool", b"Text", b"Bytes", b"Samples", b"File", b"Host",
          b"true", b"len", b"min", b"clamp", b"add_fits", b"sync", b"read_at", b"9223372036854775807", b"9223372036854775808", b'"a"', b"i", b"n", b"\x00", b"\x80", b"&", b"#",
          b"|", b"^", b"~", b"<<", b">>", b"0x1F", b"break;", b"continue;", b"drop ", b"const ", b"const X = 1;\n", b"wrap_add", b"min(1, 2);", b"return;",
-         b"1.5", b"0.0", b"1e-10", b"2e3", b"1e400", b"e5", b"F32", b"F64", b"f32(", b"f64", b"trunc", b"round_sat", b"max", b"abs", b"sqrt(2.0)", b"is_nan", b"* 0.5"]
+         b"1.5", b"0.0", b"1e-10", b"2e3", b"1e400", b"e5", b"F32", b"F64", b"f32(", b"f64", b"trunc", b"round_sat", b"max", b"abs", b"sqrt(2.0)", b"is_nan", b"* 0.5",
+         b"[]", b"[0..2]", b"[i..n]", b"[4]", b"mut ", b"U8", b"I32[]", b"mut F32[]", b"U64[]", b"var q: U32[4];", b"const T: I8[2] = [1, -2];\n", b"copy(b, b);", b"fill(", b"text_len", b"text_is", b"bytes(\"a\")"]
 
 
 def changed(source, rnd):

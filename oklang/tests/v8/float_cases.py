@@ -197,7 +197,7 @@ ERRORS = [
     (body("let z: F32 = is_nan(x);"), "5:14", "'z' is declared F32 but its value is Bool\n"),
     (value("fabs(x)"), "5:13", "unknown function 'fabs'; only len, read_at, write_at, sync, add_fits, min, clamp and functions defined earlier in this file can be called "
                                "(and wrap_add, wrap_mul, abs, max, f32, f64, trunc, round_even, round_sat, f32_bits, f32_from_bits, is_nan, is_finite, sqrt, floor, ceil, round, "
-                               "sin, cos, tan, exp, exp2, expm1, log, log1p, log2, log10, tanh, pow, copysign)\n"),
+                               "sin, cos, tan, exp, exp2, expm1, log, log1p, log2, log10, tanh, pow, copysign, bytes, text_len, text_is, copy, fill)\n"),
     (body("sin(x);"), "5:1", "function 'sin' returns F32, and such a call is not a statement; use its result"),
     (body("sin(0.5);"), "5:1", "function 'sin' returns F64, and such a call is not a statement"),
     (body("trunc(x);"), "5:1", "function 'trunc' returns Int, and such a call is not a statement"),
@@ -220,7 +220,7 @@ ERRORS = [
     ({"root": "record R { x: Int }\nfn f() -> Int { let F32 = R { x: 1 }; let z = F32 { x: 1 }; return 1; }"}, "2:47", "unknown record 'F32'"),
     # ---------- types
     ({"root": "fn f(a: Float) -> Int { return 1; }"}, "1:9", "expected a type (Int, Text, Bool, Bytes, Samples, File or a record declared above) but found 'Float'; a context of the C program is a Host; "
-                                                             "F32 and F64 are types too\n"),
+                                                             "F32 and F64 are types too, and F32[] or mut U8[] are buffers\n"),
     ({"root": "fn f() -> f32 { return 1; }"}, "1:11", "expected a type (Int, Text, Bool or a record declared above) but found 'f32'; F32 and F64 are types too\n"),
     ({"root": "record R { x: Text }"}, "1:15", "a field must be Int, Bool, F32 or F64, but found 'Text'"),
     ({"root": "record R { x: F16 }"}, "1:15", "a field must be Int, Bool, F32 or F64, but found 'F16'"),

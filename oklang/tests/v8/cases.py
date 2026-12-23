@@ -4,6 +4,9 @@ import collections
 Status = collections.namedtuple("Status", "status")
 OVERFLOW, DIV_ZERO, INDEX, NARROW, STEP, CLAMP, SHIFT = (Status(n) for n in (1, 2, 3, 4, 6, 7, 10))
 MIN, MAX = -2**63, 2**63 - 1
+# Two arguments for a buffer. All others are the values of its elements, or its bytes.
+NULL = "NULL"  # an empty buffer without memory
+Part = collections.namedtuple("Part", "of start length")  # a view of the memory of argument 'of', from an element on
 
 # The functions g, v and r are above the function that is tested, whose statements start at line 5.
 HEAD = """record R { x: Int, y: Bool }
