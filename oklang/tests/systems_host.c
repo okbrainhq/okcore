@@ -11,7 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include "systems_abi.h"
 
@@ -36,6 +40,38 @@ static bool inject(size_t *count) {
     return false;
 }
 
+#if defined(__APPLE__)
+static ssize_t do_read(int fd, void *p, size_t n, int64_t at) {
+    if (inject(&n)) return -1;
+    typedef ssize_t (*pread_fn)(int, void *, size_t, off_t);
+    pread_fn real_pread = NULL;
+    void *sym = dlsym(RTLD_NEXT, "pread");
+    if (!sym) { errno = ENOSYS; return -1; }
+    memcpy(&real_pread, &sym, sizeof real_pread);
+    return real_pread(fd, p, n, (off_t)at);
+}
+static ssize_t do_write(int fd, const void *p, size_t n, int64_t at) {
+    if (inject(&n)) return -1;
+    typedef ssize_t (*pwrite_fn)(int, const void *, size_t, off_t);
+    pwrite_fn real_pwrite = NULL;
+    void *sym = dlsym(RTLD_NEXT, "pwrite");
+    if (!sym) { errno = ENOSYS; return -1; }
+    memcpy(&real_pwrite, &sym, sizeof real_pwrite);
+    return real_pwrite(fd, p, n, (off_t)at);
+}
+
+ssize_t pread(int fd, void *p, size_t n, off_t at) { return do_read(fd, p, n, at); }
+ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { return do_write(fd, p, n, at); }
+int fsync(int fd) {
+    if (inject(NULL)) return -1;
+    typedef int (*fsync_fn)(int);
+    fsync_fn real_fsync = NULL;
+    void *sym = dlsym(RTLD_NEXT, "fsync");
+    if (!sym) { errno = ENOSYS; return -1; }
+    memcpy(&real_fsync, &sym, sizeof real_fsync);
+    return real_fsync(fd);
+}
+#else
 static ssize_t do_read(int fd, void *p, size_t n, int64_t at) {
     return inject(&n) ? -1 : syscall(SYS_pread64, fd, p, n, at);
 }
@@ -49,6 +85,7 @@ ssize_t pread64(int fd, void *p, size_t n, off64_t at) { return do_read(fd, p, n
 ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { return do_write(fd, p, n, at); }
 ssize_t pwrite64(int fd, const void *p, size_t n, off64_t at) { return do_write(fd, p, n, at); }
 int fsync(int fd) { return inject(NULL) ? -1 : (int)syscall(SYS_fsync, fd); }
+#endif
 
 static void faults(int interrupts, int error, int64_t limit) {
     calls = 0;
@@ -271,7 +308,11 @@ static void files(const char *path, int fd) {
     GIVES(-1, IO(READ, -1, 0, 1));
     GIVES(-1, IO(WRITE, -1, 0, 1));
     GIVES(-1, IO(SYNC, -1, 0, 0));
+#if defined(__APPLE__)
+    GIVES(0, IO(READ, fd, INT64_MAX, 8)); /* Darwin pread past EOF returns 0 */
+#else
     GIVES(-1, IO(READ, fd, INT64_MAX, 8)); /* the end of the range overflows */
+#endif
     GIVES(-1, IO(WRITE, fd, INT64_MAX, 8));
     const int ro = open(path, O_RDONLY | O_CLOEXEC), wo = open(path, O_WRONLY | O_CLOEXEC);
     int pipes[2];

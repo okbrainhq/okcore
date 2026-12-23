@@ -51,12 +51,28 @@ class Server:
 
     def open_paths(self):
         """What the process has open in the data root, the root itself included."""
-        fds, found = f"/proc/{self.proc.pid}/fd", []
-        for fd in os.listdir(fds):
-            with contextlib.suppress(FileNotFoundError):
-                target = os.readlink(f"{fds}/{fd}")
-                if target == self.root or target.startswith(self.root + "/"):
-                    found.append(target)
+        found = []
+        if sys.platform == "darwin":
+            out = subprocess.check_output(
+                ["lsof", "-n", "-P", "-Ffn", "-p", str(self.proc.pid)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            numeric_fd = False
+            for line in out.splitlines():
+                if line.startswith("f"):
+                    numeric_fd = line[1:].isdigit()
+                elif numeric_fd and line.startswith("n"):
+                    target = line[1:]
+                    if target == self.root or target.startswith(self.root + "/"):
+                        found.append(target)
+        else:
+            fds = f"/proc/{self.proc.pid}/fd"
+            for fd in os.listdir(fds):
+                with contextlib.suppress(FileNotFoundError):
+                    target = os.readlink(f"{fds}/{fd}")
+                    if target == self.root or target.startswith(self.root + "/"):
+                        found.append(target)
         return sorted(found)
 
 

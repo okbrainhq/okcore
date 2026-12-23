@@ -50,6 +50,9 @@ make sdk          # stage a copyable SDK in build/sdk (version = OK_VERSION)
 make vendor-http DEST=/abs/dir  # copy ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE
 make oklang       # opt-in: stage SDK and build oklang/ (ok, ok-opt, okcore examples)
 make oklang-check # opt-in: run oklang default/optimized, platform, demo and okcore SDK checks
+make release      # publish offline per-user SDK + OkLang compiler/adapters to OKCORE_HOME
+make release-verify  # verify OKCORE_RELEASE (default: OKCORE_HOME/current)
+make release-check   # run isolated release smoke tests (temporary OKCORE_HOME)
 make clean        # remove build/
 ```
 
@@ -70,7 +73,7 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 | `web/live.js`, `web/live.css` | opt-in live events/jobs/transfer helpers (SDK only, not embedded) |
 | `examples/hello/` | example server (`main.c`) and its UI |
 | `tests/` | unit, HTTP, web and tooling tests |
-| `tools/*.sh` | test selection (`check.sh`) and SDK helper (`sdk.sh`) |
+| `tools/*.sh` | test selection (`check.sh`), SDK helper (`sdk.sh`), and per-user release publisher (`release.sh`) |
 | `tools/ok-compare.mjs` | optional loopback C vs Go HTTP comparison tool (Node, also in SDK `bin/`) |
 | `oklang/` | canonical home of the OkLang v0.7 compiler, language tests, `platform/` host library, and `okcore/` SDK examples (opt-in; MIT licensed) |
 
@@ -88,6 +91,33 @@ make oklang-check  # run oklang compiler (default + optimized), platform/, demo/
 - Both root targets build and test the `oklang/okcore/` examples (`okcore-app` and `inventory-app`) directly against this repository's staged SDK (`build/sdk`) with no separate checkout.
 - You can also invoke `make -C oklang` or `make -C oklang/okcore test` directly (`OKCORE_SDK` defaults to `../../build/sdk` and remains overridable).
 - See [oklang/README.md](oklang/README.md), [oklang/GUIDE.md](oklang/GUIDE.md), [oklang/platform/README.md](oklang/platform/README.md), and [oklang/okcore/README.md](oklang/okcore/README.md).
+
+## Per-user release (`make release`)
+
+`make release` builds and verifies a complete native offline release (OkCore SDK,
+`ok` and `ok-opt` compilers, OkLang source/guide, reusable `oklang/platform` and
+`oklang/okcore` adapters, licenses, metadata and release-wide `SHA256SUMS`),
+publishes it into an immutable directory under `$(OKCORE_HOME)/releases/<id>`,
+and atomically switches the relative symlink `$(OKCORE_HOME)/current` to it.
+
+- `OKCORE_HOME` defaults to `$(HOME)/.local/share/okcore`.
+- `OKCORE_RELEASE` defaults to `$(OKCORE_HOME)/current` (consumers can override it to pin a specific `releases/<id>` directory).
+- No `sudo`, no network, no `PATH` or shell config edits, and prior releases under `releases/` are never removed.
+- Refuses relative/invalid paths, symlinks at `OKCORE_HOME`, non-empty foreign directories, and untrusted `current` links.
+
+```sh
+make release                                # publish to ~/.local/share/okcore/current
+make release OKCORE_HOME=/tmp/okcore-test   # isolated publish to a custom directory
+make release-verify                         # verify ~/.local/share/okcore/current
+make release-verify OKCORE_RELEASE=/path/to/release
+make release-check                          # run isolated smoke tests (never touches ~/.local/share/okcore)
+```
+
+Rollback to a prior release by repointing the relative symlink `current` (e.g.
+on Linux `ln -s releases/<old-id> "$OKCORE_HOME/.cur" && mv -Tf "$OKCORE_HOME/.cur" "$OKCORE_HOME/current"`,
+or on macOS `mv -hf`), or by passing `OKCORE_RELEASE="$OKCORE_HOME/releases/<old-id>"`
+to a consumer build. See [docs/build.md](docs/build.md#per-user-release) for the
+exact release layout.
 
 ## Docs
 

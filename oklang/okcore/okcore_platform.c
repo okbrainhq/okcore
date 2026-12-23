@@ -3,6 +3,9 @@
  * for OkLang v0.7 applications.
  */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* pthread_cond_timedwait_relative_np on Darwin */
+#endif
 
 #include "okcore_platform.h"
 #include "okcore_gen.h"
@@ -1529,9 +1532,22 @@ int ok_host_okcore_job_wait_ms(ok_host *ctx, int64_t ms, int64_t *ok_out)
             return 0;
         }
         /* Cap each timedwait slice at 15ms so ok_jobs_free cancellation wakes promptly. */
+#if defined(__APPLE__)
+        int64_t rem_ns = (int64_t)(deadline.tv_sec - now.tv_sec) * 1000000000LL
+                       + (int64_t)(deadline.tv_nsec - now.tv_nsec);
+        if (rem_ns > 15000000LL) rem_ns = 15000000LL;
+        if (rem_ns > 0) {
+            struct timespec rel = {
+                (time_t)(rem_ns / 1000000000LL),
+                (long)(rem_ns % 1000000000LL)
+            };
+            (void)pthread_cond_timedwait_relative_np(&rt->wait_cv, &rt->wait_mu, &rel);
+        }
+#else
         struct timespec slice = ts_add_ms(now, 15);
         struct timespec wake = ts_reached(slice, deadline) ? deadline : slice;
         (void)pthread_cond_timedwait(&rt->wait_cv, &rt->wait_mu, &wake);
+#endif
     }
 }
 
@@ -1592,6 +1608,15 @@ int okcore_platform_run(const okcore_platform_config *cfg, int64_t *out_app_exit
         if (out_app_exit) *out_app_exit = -1;
         return 1;
     }
+#if defined(__APPLE__)
+    if (pthread_cond_init(&rt.wait_cv, NULL) != 0) {
+        pthread_mutex_destroy(&rt.wait_mu);
+        pthread_mutex_destroy(&rt.mu);
+        if (rt.data_fd >= 0) close(rt.data_fd);
+        if (out_app_exit) *out_app_exit = -1;
+        return 1;
+    }
+#else
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
@@ -1604,6 +1629,7 @@ int okcore_platform_run(const okcore_platform_config *cfg, int64_t *out_app_exit
         return 1;
     }
     pthread_condattr_destroy(&cattr);
+#endif
 
     atomic_init(&rt.request_count, 0);
 
