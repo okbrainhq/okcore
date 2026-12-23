@@ -51,7 +51,6 @@ base, records_fuzz, host_programs = v7.base, v7.fuzz, v7.programs
 import old
 
 COMMANDS = "check", "header", "emit", "check-v1", "emit-v1"
-SANITIZED = "header", "emit", "emit-v1"  # `check` does a part of what they do
 EMITTERS = {"default": "ok", "optimized": "ok-opt"}  # as in base.BUILDS, and the binaries of the Makefile
 ENV = dict(os.environ, LC_ALL="C", ASAN_OPTIONS="detect_leaks=0")  # it never frees everything
 
@@ -68,7 +67,7 @@ def compare(tmp, path):
         for command in COMMANDS:
             want = output(tmp / f"v7-{emitter}", command, path)
             valid |= command == "emit" and want[0] == 0
-            for ok in [ROOT / binary] + [tmp / emitter] * (command in SANITIZED):
+            for ok in ROOT / binary, tmp / emitter:
                 got = output(ok, command, path)
                 if got != want:
                     differ.append(f"{ok.name} {command} {path}\n  v0.7: {want[0]} {want[2][:300]!r}\n  now:  {got[0]} {got[2][:300]!r}")
@@ -239,19 +238,22 @@ def changed(source, rnd):
     return b"".join(tokens)
 
 
+NO_USE = "random programs without a needed 'use'"
+
+
 def random_programs(rounds, seed):
-    """{file: text} for each; the first file is the given one."""
+    """The group and {file: text} for each; the first file is the given one."""
     for i in range(seed, seed + rounds):
         rng = random.Random(i)
-        yield {"random": "".join(p.ok_source() for p in buffers.random_file(rng, i % 8 == 0, f"f{i}"))}
-        yield {"random": records_fuzz.Program(i, records=i % 3 > 0).source}
         program = host_programs.HostProgram(i)
-        yield {"random": program.source}
         files, single, missing = host_programs.split(program.source, i)
-        yield {"random": files.pop("random"), **files}
-        yield {"random": single}
+        files = {"random": files["random"], **files}
+        for text in "".join(p.ok_source() for p in buffers.random_file(rng, i % 8 == 0, f"f{i}")), \
+                    records_fuzz.Program(i, records=i % 3 > 0).source, program.source, single:
+            yield "random programs", {"random": text}
+        yield "random programs as modules", files
         if missing:
-            yield {"random": files.get("random", ""), **files, missing[0]: missing[1]}
+            yield NO_USE, {**files, missing[0]: missing[1]}
 
 
 # ---------------------------------------------------------------- main
@@ -296,8 +298,8 @@ def main():
             groups["special programs"].append(path)
 
         rnd = random.Random(options.seed)
-        for i, files in enumerate(random_programs(options.rounds, options.seed)):
-            groups["random programs"].append(write(tmp / "random" / str(i), files))
+        for i, (group, files) in enumerate(random_programs(options.rounds, options.seed)):
+            groups[group].append(write(tmp / "random" / str(i), files))
             for k in range(3):
                 name = rnd.choice(list(files))
                 groups["changed random programs"].append(write(tmp / "changed" / f"{i}-{k}", {**files, name: changed(files[name].encode(), rnd)}))
@@ -316,7 +318,10 @@ def main():
                     if path in expected:
                         base.check(valid == expected[path], f"v0.7 {'accepts' if valid else 'refuses'} {path.parent.name}")
                 print(f"{len(paths):6} {name}, {accepted} of them valid", flush=True)
-                base.check(accepted > 0 or name == "odd files", f"{name}: none is valid")
+                if name.startswith("random programs"):  # the generators say which are valid
+                    base.check(accepted == (0 if name == NO_USE else len(paths)), f"{name}: {accepted} are valid")
+                else:
+                    base.check(accepted > 0 or name == "odd files", f"{name}: none is valid")
         print(f"{recorded.run_all():6} programs of tests/records/run.py and tests/v7/run.py")
     print(f"{base.failures} failed" if base.failures else "ok: every byte as with v0.7")
     return base.failures != 0

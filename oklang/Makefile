@@ -23,7 +23,7 @@ test: ok ok-opt
 	else echo "note: no python3; skipping tests/records/run.py and tests/v7/run.py"; fi
 
 # The comparisons with older compilers. Their sources come from the stored one of v0.7, tests/v8/ok-v7.c, and
-# never from src/ok.c. They need python3 and patch, and fail without them.
+# never from src/ok.c. All need python3; those of v0.6 and v0.5 are made with patch. What is missing fails.
 
 # Every byte that both compilers give for every v0.2-v0.7 program here, for random ones and for invalid ones is
 # that of v0.7. The compilers also run with AddressSanitizer and UBSan.

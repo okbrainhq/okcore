@@ -10,7 +10,8 @@ No new syntax and no new behaviour. `ok` and `ok-opt` give every byte that v0.7 
 | `elem[]` and `TY_BYTES ? … : …` for elements | Storage types (`TK_STORED`): `ty_u8`, `ty_i16`, with their range, cast and checked access. |
 | `E_INDEX`, `E_FIELD` with the name of a variable; `S_ASSIGN` and `S_STORE` | Places: `E_INDEX` is `a[b]`, `E_FIELD` is `a.name`, and `a` is any place. One `S_ASSIGN` with a place as `target`. |
 | Names looked up again by text in the preflight | The checker makes one `Sym` per definition; `Expr.sym` and `Stmt.sym` point to it. |
-| Arrays of a fixed size: functions, records, modules, visible names, parameters, fields | `Table`: grows in blocks that never move. |
+| Arrays of a fixed size: functions, records, modules, parameters, fields | `Table`: grows in blocks that never move. |
+| Array of the visible names | Each `Sym` points to the one before it that is still visible; `scope` is the last. |
 | `char out[160]` for operands | `const char *` of any length, from `text()`. |
 | `return …;` written in nine places | `put_exit()` writes all of them. |
 | `used.step`, `used.clamp`, `used.host` and texts in several places | `statuses[]` and `used.status[]`. |
@@ -20,7 +21,7 @@ No new syntax and no new behaviour. `ok` and `ok-opt` give every byte that v0.7 
 **Memory**
 
 - `Table`, `TABLE(type)`, `entry(t, i)`, `new_entry(t)`. A new entry counts only after `t->count++`; until then nobody finds it (that is how a function cannot call itself). Tables: `types`, `modules`, `records`, `fns`, `Module.uses`, `Record.fields`, `Fn.params`. Typed access: `fn_at`, `record_at`, `module_at`, `member`, `add_member`.
-- Limits are not in the tables. They are the `MAX_` constants, checked in the parser, with the values of v0.7. K4a only has to raise the constants.
+- Limits are not in the tables. They are the `MAX_` constants, checked in the parser (`MAX_SYMS`: in `define`), with the values of v0.7. K4a only has to raise the constants.
 - `Buf` with `add()` is for text that has to stay (names, usages). `text()` is for operands: **it lives until the statement that is being written ends** (`release()` in `gen_block`), or until a dropped preflight ends. AddressSanitizer finds a mistake here; `make test-v7` runs it.
 
 **Types**
@@ -49,8 +50,8 @@ No new syntax and no new behaviour. `ok` and `ok-opt` give every byte that v0.7 
 
 ## Tests
 
-- `ok-v7.c` is the untouched source of v0.7. `old.py` makes the sources of v0.6 and v0.5 from it and checks all three hashes. `make test-v5` and `make test-v6` use them; nothing patches `src/ok.c` any more. A missing `patch` or `python3` fails these targets and `test-v7`.
-- `make test-v7` runs `compare.py`: five commands, both emitters, `./ok` and `./ok-opt` as built, and builds with AddressSanitizer and UBSan. `--rounds` and `--seed` give other random programs.
+- `ok-v7.c` is the untouched source of v0.7. `old.py` makes the sources of v0.6 and v0.5 from it and checks all three hashes. `make test-v5` and `make test-v6` use them; nothing patches `src/ok.c` any more. Both targets need `python3` and `patch`, and fail without them.
+- `make test-v7` runs `compare.py`. It uses `ok-v7.c` as it is, so it needs `python3` but not `patch`. For both emitters it runs all five commands with the built binary (`./ok`, `./ok-opt`) and with a build under AddressSanitizer and UBSan. `--rounds` and `--seed` give other random programs.
 - `make test` and `make fuzz` now run for `ok` and `ok-opt`.
 - To see that `compare.py` notices something, I planted 13 faults in `ok.c`, one at a time. It found 10 at once. The other three needed better programs in `special_programs` (depth of elements, depth of fields, a `let` behind a field), and all 13 are found now.
 
@@ -60,4 +61,4 @@ No new syntax and no new behaviour. `ok` and `ok-opt` give every byte that v0.7 
 - **Paths deeper than one step.** The parser does not make them, `place()` has no case for an element inside a path, and `length()` knows only parameters (K3a, K3b).
 - **Limits** of L12: K4a.
 - **`make test` without `python3`** still skips two suites with a note, as `README.md` says. L12 speaks only of the comparison targets.
-- **`README.md`** was not mine to change. It still says that `ok-v7-to-v6.patch` applies to `src/ok.c`, that `test-v5`/`test-v6` need only `patch`, and it does not know `make test-v7`.
+- **`README.md`** was not mine to change. It still says that `ok-v7-to-v6.patch` turns `src/ok.c` into v0.6, and it does not know `make test-v7`.
