@@ -69,7 +69,7 @@ fn app_main(ctx: Host) -> Int {
 }
 ```
 
-v0.8 so far adds bit operators, constants, functions without a result, `break` and `continue`:
+v0.8 so far adds bit operators, constants, functions without a result, `break` and `continue`, and `F32` and `F64`:
 
 ```ok
 const PRIME = 0x100000001B3;
@@ -90,25 +90,41 @@ fn mark_words(text: Bytes, seen: Bytes, stop: Int) -> Int {     // seen has 32 b
 }
 ```
 
+```ok
+const FULL = 32768.0;     // F32 or F64, whatever it is used with
+
+fn gain(samples: Samples, from: F32, to: F32) -> F32 {        // a fade; gives the largest result
+    let step = (to - from) / f32(max(len(samples), 1));
+    var peak: F32 = 0.0;
+    for i in 0..len(samples) {
+        let x = f32(samples[i]) * (from + step * f32(i));
+        samples[i] = round_sat(x, -32768, 32767);
+        peak = max(peak, abs(x));
+    }
+    return peak / FULL;
+}
+```
+
 ## v0.8 language contract, as far as it exists
 
 v0.4 as defined in [systems/v4.md](systems/v4.md), plus functions, records, modules, host functions and the first part of v0.8. Implemented by `src/ok.c`; [GUIDE.md](GUIDE.md) is the full guide:
 
 - **Bits (v0.8):** `& | ^ << >> ~` on the 64 bits of an `Int`, and hexadecimal literals. A shift count that is not 0 to 63 traps with status 10; `<<` traps on overflow; `>>` rounds down. Next to another operator that computes an `Int`, a bit operator needs parentheses. `wrap_add(a, b)` and `wrap_mul(a, b)` compute modulo 2^64.
-- **Constants (v0.8):** `const NAME = VALUE;` above the first use, an `Int` computed from literals and other constants, or one `Text` literal. An overflow in one is a compile error. Files share them through modules; their names are unique only among what a file can see.
+- **Floats (v0.8):** `F32` and `F64` are IEEE 754 binary32 and binary64, C's `float` and `double`, as parameters, results, variables and record fields. Arithmetic never traps and never has more precision than its type; results are bit for bit those of C with `-ffp-contract=off`. Nothing is converted by itself: `f32 f64 trunc round_even round_sat f32_bits f32_from_bits` do it, and what has no `Int` value traps with status 9. A literal gets the type of what it is used with, else `F64`, and is rounded once. `abs min max sqrt floor ceil round sin cos tan tanh exp exp2 expm1 log log1p log2 log10 pow copysign is_nan is_finite`; `abs`, `min` and `max` also for `Int`. The emitted C stops the C compiler with an `#error` under `-ffast-math`.
+- **Constants (v0.8):** `const NAME = VALUE;` above the first use, an `Int` computed from literals and other constants, or one `Text` or float literal. An overflow in one is a compile error. Files share them through modules; their names are unique only among what a file can see.
 - **Functions without a result (v0.8):** no `->`, called with a statement `NAME(...);`. In C they return a status and have no `ok_out`. `host fn` can omit the result too. `drop NAME(...);` throws a result away.
-- **Loops and variables (v0.8):** `break;` and `continue;` for the innermost loop. A `var` holds an `Int`, a `Bool` or a `Text`.
+- **Loops and variables (v0.8):** `break;` and `continue;` for the innermost loop. A `var` holds an `Int`, a `Bool`, a `Text`, an `F32` or an `F64`.
 - **Modules (v0.7):** `use NAME;`, first in a file, makes the functions and records of `NAME.ok` in the same directory visible in that file, and only there. No paths, no symbolic links, no circles; each module is loaded once, before its users, and at most 64 files make a program. Names of functions and records are unique in the whole program. `ok emit` writes one C file with everything in it.
 - **Host functions (v0.7):** `host fn NAME(ctx: Host, ...) -> Int;` (or `Bool`, or a record) declares `int ok_host_NAME(ok_host *, ..., int64_t *ok_out)`, which the C program defines. It can also have no result. Any status other than 0 traps the calling functions with status 8. A `Host` is an opaque borrowed parameter that can only be passed on.
 - **`while` (v0.7):** `while CONDITION { ... }`, only in functions with a `Host` parameter. The condition, host calls included, is evaluated before each pass.
-- **Records (v0.6):** `record NAME { FIELD: TYPE, ... }` above its first use, with 1 to 64 `Int` or `Bool` fields; up to 256 in a file. A literal gives every field by name, in the declared order; `name.field` reads one. Records never change and are passed by value as parameters, results, `let` values and conditional results. They cannot be compared, nested or held in a `var`.
+- **Records (v0.6):** `record NAME { FIELD: TYPE, ... }` above its first use, with 1 to 64 `Int`, `Bool`, `F32` or `F64` fields; up to 256 in a file. A literal gives every field by name, in the declared order; `name.field` reads one. Records never change and are passed by value as parameters, results, `let` values and conditional results. They cannot be compared, nested or held in a `var`.
 - **C header (v0.6):** `ok header FILE.ok` prints the C declarations of every function and record of a file. Headers of several files can be included together, also if they declare the same record; one with other fields stops the C compiler.
 - **Functions (v0.5):** up to 256 in a file, each callable from the ones below it. Arguments match the parameter types exactly and are evaluated once, left to right; `Bytes`, `Samples` and `File` parameters can be passed on. A trap in a called function returns its status from every caller. Every function is exported as `ok_fn_<name>`; `ok check` and the CLI describe the last one. Every v0.2 to v0.7 program gives the same C as before.
-- **Types:** scalar `Int` (signed 64-bit), `Bool`, and `Text`; borrowed parameter-only `Bytes` (mutable `0..255`), `Samples` (mutable `-32768..32767`), and `File` (open file descriptor). Borrowed values cannot be returned, bound with `let`/`var`, or compared.
+- **Types:** scalar `Int` (signed 64-bit), `F32`, `F64`, `Bool`, and `Text`; borrowed parameter-only `Bytes` (mutable `0..255`), `Samples` (mutable `-32768..32767`), and `File` (open file descriptor). Borrowed values cannot be returned, bound with `let`/`var`, or compared.
 - **Bindings & control flow:** immutable parameters and `let`, mutable `var`, `if`/`else` statements, short-circuit `if ... then ... else ...` conditional expressions, definite-return checking on every path, `while` in functions with a `Host`, and bounded half-open loops `for i in 0..UPPER [step STRIDE] { ... }`. Bounds and optional `STRIDE` are evaluated once left-to-right before the loop starts; `STRIDE <= 0` traps even when `UPPER <= 0`, and the final advance past `UPPER` never overflows `Int`.
 - **Checked `Int` arithmetic & v0.4 `Int` built-ins:** overflow and `/` or `%` by zero trap at run time instead of wrapping. v0.4 adds `add_fits(x, y) -> Bool` (overflow check without trapping), `min(a, b) -> Int`, and `clamp(x, lo, hi) -> Int` (traps if `lo > hi`).
 - **Buffer & file built-ins:** `len(buf)`, checked `buf[i]` reads and `buf[i] = val;` writes (index and element-range traps), `read_at(file, buf, offset, count)` / `write_at(file, buf, offset, count)` (one positional syscall starting at `buf[0]`, retrying `EINTR` only, returning bytes transferred or `-1`), and `sync(file)` (`0` or `-1`).
-- **C11 embedding ABI (`-DOK_NO_MAIN`):** emits `int ok_fn_<name>(..., <ret> *ok_out)` returning `0` on success (result stored in `*ok_out`) or a nonzero runtime error code (`*ok_out` untouched). It is the same for every function of a file. Each `Bytes` parameter expands to `(uint8_t *, int64_t)`, `Samples` to `(int16_t *, int64_t)`, and `File` to `int` fd. A record `R` is passed as `const ok_rec_R *` and returned through `ok_rec_R *ok_out`. A file whose last function takes and returns only scalars also emits a standalone CLI `main` when compiled without `-DOK_NO_MAIN`.
+- **C11 embedding ABI (`-DOK_NO_MAIN`):** emits `int ok_fn_<name>(..., <ret> *ok_out)` returning `0` on success (result stored in `*ok_out`) or a nonzero runtime error code (`*ok_out` untouched). It is the same for every function of a file. Each `Bytes` parameter expands to `(uint8_t *, int64_t)`, `Samples` to `(int16_t *, int64_t)`, and `File` to `int` fd. A record `R` is passed as `const ok_rec_R *` and returned through `ok_rec_R *ok_out`. A file whose last function takes and returns only `Int`, `Bool` and `Text` also emits a standalone CLI `main` when compiled without `-DOK_NO_MAIN`.
 
 ## Applications: HTTP, jobs, memory, lists and files
 
@@ -188,9 +204,9 @@ sh systems/size.sh                                  # static v3 vs v4 code-size 
 - **Host functions are trusted:** the compiler checks their types through the generated header, not what they do. A cast to the wrong context struct, a kept pointer or unlimited re-entry is not detected, and a `while` ends only if its condition does.
 - **Calls are opaque by default:** the compiler assumes nothing about a helper's result, so an index or a stored value that comes from one stays checked (`ok-opt` uses the range of an `Int` result, see [Faster C](GUIDE.md#faster-c-optional)), and a loop that calls a helper is vectorized only if the C compiler can inline the helper and its checks. Compile with `-O3` where a helper runs per element.
 - **Few loop forms:** `while` only with a `Host`, and `break` and `continue` only for the innermost loop. A `var` cannot hold a record.
-- **Small type and operator set:** no `Text`, buffer or nested record fields, record comparison or in-place field updates, slices, heap allocation, floats/decimals, unsigned integers, tables of constants, or `Text` operations beyond `==` and `!=`.
+- **Small type and operator set:** no `Text`, buffer or nested record fields, record comparison or in-place field updates, slices, heap allocation, buffers of floats, unsigned integers, tables of constants, or `Text` operations beyond `==` and `!=`.
 - **Host-trusted borrowed arguments:** `Bytes`, `Samples`, and `File` cannot be returned, stored in locals, or created in OkLang; overlapping buffers are unsupported, and runtime checks trust the lengths and descriptors passed by C.
-- **Runtime traps without rollback:** overflow, `/` or `%` by zero, out-of-bounds/out-of-range buffer ops, bad `read_at`/`write_at` ranges, non-positive `step`, invalid `clamp` (`lo > hi`), wrong shift counts, and failed host functions trap at run time rather than compile time, and prior buffer or file writes remain visible.
+- **Runtime traps without rollback:** overflow, `/` or `%` by zero, out-of-bounds/out-of-range buffer ops, bad `read_at`/`write_at` ranges, non-positive `step`, invalid `clamp` (`lo > hi`), wrong shift counts, floats without an `Int` value, and failed host functions trap at run time rather than compile time, and prior buffer or file writes remain visible.
 - **Raw single-syscall file I/O:** `read_at`/`write_at` perform one positional syscall (retrying `EINTR` only) and return `-1` without `errno`; short transfers must be handled in OkLang.
 - **Scalar representations:** `Int` is signed 64-bit (C callers must range-check larger/unsigned values); `Text` is NUL-terminated `const char *` whose return value may alias an input argument.
 - **C11 output only:** no HTML, JS, CSS, or WebAssembly generation target; UI stays outside OkLang.
@@ -206,6 +222,6 @@ sh systems/size.sh                                  # static v3 vs v4 code-size 
 - [systems/RESULTS.md](systems/RESULTS.md) — systems correctness and performance results, with raw data in [systems/results/](systems/results/)
 - [tests/records](tests/records) — tests of records and `ok header`, from OkPhotos `lang/toolchain/tests` with the paths adapted; they cover both `ok` and `ok-opt`; `ok-v6-to-v5.patch` turns the v0.6 source into the exact v0.5 source (sha256 `920ab9a2…`)
 - [tests/v7](tests/v7) — tests of modules, host functions and `while`, with random programs that are also split into modules; `ok-v7-to-v6.patch` turns the stored v0.7 source, `tests/v8/ok-v7.c`, into the exact v0.6 source (sha256 `01f8e3ff…`)
-- [tests/v8](tests/v8) — tests of v0.8 with random programs and a reference model, the source of the v0.7 compiler (`ok-v7.c`, sha256 `9353800b…`), and the comparison with it (`compare.py`), which also says which programs that v0.7 refuses can be valid now; notes of each work package
+- [tests/v8](tests/v8) — tests of v0.8 with random programs and a reference model (`floats.py`: exact vectors for `F32` and `F64`, and kernels compared with C, `python3 tests/v8/floats.py --kernels`), the source of the v0.7 compiler (`ok-v7.c`, sha256 `9353800b…`), and the comparison with it (`compare.py`), which also says which programs that v0.7 refuses can be valid now; notes of each work package
 - [demo/README.md](demo/README.md) — standalone offline C11 embedding demo
 - [bench/README.md](bench/README.md) & [bench/RESULTS.md](bench/RESULTS.md) — earlier v0.1 vs v0.2 scalar benchmark

@@ -61,13 +61,13 @@ use    := "use" NAME ";"
 const  := "const" NAME "=" ( TEXT | expr ) ";"     see Constants
 host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" [ "->" TYPE ] ";"
 record := "record" NAME "{" NAME ":" FTYPE { "," NAME ":" FTYPE } "}"
-FTYPE  := "Int" | "Bool"
+FTYPE  := "Int" | "Bool" | "F32" | "F64"
 fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYPE ] block
-TYPE   := "Int" | "Text" | "Bool" | NAME          the name of a record
+TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record
 PTYPE  := TYPE | "Bytes" | "Samples" | "File" | "Host"
 block  := "{" { stmt } "}"
 stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
-        | "var" NAME [ ":" ( "Int" | "Bool" | "Text" ) ] "=" expr ";"
+        | "var" NAME [ ":" ( "Int" | "Bool" | "Text" | "F32" | "F64" ) ] "=" expr ";"
         | NAME "=" expr ";"
         | NAME "[" expr "]" "=" expr ";"
         | "if" expr block [ "else" ( block | if-stmt ) ]
@@ -91,7 +91,7 @@ expr   := "if" expr "then" expr "else" expr
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step break continue drop record const use host Bytes Samples File Host` and
+- `var for while in step break continue drop record const use host Bytes Samples File Host F32 F64` and
   the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
@@ -141,8 +141,9 @@ fn levels(pixels: Bytes, header: Bytes, count: Int, lift: Int) -> Int {
   only when it is needed.
 - Function names must differ from each other. In a file with several functions,
   none can have the name of a built-in function of v0.7: `len`, `read_at`, `write_at`, `sync`,
-  `add_fits`, `min` or `clamp`. A function with the name of a newer one, `wrap_add` or `wrap_mul`,
-  is used instead of it wherever it is visible. There is no overloading.
+  `add_fits`, `min` or `clamp`. A function with the name of a newer one, such as `max`, `sqrt` or `wrap_add`,
+  is used instead of it wherever it is visible, also if its parameters do not fit the call. There is no
+  overloading.
 - Names of parameters and variables belong to one function; another function
   can use them again.
 
@@ -180,11 +181,12 @@ const DONE = "done";
 fn chunks(size: Int) -> Int { return (size + CHUNK - 1) / CHUNK; }
 ```
 
-- A constant is declared outside the functions, **above** everything that uses it. It is an `Int`
-  or a `Text`, and has no type annotation.
+- A constant is declared outside the functions, **above** everything that uses it. It is an `Int`,
+  a `Text` or a float, and has no type annotation.
 - An `Int` constant is made of `Int` literals, other constants, parentheses, the operators
   `+ - * / % & | ^ << >> ~`, `wrap_add` and `wrap_mul`. There are no other calls, comparisons or
-  `if` in it. A `Text` constant is one literal.
+  `if` in it. A `Text` constant is one literal, and so is a float, with or without a `-`:
+  `const FLOOR = 1e-10;`. [Its type](#floats) is that of each place where it is used.
 - **What would be a runtime error is a compile error in a constant**, for example an overflow. The
   same expression in a function still stops the function when it runs.
 - A use of a constant is exactly the same as a literal with its value.
@@ -226,7 +228,7 @@ fn star(old: Edit) -> Edit { return apply(old, Change { rating: 5, clear: false 
 
 ## Records
 
-A record is a value with named `Int` and `Bool` fields. Use it to pass values that
+A record is a value with named `Int`, `Bool`, `F32` and `F64` fields. Use it to pass values that
 belong together, and to return more than one:
 
 ```
@@ -246,7 +248,7 @@ fn apply(old: Edit, change: Change) -> Edit {
 ```
 
 - A record is declared outside the functions, **above** everything that uses it. It
-  has 1 to 64 fields. A field is `Int` or `Bool`; there are no `Text`, buffer or
+  has 1 to 64 fields. A field is `Int`, `Bool`, `F32` or `F64`; there are no `Text`, buffer or
   nested record fields and no default values.
 - **A literal gives every field, with its name, in the order of the declaration.**
   The values are evaluated once each, from left to right.
@@ -311,7 +313,7 @@ fn sync_run(ctx: Host, buffer: Bytes) -> Int {
 
 - `host fn` declares a function without a body, **above** the functions that call it.
   Its first parameter is a `Host`. The others can have any type. The result is an `Int`,
-  a `Bool` or a record, not a `Text`, or there is none: `host fn log(ctx: Host, code: Int);`.
+  a `Bool`, a float or a record, not a `Text`, or there is none: `host fn log(ctx: Host, code: Int);`.
 - **A `Host` is only passed on.** It is a parameter of a function, never a variable, a
   field or a result. It cannot be compared, or made from an `Int`. A normal function can
   have a `Host` parameter in any place, and calls host functions only if it has one.
@@ -348,6 +350,7 @@ the C program calls the function that belongs to the tag.
 | Type   | Values                         | Literals                    |
 |--------|--------------------------------|-----------------------------|
 | `Int`  | signed 64-bit integers         | `0`, `42`, `-7`, `0xFF`     |
+| `F32`, `F64` | floats with 32 and 64 bits | `0.5`, `1e-10`, `-2.5e3` |
 | `Bool` | truth values                   | `true`, `false`             |
 | `Text` | byte strings                   | `"go"`, `""`, `"a \"b\""`   |
 
@@ -356,7 +359,8 @@ the C program calls the function that belongs to the tag.
   `0x7FFFFFFFFFFFFFFF`, the largest `Int`.
 - `Text` literals are on one line, in double quotes, at most 1024 bytes. The
   only escapes are `\"`, `\\`, `\n`, `\t`.
-- There are no conversions between types, implicit or explicit.
+- **Nothing is converted by itself.** [Functions](#between-int-f32-and-f64) convert between `Int`, `F32` and
+  `F64`; there are no other conversions.
 - The name of a [record](#records) is a type too. Its literals look like
   `Edit { rating: 3, pick: true }`.
 
@@ -375,8 +379,8 @@ can be passed to another function.
 
 ## Variables and loops
 
-- `let x = expr;` never changes. `var x = expr;` holds an `Int`, a `Bool` or a `Text` that
-  `x = expr;` can replace by another one of the same type. Parameters and loop indexes cannot be
+- `let x = expr;` never changes. `var x = expr;` holds an `Int`, a `Bool`, a `Text`, an `F32` or an `F64`
+  that `x = expr;` can replace by another one of the same type. Parameters and loop indexes cannot be
   assigned.
 - `for i in A..B { ... }` runs the body with `i` equal to `A`, `A + 1`, and so on
   up to `B - 1`; when `B <= A` it does not run. `A` and `B` are `Int`
@@ -421,11 +425,14 @@ fn first_zero(buf: Bytes) -> Int {
 |--------------------|-------------------------------------------------------------------|
 | `add_fits(x, y)`   | `Bool`: `true` if `x + y` fits in `Int`; never a runtime error    |
 | `min(a, b)`        | the smaller one                                                   |
+| `max(a, b)`        | the larger one                                                    |
+| `abs(x)`           | `x` without its sign; a runtime error for the smallest `Int`      |
 | `clamp(x, lo, hi)` | `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`                 |
 | `wrap_add(a, b)`   | the lowest 64 bits of `a + b`: wraps around, never a runtime error |
 | `wrap_mul(a, b)`   | the lowest 64 bits of `a * b`, in the same way                    |
 
-- All arguments are `Int`, and all are evaluated, from left to right.
+- All arguments are `Int`, and all are evaluated, from left to right. `min`, `max` and `abs` also take
+  [floats](#functions-of-floats).
 - `clamp` with `lo > hi` stops the function with a runtime error.
 - `wrap_add` and `wrap_mul` are for hashes and checksums, for example
   `hash = wrap_mul(hash ^ buf[i], 1099511628211);`.
@@ -481,6 +488,137 @@ fn shift_right64(a: Int, n: Int) -> Int {
 }
 ```
 
+## Floats
+
+`F32` is a C `float`, `F64` a C `double`:
+
+```
+// level.ok: turn 16-bit samples down with a fade, and give the largest result
+const FULL = 32768.0;
+
+fn from_db(db: F32) -> F32 { return if db <= -150.0 then 0.0 else pow(10.0, db * 0.05); }
+
+fn level(samples: Samples, from: F32, to: F32) -> F32 {       // in dB
+    let start = from_db(from);
+    let step = (from_db(to) - start) / f32(max(len(samples), 1));
+    var peak: F32 = 0.0;
+    for i in 0..len(samples) {
+        let x = f32(samples[i]) / FULL * (start + step * f32(i));
+        peak = max(peak, abs(x));
+        samples[i] = round_sat(x * FULL, -32768, 32767);
+    }
+    return peak;
+}
+```
+
+- They can be parameters, results, `let`, `var`, fields and constants. There are no buffers of them yet:
+  [the bits](#between-int-f32-and-f64) of an `F32` fit in four elements of a `Bytes`.
+- **`+ - * /`, a prefix `-` and comparisons need two operands of the same type**: an `F32` with an `F64`, or a
+  float with an `Int`, is an error. There is no `%`, and the [bit operators](#bits) are for `Int` only.
+- **Every operation has the precision of its type.** An `F32` is not computed as an `F64` and rounded
+  later, and `a * b + c` is rounded twice, as written.
+- **Float arithmetic never stops a function.** Results are those of IEEE 754, rounded to nearest, ties to
+  even: `0.0 / 0.0` is a NaN, `1.0 / 0.0` is infinite, and very small numbers lose precision before
+  they become 0. There are two zeros, `0.0 == -0.0`, and `-x` is not `0.0 - x`.
+- **A NaN is not equal to anything**, not even to itself, and `<`, `<=`, `>` and `>=` with it are `false`.
+  Ask with `is_nan(x)`. Which of the many NaNs an operation gives is not specified.
+
+### Float literals
+
+A float literal has digits on both sides of a point, an exponent, or both: `0.5`, `1e-10`, `2.5e3`. There is
+no `.5`, `5.`, `1E3`, `1e+3` or `0.5f`.
+
+**It has no type of its own.** It gets the type of what it is used with:
+
+```
+const TENTH = 0.1;
+
+fn types(x: F32, y: F64, ready: Bool) -> F32 {
+    let a = TENTH * x;                       // F32, because x is
+    let b = y * TENTH + 0.5;                 // both F64
+    let c = max(if ready then x else 0.0, 1.0);       // F32
+    let d: F32 = sqrt(2.0) * 0.5;            // F32, because of the annotation
+    let e = 0.5;                             // nothing decides: F64
+    let f = f32(TENTH);                      // F64, and then converted
+    return if b < e then a + c else d + f;   // e is an F64 now, like b
+}
+```
+
+- The operands of an operator, the two values of `if … then … else …`, and the arguments of `min`, `max`,
+  `pow` and `copysign` decide for each other, on both sides. If all of them are literals, the place that
+  the result is for decides: an annotation, a parameter, a result, a field, or the variable of an
+  assignment. If there is none, they are `F64`.
+- A comparison gives a `Bool`, which says nothing about its operands: `0.1 + 0.2 == 0.3` compares `F64`.
+  The argument of `f32(…)` or `f64(…)` does not get the type of the result.
+- An `Int` never becomes a float: write `x * 2.0`, not `x * 2`.
+- The digits are rounded once, directly to the type. So `0.1` as an `F32` is C's `0.1f`, and `f32(0.1)` is C's
+  `(float)0.1`. A few numbers differ between the two, for example `1.0000000596046448`.
+- A literal that is too large for its type is an error, and so is one that would become 0 and is not.
+
+### Between Int, F32 and F64
+
+| Call | Result |
+|---|---|
+| `f32(x)`, `f64(x)` | the nearest value of an `Int`, or of the other float type. An `F64` that is too large for `F32` becomes infinite |
+| `trunc(x)` | the `Int` without the fraction: `trunc(-1.9)` is -1 |
+| `round_even(x)` | the nearest `Int`; from the middle, the even one: 2 for `1.5` and for `2.5` |
+| `round_sat(x, lo, hi)` | the same, but never below `lo` or above `hi`; `lo` for a NaN |
+| `f32_bits(x)` | the 32 bits of an `F32` as a signed `Int`: `f32_bits(-0.0)` is -2147483648 |
+| `f32_from_bits(i)` | the `F32` with these bits, for `i` from -2147483648 to 4294967295 |
+
+- `trunc` and `round_even` stop the function with a runtime error if there is no such `Int`: for a NaN, an
+  infinite number, and below -2^63 or from 2^63 on.
+- **`round_sat` never stops**, and is the one for samples. `lo` and `hi` are constants from -2^51 to 2^51, for
+  example `round_sat(x * 8388608.0, -8388608, 8388607)` for 24 bits. A loop with it can be
+  vectorized.
+- `f32_bits(x) & 0xFFFFFFFF` is the pattern without a sign, and `f32_from_bits` takes both forms. It stops the
+  function if `i` has more than 32 bits. A number that is only passed on, stored and converted with these
+  two keeps every bit, also a NaN.
+
+```
+// f32le.ok: numbers of a file or a message, 4 bytes each, the lowest first
+fn get_f32(buf: Bytes, i: Int) -> F32 {
+    return f32_from_bits(buf[4 * i] | (buf[4 * i + 1] << 8) | (buf[4 * i + 2] << 16) | (buf[4 * i + 3] << 24));
+}
+
+fn put_f32(buf: Bytes, i: Int, x: F32) {
+    let bits = f32_bits(x);
+    for k in 0..4 { buf[4 * i + k] = (bits >> (8 * k)) & 255; }
+}
+```
+
+### Functions of floats
+
+| Call | Result |
+|---|---|
+| `abs(x)` `sqrt(x)` `floor(x)` `ceil(x)` | as in C |
+| `round(x)` | the nearest integer, from the middle away from 0, as a float: `round(2.5)` is 3.0 |
+| `min(a, b)` `max(a, b)` | `b` if `b < a` (for `max`: if `b > a`), otherwise `a` |
+| `sin` `cos` `tan` `tanh` `exp` `exp2` `expm1` `log` `log1p` `log2` `log10` `(x)`, `pow(x, y)` | those of the C library |
+| `copysign(x, y)` | `x` with the sign of `y` |
+| `is_nan(x)` `is_finite(x)` | `Bool` |
+
+- The arguments are `F32` or `F64`, two of them have the same type, and that is the type of the result.
+- **`min` and `max`: put the value that can be a NaN second.** `min(1.0, x)` is 1.0 if `x` is a NaN, and
+  `min(x, 1.0)` is a NaN. If both are equal, the first one is the result, also of `0.0` and `-0.0`. C's `fmin` and
+  `fmax` are slower and ignore a NaN on both sides.
+- To keep a float between two others, write `min(max(lo, x), hi)`; `clamp` is for `Int`.
+- **`sin`, `pow` and the others from the C library can give other last bits on another system.** They are the
+  same as in a C program on the same system: `F32` calls `sinf`, `F64` calls `sin`. All other results in
+  this section are the same everywhere.
+
+### Floats in C
+
+C leaves more open about floats than OkLang does. **Compile the emitted C, and all C that should give the same bits, with
+`-ffp-contract=off`,** and without `-ffast-math` and the options in it. Otherwise GCC may compute `a * b + c` with one
+rounding. The emitted C stops the compiler with an `#error` for what it can see: a `float` or `double` with
+another format or with extra precision (32-bit x86 without `-mfpmath=sse`), and `-ffast-math`,
+`-ffinite-math-only`, `-funsafe-math-optimizations`, `-freciprocal-math`, `-fno-signed-zeros` or
+`-frounding-math` (Clang: only the first two). It cannot see `-ffp-contract`. (For Clang
+the C turns that off itself, but not if the option says `fast`.) The program also has to keep the default rounding mode, and must not set "flush to zero".
+
+Programs that call a function of the table above need `-lm` when they are linked.
+
 ## Files
 
 | Call                                 | Result                                         |
@@ -511,7 +649,7 @@ let value = if enabled then 10 else 0;
 ```
 
 The checker requires a `Bool` condition and checks both branches, which must
-have the same type (`Int`, `Bool`, `Text`, or one record). That type is the result type.
+have the same type (`Int`, `F32`, `F64`, `Bool`, `Text`, or one record). That type is the result type.
 At runtime the condition is evaluated first, then only the selected branch:
 `then` for `true`, `else` for `false`. The unselected branch is not evaluated
 and cannot cause a runtime error.
@@ -530,19 +668,19 @@ Operators from lowest to highest precedence:
 | `or`                   | Bool, Bool      | Bool   | short-circuit                         |
 | `and`                  | Bool, Bool      | Bool   | short-circuit                         |
 | `not`                  | Bool            | Bool   | prefix; `not a == b` is `not (a == b)`|
-| `==` `!=`              | same type: Int, Bool or Text | Bool | Text is compared by content |
-| `<` `<=` `>` `>=`      | Int, Int        | Bool   |                                       |
+| `==` `!=`              | same type: Int, F32, F64, Bool or Text | Bool | Text is compared by content |
+| `<` `<=` `>` `>=`      | T, T            | Bool   | T is Int, F32 or F64                  |
 | `&` `\|` `^` `<<` `>>`  | Int, Int        | Int    | left to right; mixed only with parentheses, see [Bits](#bits) |
-| `+` `-`                | Int, Int        | Int    | left to right                         |
-| `*` `/` `%`            | Int, Int        | Int    | left to right                         |
-| `-` `~` (prefix)       | Int             | Int    |                                       |
+| `+` `-`                | T, T            | T      | T is Int, F32 or F64; left to right   |
+| `*` `/` `%`            | T, T            | T      | `%` only for Int; left to right       |
+| `-` `~` (prefix)       | T               | T      | `~` only for Int                      |
 | `( expr )`, literal, name, `name.field`, `buf[i]`, call | | |                          |
 
 - Comparisons do not chain: write `a < b and b < c`, not `a < b < c`.
-- `/` truncates toward zero and `%` takes the sign of the left side:
+- `/` of two `Int` truncates toward zero and `%` takes the sign of the left side:
   `-7 / 2 == -3`, `-7 % 2 == -1`.
 - Int arithmetic is checked. Overflow, and `/` or `%` by zero, stop the function
-  with a runtime error. They never wrap around.
+  with a runtime error. They never wrap around. [Float](#floats) arithmetic never stops it.
 - Operands are evaluated left to right. The right side of `and` / `or` is
   skipped when the left side decides the result, so
   `b != 0 and a / b > 2` is safe, and so is `i < len(buf) and buf[i] == 0` when
@@ -560,7 +698,7 @@ Operators from lowest to highest precedence:
 2. Only a `var` can be assigned. A name cannot be defined twice while it is
    visible (no shadowing of parameters, loop indexes, constants or outer names).
 3. A name defined inside `{ }` is visible only until the closing `}`.
-4. A `let` or a `var` takes its type from its value; a `var` cannot hold a record. An
+4. A `let` or a `var` takes its type from its value, `F64` for float literals; a `var` cannot hold a record. An
    optional annotation (`let n: Int = x + 1;`) must match. A call has the return
    type of the function, and its arguments must have the types of the parameters.
 5. An `if` condition must be `Bool` (`if n { ... }` with an Int is an error;
@@ -584,12 +722,12 @@ fn grade(score: Int) -> Text {
 ## Not in the language
 
 `&&`, `||`, `!` (use `and`, `or`, `not`); `+=`; `break` out of two loops; `while` without a
-`Host`; a `var` with a record; `Bool` constants and tables of constants; changing, comparing or nesting records, field defaults,
-updating a copy in one step, methods; built-in functions besides `len`, `add_fits`, `min`,
-`clamp`, `wrap_add`, `wrap_mul`, `read_at`, `write_at` and `sync` (there is no `max`); recursion, calls
+`Host`; a `var` with a record; `Bool` constants, computed float constants and tables of constants; changing, comparing or nesting records, field defaults,
+updating a copy in one step, methods; built-in functions besides those of
+[Int](#int-functions), [floats](#floats), [files](#files) and `len`; `clamp` and `%` for floats; buffers of floats; recursion, calls
 of a function defined further down, function values; paths, renaming or private names in
 modules; `?:`; unsigned integers; slices and allocation; opening or closing files; Text concatenation,
-length or ordering (`<`); decimals; single quotes; `/* */`; brace-free bodies in
+length or ordering (`<`); numbers in a Text; single quotes; `/* */`; brace-free bodies in
 `if` statements (except `else if`).
 
 ## Compile errors
@@ -611,7 +749,7 @@ file, for example `fn parking_fee(minutes: Int, vehicle: Text, member: Bool) -> 
 
 If the parameters of the last function are all `Int`, `Bool` or `Text`, the file
 becomes a command-line program that runs that function. If it has a `Bytes`,
-`Samples`, `File`, `Host` or record parameter, or returns a record or nothing, there is no `main`; call
+`Samples`, `File`, `Host`, `F32`, `F64` or record parameter, or returns a float, a record or nothing, there is no `main`; call
 it from C as described under [Embedding](#embedding-optional). The same goes for every
 program that declares a host function.
 
@@ -630,7 +768,7 @@ It prints the result on one line: an Int in decimal, a Bool as `true` or
 |-------------|------------------------------------------------------------|
 | 0           | result printed on stdout                                   |
 | 2           | wrong number of arguments or an invalid argument           |
-| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, or a shift count that is not 0 to 63 |
+| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, a shift count that is not 0 to 63, a float without an `Int` value, or `f32_from_bits` of more than 32 bits |
 
 On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
@@ -650,7 +788,8 @@ transfers at most about 2 GiB in one call and returns the smaller count.
 program is a valid v0.8 program with the same results and runtime errors, and gives
 the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
 bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
-result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, and constants; v0.7 added `use`,
+result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, constants, `F32` and `F64` with their literals and
+functions, and `max` and `abs`; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -689,6 +828,7 @@ define `level` do not link.
 |------------------|---------------------------------------------------------|
 | `Int`            | `int64_t`                                               |
 | `Bool`           | `bool`                                                  |
+| `F32`, `F64`     | `float`, `double`                                       |
 | `Text`           | `const char *`, NUL-terminated                          |
 | `Bytes`          | `uint8_t *`, then `int64_t` length                      |
 | `Samples`        | `int16_t *`, then `int64_t` length in elements          |
@@ -696,7 +836,7 @@ define `level` do not link.
 | `Host`           | `ok_host *`, not `NULL`                                 |
 | a record `R`     | `const ok_rec_R *`, not `NULL`; it is only read         |
 
-The last parameter, `ok_out`, points to the result: `int64_t`, `bool`,
+The last parameter, `ok_out`, points to the result: `int64_t`, `bool`, `float`, `double`,
 `const char *` or `ok_rec_R`. A function without a result does not have it, but returns a status like
 every other: `int ok_fn_raise(uint8_t *peaks, int64_t peaks_len, int64_t lane, int64_t value);`.
 [Constants](#constants) are not in the header. For example, the `stamp` function above is
@@ -706,7 +846,7 @@ int ok_fn_stamp(int file, uint8_t *record, int64_t record_len, int64_t offset, i
 ```
 
 A record is a struct with the fields in the order of the declaration, named
-`f_FIELD`. `Int` is `int64_t` and `Bool` is `bool`:
+`f_FIELD`. `Int` is `int64_t`, `Bool` is `bool`, `F32` is `float` and `F64` is `double`:
 
 ```c
 typedef struct {
@@ -732,7 +872,7 @@ if (ok_fn_apply(&photo, &change, &photo) != 0) return -1; /* photo is unchanged 
 
 For each [host function](#host-functions), the header declares the C function that the
 program has to define. The parameters follow the table above, and `ok_out` points to an
-`int64_t`, a `bool` or a record; without a result there is no `ok_out`:
+`int64_t`, a `bool`, a `float`, a `double` or a record; without a result there is no `ok_out`:
 
 ```c
 /* host fn sync_next(ctx: Host, after: Int) -> Job */
@@ -783,14 +923,13 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 | 1      | Int overflow                                                          |
 | 2      | `/` or `%` by zero                                                    |
 | 3      | buffer index out of range                                             |
-| 4      | stored value does not fit the buffer element                          |
+| 4      | stored value does not fit the buffer element, or the argument of `f32_from_bits` has more than 32 bits |
 | 5      | bad `offset` or `count` in `read_at` or `write_at`                    |
 | 6      | `step` is not positive                                                |
 | 7      | `clamp` with `lo > hi`                                                |
 | 8      | a host function returned a status other than 0                        |
+| 9      | `trunc` or `round_even` of a float that has no `Int` value            |
 | 10     | a shift count is not 0 to 63                                          |
-
-Status 9 is not used yet.
 
 - A runtime error does not undo anything: elements and file data written before
   it stay written.
@@ -808,7 +947,7 @@ Status 9 is not used yet.
   element, with the same status and after the same writes.
 - The loops that gain from this have indexes made of loop indexes, parameters,
   lengths and `let` values, or end in a mask: `buf[(i * 7) & 63]` is always 0 to 63. An index that
-  depends on a buffer element, a shift, `wrap_add`, `wrap_mul` or on a
+  depends on a buffer element, a shift, a float, `max`, `abs`, `wrap_add`, `wrap_mul` or on a
   `var` that the loop assigns, or on the result of a call of another function, may stay
   checked on every pass. So does everything in a loop that calls a host function itself;
   put the work on elements into an inner loop or a function of its own.
@@ -849,7 +988,7 @@ differs, in two ways:
   result is stored in a `Bytes` buffer, and sums of such results are computed in 32
   bits. The call itself always happens, and its status is always tested.
 
-To gain from the second one, end a helper function with `clamp`, `%` by a constant,
+To gain from the second one, end a helper function with `clamp`, `round_sat`, `%` by a constant,
 a constant or an element of a buffer. A result that is a parameter or a `var` can be
 any `Int`.
 
