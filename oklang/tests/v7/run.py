@@ -3,7 +3,8 @@
 
 Needs what ../records/run.py needs, and uses its functions, builds and compiler
 flags: both builds of the compiler, and their C with sanitizers, -O2 and -O3.
-patch(1) is needed to compare with v0.6: ok-v7-to-v6.patch turns src/ok.c into it.
+patch(1) is needed to compare with v0.6: ../v8/old.py makes that compiler from the
+stored one of v0.7 with ok-v7-to-v6.patch.
 
   --rounds N      number of random programs that run; 60 if omitted
   --seed N        seed of the first one
@@ -11,7 +12,6 @@ patch(1) is needed to compare with v0.6: ok-v7-to-v6.patch turns src/ok.c into i
 import argparse
 import concurrent.futures
 import copy
-import hashlib
 import os
 import pathlib
 import re
@@ -27,11 +27,11 @@ sys.path.insert(0, str(HERE.parent / "records"))  # before this directory: both 
 import fuzz
 import run as base
 from run import BUILDS, CC, C_FLAGS, build, check, run
-sys.path.append(str(HERE))
+sys.path += [str(HERE), str(HERE.parent / "v8")]
+import old
 import programs
 
 COMMANDS = "check", "emit", "header"
-V6_SHA256 = "01f8e3ff53cc452b4aaa91a4ba347bd1091441601cbf991ea7e2418baae7c4cc"  # of src/ok.c in v0.6
 CTX = "fn f(ctx: Host, n: Int, b: Bool, buf: Bytes) -> Int {\n"
 OPEN = "host fn open(ctx: Host, n: Int) -> Int;\n"
 
@@ -397,18 +397,13 @@ class Tests(base.Tests):
         build(*C_FLAGS, "-I", self.tmp, "-c", "-o", self.tmp / "sync.o", self.tmp / "sync.c")
 
     def legacy(self):
-        """Programs of v0.6 keep their meaning; with patch(1), also every byte of the output."""
+        """Programs of v0.6 keep their meaning and every byte of the output."""
         sources = [self.program({f"legacy{i}": text}, f"legacy{i}") for i, text in enumerate(LEGACY)]
         for path in sources:
             self.compiled(path, "-c")
-        if not shutil.which("patch"):
-            print("note: no patch(1); skipping the comparison with v0.6")
-            return
-        old = self.tmp / "ok-v6.c"
-        r = run("patch", "-s", "-o", old, ROOT / "src" / "ok.c", HERE / "ok-v7-to-v6.patch")
-        check(r.returncode == 0 and hashlib.sha256(old.read_bytes()).hexdigest() == V6_SHA256, f"patch: not the v0.6 source\n{r.stdout}{r.stderr}")
+        old.write(6, self.tmp / "ok-v6.c")
         name = next(n for n in BUILDS if self.ok == self.tmp / n)
-        build("-std=c11", "-O1", *BUILDS[name][0], "-o", self.tmp / "v6", old)
+        build("-std=c11", "-O1", *BUILDS[name][0], "-o", self.tmp / "v6", self.tmp / "ok-v6.c")
         sources += base.sources(True, ("examples", "demo", "bench", "systems"))
         for i in range(self.options.rounds * 2):
             sources.append(self.program({f"old{i}": fuzz.Program(self.options.seed + i, records=i % 3 > 0).source}, f"old{i}"))

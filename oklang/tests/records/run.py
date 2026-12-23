@@ -8,7 +8,7 @@ builtin functions of the C compiler.
 
   --old OK_C      also compare the C of the default build with that of an older ok.c,
                   and use the older one as the reference for the optimized build;
-                  ok-v6-to-v5.patch turns src/ok.c into that of v0.5
+                  ../v8/old.py makes the sources of v0.5 and v0.6
   --rounds N      number of random programs (fuzz.py) that run; 40 if omitted
   --seed N        seed of the first one
 """
