@@ -94,6 +94,11 @@ def in_named_call(text, at):
     return False
 
 
+BUILTINS = "wrap_add wrap_mul abs max f32 f64 trunc round_even round_sat f32_bits f32_from_bits is_nan is_finite sqrt floor ceil round sin cos tan exp exp2 expm1 log log1p log2 log10 " \
+           "tanh pow copysign".split()  # since v0.8
+NAMED = "(" + "|".join(BUILTINS) + ")"
+
+
 def after_signature(host):
     """A function without a result."""
     def test(text, at):
@@ -124,12 +129,22 @@ NEW = [
     (r"a 'var' holds an Int, but this value is (Bool|Text); use 'let'", r"", None),
     # constants and new built-in functions
     (r"expected 'fn'(, 'record' or end of file)? but found 'const'", r"const\b", None),
-    (r"unknown function 'wrap_(add|mul)'; .*", r"\(", None),
+    (rf"unknown function '{NAMED}'; .*", r"\(", None),
+    (rf"function '{NAMED}' is in module '\w+'; .*", rf"{NAMED}\b", None),  # only a visible one hides the built-in one
+    # floats: literals and types
+    (r"Int literals have no decimal point; there are no fractional numbers", r"\.\d", None),
+    (r"unexpected 'e' in Int literal \(decimal digits only\)", r"e-?\d", None),
+    (r"expected a type \(Int, Text, Bool.*\) but found '(F32|F64)'.*", r"(F32|F64)\b", None),
+    (r"a field must be Int or Bool, but found '(F32|F64)'", r"(F32|F64)\b", None),
+    (r"record '(F32|F64)' is in module '\w+'; .*", r"(F32|F64)\b", lambda text, at: re.search(rf"(:|->){S}$", text[:at])),
 ]
 # These errors are the same, but the text of today names more, or takes "<<" and ">>" for one operator.
 REWORDED = [(re.compile(old), new) for old, new in [
-    (rb"(: error: unknown function '\w+'; only len, read_at, write_at, sync, add_fits, min, clamp and functions .*)\n$", rb"\1 (and wrap_add, wrap_mul)\n"),
-    (rb"(: error: a 'var' holds an Int), (but this value is (?!Bool|Text)\w+; use 'let')\n$", rb"\1, a Bool or a Text, \2\n"),
+    (rb"(: error: unknown function '\w+'; only len, read_at, write_at, sync, add_fits, min, clamp and functions .*)\n$", rb"\1 (and " + ", ".join(BUILTINS).encode() + rb")\n"),
+    (rb"(: error: a 'var') holds an Int, (but this value is (?!Bool|Text)\w+; use 'let')\n$", rb"\1 cannot hold a record, \2\n"),
+    (rb"(: error: expected a type \(Int, Text, Bool.*)\n$", rb"\1; F32 and F64 are types too\n"),
+    (rb"(: error: a field must be Int)( or Bool)(, but found .*)\n$", rb"\1, Bool, F32 or F64\3\n"),
+    (rb"(: error: a field is) an Int (or a Bool; it has no fields of its own)\n$", rb"\1 a number \2\n"),
 ]]
 
 
@@ -259,7 +274,7 @@ def special_programs():
     record = f"record {names[0]} {{ " + ", ".join(f"{'f' * 60}{i:03}: Int" for i in range(64)) + " }\n"
     fields = ", ".join(f"{'f' * 60}{i:03}: {names[1]}.{'f' * 60}{63 - i:03} + {i}" for i in range(64))
     words = "F32 F64 U8 I16 U64 mut state const extern export private inline rt include ref drop defer break continue handle nullable limit " \
-            "max abs sqrt floor f32 trunc bytes text_len text_is copy fill clear is_null wrap_add wrap_mul while use host".split()
+            f"{' '.join(BUILTINS)} bytes text_len text_is copy fill clear is_null while use host".split()
     yield from ((f"assigned-{n}", True, assigned(n)) for n in (1, 1023, 1024, 1025, 1100))
     yield "assigned-again", True, fn("f(b: Bytes, n: Int) -> Int", "for i in 0..n {", *("if i == 1 { var a = 1; a = 2; b[a] = 1; }", "if i == 2 { var a = 3; b[a] = 1; }") * 600,
                                      "b[i] = 1;", "}", "return n;")
@@ -320,7 +335,9 @@ EXCEPTIONS = [
         ("let x = a & 1;", True), ("let x = b && b;", False), ("let x = a | 1;", True), ("let x = b || b;", False), ("let x = a ^ 1;", True), ("let x = ~a;", True),
         ("let x = a << 1;", True), ("let x = a < < 1;", False), ("let x = a <<= 1;", True), ("let x = a >> 1;", True), ("let x = a >= > 1;", False),
         ("let x = a < a << 1;", True), ("let x = a < a < 1;", False), ("let x = a $ 1;", False), ("var x = 1; x <<= 1;", True), ("var x = 1; x << 1;", False), ("let x << 1;", False), ("let x < 1;", False), ("let x = << 1;", False), ("let x = 1; }\nfn g(a: >>) {", False),
-        ("let x = 0x10;", True), ("let x = 0X10;", False), ("let x = 10x1;", False), ("let x = 00x1;", False), ("let x = 1.5;", False),
+        ("let x = 0x10;", True), ("let x = 0X10;", False), ("let x = 10x1;", False), ("let x = 00x1;", False), ("let x = 1.5;", True), ("let x = 1.;", False), ("let x = 1 .5;", False), ("let x = 1e5;", True), ("let x = 1e-5;", True), ("let x = 1e+5;", False),
+        ("let x = 1e;", False), ("let x = 1e-;", False), ("let x = 1E5;", False), ("let x = 1.5e;", True), ("let x = 0x1.5;", True), ("let x = 1f5;", False), ("let x: F32 = 1;", True), ("let x: F16 = 1;", False),
+        ("let x: F32x = 1;", False), ("let x = max(a, 1);", True), ("let x = maximum(a, 1);", False), ("let x = sqrt(a);", True), ("let x = F32 { x: 1 };", False),
         ("f(a);", True), ("f(a) + 1;", False), ("f(a", False), ("f(a;", False), ("f(\"(\") // ;\n ;", True), ("f(\"(\") // ;\n", False), ("while (b);", True),
         ("while (b) { }", False), ("while (b) and b { }", False), ("for (a);", True), ("for (a) { }", False), ("var (a);", True), ("var (a) = 1;", False),
         ("break;", True), ("break", False), ("continue /* */;", False), ("break // x\n ;", True), ("drop f(a);", True), ("drop a;", False), ("drop (a) + 1;", False),
@@ -329,6 +346,8 @@ EXCEPTIONS = [
     ("fn f(a: Int) { return; }", True), ("fn f(a: Int);", False), ("host fn f(a: Host);", True), ("host fn f(a: Host) { }", False), ("fn f() -> { }", False),
     ("record R { x: Int }\nfn f(r: R) -> Int { var x = r; return 1; }", False),
     ("const X = 1;", True), ("fn f() -> Int { return 1; }\nconst X = 1;", True), ("let X = 1;", False),
+    ("record R { x: F64 }\nfn f(r: R) -> Int { return 1; }", True), ("record R { x: Text }\nfn f(r: R) -> Int { return 1; }", False), ("fn f(a: Int) -> F32 { return 0.5; }", True),
+    ("fn f(x: F64, y: F64) -> Bool { return x < y; }", True), ("record F32 { x: Int }\nrecord R { x: F32 }", True), ("fn f(a: F32) -> Int { return 1; }\nrecord F32 { x: Int }", True),
     ("\ufefffn f(a: Int) { return; }", True), ("\ufeff\nfn f(a: Int) { return; }", True),
 ]
 
