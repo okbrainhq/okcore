@@ -73,7 +73,10 @@ Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
 `make run [PORT=N] [ARGS=...]`, `make oklang` (opt-in: stage `build/sdk` and build
 `oklang/ok`, `oklang/ok-opt` and `oklang/okcore/` examples against it),
 `make oklang-check` (opt-in: run OkLang default/optimized, `platform/`, `demo/`
-and `okcore/` SDK checks), `make clean`, `make help`.
+and `okcore/` SDK checks), `make release` (publish native SDK + OkLang compiler
+and reusable adapters to `OKCORE_HOME`), `make release-verify` (verify
+`OKCORE_RELEASE`), `make release-check` (isolated release smoke tests),
+`make clean`, `make help`.
 
 ## Test suites
 
@@ -249,3 +252,44 @@ non-verifying SDK `SHA256SUMS` is an error (never treated as a repo checkout).
 `sh bin/ok-sdk vendor-check DIR` checks a vendored copy: its manifest must list
 exactly those five files in order with well-formed hashes, every file must exist
 and every hash command must succeed.
+
+## Per-user release
+
+`make release` (`sh tools/release.sh publish $(VERSION)`) builds and verifies a
+self-contained native release in a temporary staging area and publishes it under
+`OKCORE_HOME` (default `$(HOME)/.local/share/okcore`) without touching prior
+releases or any unrelated paths:
+
+```
+$OKCORE_HOME/
+  .okcore-home                  # marker ("okcore-home 1") protecting foreign directories
+  current -> releases/<id>      # atomically switched relative symlink
+  releases/<id>/                # immutable versioned release (<ver>-<os>-<arch>-<12hex>)
+    VERSION  HOST  LICENSE  RELEASE  SHA256SUMS  sdk.sha256
+    bin/ok  bin/ok-opt
+    oklang/src/ok.c  oklang/GUIDE.md  oklang/LICENSE
+    oklang/platform/{README.md,ok_plat.ok,ok_platform.h,ok_platform.c,ok_platform_host.c}
+    oklang/okcore/{README.md,okcore.ok,okcore_platform.h,okcore_platform.c}
+    sdk/                        # exact `make sdk` layout (unchanged)
+```
+
+- `sdk.sha256` holds the plain 64-character lowercase hex SHA-256 of
+  `sdk/SHA256SUMS` followed by a newline.
+- `SHA256SUMS` at the release root covers every regular file in the release
+  (except itself) in `LC_ALL=C sort -k2` order (`<64-hex>  <relpath>`), so both
+  `make release-verify` (`sh tools/release.sh verify`) and
+  `sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS` verify the full tree.
+- Before publishing, `tools/release.sh` verifies `sdk/` with `sdk/bin/ok-sdk`,
+  checks `sdk.sha256` and release-wide `SHA256SUMS`, and natively smoke-tests
+  `sdk/bin/ok-embed`, `sdk/lib/libokcore.a`, `bin/ok`, `bin/ok-opt`, and the
+  shipped `.ok` declaration modules.
+- Re-running `make release` with identical output verifies and reuses the
+  existing immutable `releases/<id>`; any content or flag change publishes a new
+  `<id>` and preserves prior releases. Optional `RELEASE_ID=<id>` pins the ID
+  and refuses to overwrite an existing release with different contents.
+- `OKCORE_HOME` must be an absolute, traversal-free path that is not `/`, not
+  `$HOME` itself, not a symlink, and either absent, empty, or an OkCore-managed
+  home without unrelated entries or untrusted `current`/`releases` symlinks.
+- `make release-check` (`sh tests/test_release.sh`) runs isolated smoke tests
+  against temporary `OKCORE_HOME` directories and never touches
+  `~/.local/share/okcore`.
