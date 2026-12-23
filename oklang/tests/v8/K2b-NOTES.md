@@ -161,7 +161,7 @@ All in `buffers.py` (`make test`, `make fuzz`), for both emitters, with the buil
 - `vectorized` has the four bytes of a sample; `joined` asks GCC for the joined load, the joined store, and a ramp without vectors of `int64_t`. `fast_copies` has twelve more loops, `compiled_text` the new forms, and that they are not in the checked copy, outside loops and in v0.7 programs.
 - To see that they notice something, I planted 79 faults in the new parts of `ok.c`, one at a time. The tests found 51. Of the other 28, 18 were gaps (a counter of an inner loop that starts at 0, `b[7 - i]` in a group, ends of ranges off
   by one, a sum that overflows on the way to a valid index, and others), and there are tests for them now; one showed code that was not needed, which is gone; and 9 change no result: two choose other C with the same effect
-  (`low` or `high` alone outside of fast copies), one puts a test before a loop further out, one drops a condition that the operand of a masked shift does not need, and five concern a cast of a number that
+  (`low` or `high` alone outside of fast copies), one puts a test before a loop further out, one drops a condition that the operand of a masked shift does not need, one is about a case that cannot happen, and four concern a cast of a number that
   does not fit, which C leaves to the compiler and which does not matter there.
 
 **Expectations that changed:**
