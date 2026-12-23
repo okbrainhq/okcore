@@ -36,19 +36,22 @@
   * The emitted C checks every operation that can fail, except where that is
   * proven unnecessary in one of two ways (see "static ranges" and "loop
   * preflight" below). There is no option that turns checks off.
-@@ -34,11 +26,7 @@
+@@ -34,14 +26,7 @@
   * clang, and the range of an Int result is known where the function is called.
   * Without it, the C of a v0.5 program is byte for byte what v0.5 emitted.
   */
 -#ifndef _POSIX_C_SOURCE
 -#define _POSIX_C_SOURCE 200809L /* open and fstat, for modules */
 -#endif
+-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+-#define _DARWIN_C_SOURCE /* O_NOFOLLOW alongside _POSIX_C_SOURCE on Darwin */
+-#endif
  #include <errno.h>
 -#include <fcntl.h>
  #include <inttypes.h>
  #include <stdarg.h>
  #include <stdbool.h>
-@@ -46,7 +34,6 @@
+@@ -49,7 +34,6 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
@@ -56,7 +59,7 @@
  
  #ifndef OKLANG_OPTIMIZE
  #define OKLANG_OPTIMIZE 0
-@@ -58,9 +45,6 @@
+@@ -61,9 +45,6 @@
  #define MAX_PARAMS 32
  #define MAX_FNS 256       /* functions in a file */
  #define MAX_RECORDS 256   /* records in a file */
@@ -66,7 +69,7 @@
  #define MAX_FIELDS 64     /* fields in a record */
  #define MAX_DEPTH 100     /* nesting of blocks and expressions */
  #define MAX_SYMS 1024     /* names visible at once */
-@@ -270,11 +254,8 @@
+@@ -273,11 +254,8 @@
  /* ---------- syntax tree ---------- */
  
  /* Bytes, Samples and File are borrowed: only a parameter can have such a type,
@@ -80,7 +83,7 @@
  
  static bool is_scalar(Type t) { return t <= TY_BOOL; }
  static bool is_buffer(Type t) { return t == TY_BYTES || t == TY_SAMPLES; }
-@@ -291,14 +272,13 @@
+@@ -294,14 +272,13 @@
      const char *c_type;    /* ok_rec_NAME and a space */
      const char *usage;     /* NAME { FIELD: TYPE, ... } */
      uint64_t shape;        /* hash of the usage */
@@ -97,7 +100,7 @@
      return is_record(t) ? records[t - TY_RECORD].type_name : names[t];
  }
  
-@@ -354,7 +334,7 @@
+@@ -357,7 +334,7 @@
      struct Stmt *let;   /* E_VAR: its 'let', if any */
  } Expr;
  
@@ -106,7 +109,7 @@
  
  typedef struct Stmt {
      SKind kind;
-@@ -372,7 +352,7 @@
+@@ -375,7 +352,7 @@
      int proven;         /* S_STORE: like Expr.proven, for the index */
      bool indexes;       /* S_LET: an index or the bound of a loop depends on it */
      struct Stmt *prev;  /* S_LET: the one before it in the source */
@@ -115,7 +118,7 @@
      bool has_else;
      struct Stmt *next;
  } Stmt;
-@@ -399,32 +379,11 @@
+@@ -402,32 +379,11 @@
      Stmt *body;
      int end_line, end_col; /* the closing brace */
      size_t code, code_len; /* where the emitter has put the C of the body */
@@ -150,7 +153,7 @@
  
  /* ---------- parser ---------- */
  
-@@ -450,25 +409,12 @@
+@@ -453,25 +409,12 @@
  
  static bool same_name(const Token *a, const Token *b) { return a->len == b->len && memcmp(a->s, b->s, a->len) == 0; }
  
@@ -177,7 +180,7 @@
  static int find_field(const Record *r, const Token *name) {
      int i = 0;
      while (i < r->nfields && !same_name(&r->fields[i], name)) i++;
-@@ -484,25 +430,20 @@
+@@ -487,25 +430,20 @@
      return t;
  }
  
@@ -208,7 +211,7 @@
      }
      next();
      return t;
-@@ -568,7 +509,6 @@
+@@ -571,7 +509,6 @@
      return f;
  }
  
@@ -216,7 +219,7 @@
  static const Fn *find_fn(const Token *name) {
      for (const Fn *f = fns; f < fns + nfns; f++)
          if (f->name.len == name->len && memcmp(f->name.s, name->s, name->len) == 0) return f;
-@@ -585,10 +525,8 @@
+@@ -588,10 +525,8 @@
          if (fn->name.len == name.len && memcmp(fn->name.s, name.s, name.len) == 0)
              fail(tok.line, tok.col, "function '%.*s' cannot call itself; there is no recursion", len, name.s);
          fail(tok.line, tok.col, "unknown function '%.*s'; only len, read_at, write_at, sync, add_fits, min, clamp "
@@ -228,7 +231,7 @@
      const int nargs = callee ? callee->nparams : builtins[f].nargs;
      const char *usage = callee ? callee->usage : builtins[f].usage;
      Expr *e = new_expr(callee ? E_FN_CALL : E_CALL, name.line, name.col);
-@@ -680,10 +618,7 @@
+@@ -683,10 +618,7 @@
          if (tok.kind == T_LBRACE && !v1) {
              const Record *r = find_record(&name);
              if (r) return parse_literal(name, r);
@@ -240,7 +243,7 @@
          }
          e = new_expr(tok.kind == T_LBRACKET ? E_INDEX : tok.kind == T_DOT ? E_FIELD : E_VAR, l, c);
          e->s = name.s;
-@@ -893,20 +828,7 @@
+@@ -896,20 +828,7 @@
      return s;
  }
  
@@ -262,7 +265,7 @@
  static Stmt *parse_name_stmt(void) {
      Token name = tok;
      Stmt *s;
-@@ -924,7 +846,8 @@
+@@ -927,7 +846,8 @@
      if (is_name(&name, "for")) return parse_for(stmt_at(S_FOR, name));
      if (tok.kind == T_DOT)
          fail(name.line, name.col, "a record never changes, so its fields cannot be assigned; make a new one with 'let'");
@@ -272,7 +275,7 @@
      if (tok.kind == T_LPAREN)
          fail(name.line, name.col, "a call is not a statement; use its result, for example: let result = %.*s(...);",
               (int)name.len, name.s);
-@@ -979,22 +902,12 @@
+@@ -982,22 +902,12 @@
      return head;
  }
  
@@ -301,7 +304,7 @@
  }
  
  static const char *make_usage(const Fn *f) {
-@@ -1032,20 +945,18 @@
+@@ -1035,20 +945,18 @@
  }
  
  static bool at_record(void) { return !v1 && is_name(&tok, "record"); }
@@ -328,7 +331,7 @@
          if (is_name(&r->name, type_name(t))) fail(r->name.line, r->name.col, "'%s' is a built-in type", type_name(t));
      expect(T_LBRACE, "'{'");
      while (tok.kind != T_RBRACE || r->nfields == 0) {
-@@ -1066,14 +977,17 @@
+@@ -1069,14 +977,17 @@
      nrecords++; /* from here on it can be used */
  }
  
@@ -352,7 +355,7 @@
      expect(T_LPAREN, "'('");
      while (tok.kind != T_RPAREN) {
          if (fn->nparams > 0) expect(T_COMMA, "',' or ')'");
-@@ -1082,165 +996,27 @@
+@@ -1085,165 +996,27 @@
          expect(T_COLON, "':' and a type after the parameter name");
          fn->params[fn->nparams++] = (Sym){ name.s, name.len, parse_type(true), name.line, name.col, K_PARAM,
                                            INT64_MIN, INT64_MAX, NULL };
@@ -522,7 +525,7 @@
  }
  
  /* ---------- static ranges ---------- */
-@@ -1457,8 +1233,7 @@
+@@ -1460,8 +1233,7 @@
      case E_VAR:
          a = check_arg(e);
          if (is_borrowed(a))
@@ -532,7 +535,7 @@
                                                 : "'%.*s' is a buffer; use an element of it, its len, or pass it to a function",
                   (int)e->len, e->s);
          return a;
-@@ -1605,11 +1380,6 @@
+@@ -1608,11 +1380,6 @@
              returned = check_block(s->then_body);
              if (!s->has_else || !check_block(s->else_body)) returned = false;
              break;
@@ -544,7 +547,7 @@
          }
      }
      nsyms = mark; /* names defined in the block go out of scope */
-@@ -1617,26 +1387,21 @@
+@@ -1620,26 +1387,21 @@
  }
  
  static void check_file(void) {
@@ -574,7 +577,7 @@
  }
  
  /* ---------- C emitter ---------- */
-@@ -1647,7 +1412,7 @@
+@@ -1650,7 +1412,7 @@
   * record parameter is a pointer, ok_p_NAME. The function first copies what is
   * behind it to ok_v_NAME, so that no store to a buffer can change it. */
  static const char *c_type(Type t) {
@@ -583,7 +586,7 @@
      return is_record(t) ? records[t - TY_RECORD].c_type : types[t];
  }
  static int ntmp;
-@@ -1816,7 +1581,7 @@
+@@ -1819,7 +1581,7 @@
  
  typedef struct {
      bool helper[NHELPERS];
@@ -592,7 +595,7 @@
  } Used;
  static Used used;
  
-@@ -1892,10 +1657,8 @@
+@@ -1895,10 +1657,8 @@
   * but from the values that parameters, lengths and outer names have just
   * before the loop. It cannot trap, it reads no buffer and no 'var' that the
   * loop assigns, so nothing the loop writes, overlapping buffers included, can
@@ -605,7 +608,7 @@
   * When the preflight fails, the second copy does the writes that precede the
   * error and reports it, as if there were no preflight.
   *
-@@ -1914,7 +1677,7 @@
+@@ -1917,7 +1677,7 @@
      int id;             /* of the current or last preflight; what it proves is marked with it */
      int flag;           /* number of its ok_f */
      int proven, open;   /* indexes that it covers and does not cover */
@@ -614,7 +617,7 @@
      struct { const char *name; size_t len; Range range; } names[MAX_SYMS]; /* defined in the loop */
      int nnames;
      struct { const char *name; size_t len; } assigned[MAX_SYMS]; /* each 'var' that it assigns */
-@@ -2064,10 +1827,6 @@
+@@ -2067,10 +1827,6 @@
          return wanted ? field_range(e) : no_range();
      case E_RECORD:
      case E_FN_CALL: /* the indexes in the arguments are the caller's */
@@ -625,7 +628,7 @@
          for (int i = 0; i < e->nargs; i++) preflight_expr(e->args[i], false, in);
          return wanted ? static_range(e->lo, e->hi) : no_range();
      default: /* E_BIN */
-@@ -2138,11 +1897,6 @@
+@@ -2141,11 +1897,6 @@
          case S_FOR:
              preflight_inner(s, in);
              break;
@@ -637,7 +640,7 @@
          case S_RETURN: case S_ASSIGN:
              preflight_expr(s->e, false, in);
              break;
-@@ -2255,8 +2009,7 @@
+@@ -2258,8 +2009,7 @@
  /* A call of an earlier function, which has the same C interface for everyone.
   * Nothing is assumed about what it does; the operands are constants, names and
   * temporaries, so it cannot change those that are already computed. A record is
@@ -647,7 +650,7 @@
  static void gen_fn_call(const Expr *e, int in, char *out) {
      char arg[MAX_PARAMS][OPND];
      const Fn *f = e->callee;
-@@ -2266,15 +2019,14 @@
+@@ -2269,15 +2019,14 @@
      put_at(in, "");
      put("%sok_t%d = %s;\n", c_type(f->ret), t, is_record(f->ret) ? "{ 0 }" : "0");
      put_at(in, "");
@@ -665,7 +668,7 @@
      snprintf(out, OPND, "ok_t%d", t);
  }
  
-@@ -2491,18 +2243,6 @@
+@@ -2494,18 +2243,6 @@
      put_at(in, "}\n");
  }
  
@@ -684,7 +687,7 @@
  static void gen_store(const Stmt *s, const char *index, const char *value, int in) {
      const int n = (int)s->len, lo = elem[s->type].lo, hi = elem[s->type].hi;
      if (!fast || s->proven != fast) {
-@@ -2523,10 +2263,6 @@
+@@ -2526,10 +2263,6 @@
      char v[OPND], w[OPND], x[OPND];
      for (; s; s = s->next) {
          const int n = (int)s->len;
@@ -695,7 +698,7 @@
          gen_expr(s->e, in, v);
          if (s->e2) gen_expr(s->e2, in, w);
          if (s->e3) gen_expr(s->e3, in, x);
-@@ -2565,18 +2301,16 @@
+@@ -2568,18 +2301,16 @@
          case S_FOR:
              gen_for(s, v, w, x, in);
              break;
@@ -716,7 +719,7 @@
      for (int i = 0; i < f->nparams; i++) {
          const Sym *p = &f->params[i];
          if (is_record(p->type)) printf("const %s*ok_p_%.*s, ", c_type(p->type), (int)p->len, p->name);
-@@ -2600,53 +2334,30 @@
+@@ -2603,53 +2334,30 @@
      }
  }
  
@@ -779,7 +782,7 @@
      for (int i = 0; i < f->nparams; i++)
          if (is_borrowed(f->params[i].type)) return true;
      return false;
-@@ -2794,27 +2505,22 @@
+@@ -2797,27 +2505,22 @@
               "#define OK_TRANSFER 5 /* offset or count of read_at or write_at out of range */");
      if (used.step) puts("#define OK_STEP 6     /* loop step is not positive */");
      if (used.clamp) puts("#define OK_CLAMP 7    /* clamp with lo above hi */");
@@ -809,7 +812,7 @@
          puts("\n/* No command-line wrapper: only native code can pass Bytes, Samples and File. */");
      else if (has_record(fn))
          puts("\n/* No command-line wrapper: only native code can pass and receive records. */");
-@@ -2824,6 +2530,17 @@
+@@ -2827,6 +2530,17 @@
  
  /* ---------- driver ---------- */
  
@@ -827,7 +830,7 @@
  int main(int argc, char **argv) {
      const char *cmd = argc == 3 ? argv[1] : "";
      size_t n = strlen(cmd);
-@@ -2840,7 +2557,9 @@
+@@ -2843,7 +2557,9 @@
                "       ok check-v1 FILE.ok, ok emit-v1 FILE.ok   (language v0.1 rules)\n", stderr);
          return 2;
      }

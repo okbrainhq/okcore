@@ -17,6 +17,9 @@
  *     existing files or symlinks are never accidentally overwritten.
  */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* O_NOFOLLOW alongside _POSIX_C_SOURCE on Darwin */
+#endif
 #define _FILE_OFFSET_BITS 64
 
 #include "ok_platform.h"

@@ -5,6 +5,9 @@
  * executable to prove pure-declaration `ok_plat.ok` sharing across roots.
  */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* O_NOFOLLOW alongside _POSIX_C_SOURCE on Darwin */
+#endif
 
 #include "ok_platform.h"
 
@@ -79,7 +82,11 @@ int ok_host_dom_record_event(ok_host *ctx, int64_t code, int64_t val, int64_t *o
 /* ---------- Synthetic private temp filesystem helpers ---------- */
 
 static int count_open_fds(void) {
+#if defined(__APPLE__)
+    DIR *d = opendir("/dev/fd");
+#else
     DIR *d = opendir("/proc/self/fd");
+#endif
     if (!d) return -1;
     int n = 0;
     struct dirent *e;
