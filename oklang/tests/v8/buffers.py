@@ -208,14 +208,15 @@ int main(void) {
 
     def in_all_copies(self, text, rows, name, least):
         """Runs rows.c with rows.bin and this C: as it is, without fast copies, and without narrow ones. How often each kind of copy ran."""
+        check(not guarded.raw_arithmetic(text), f"{name}: arithmetic with an int32_t as it is: {guarded.raw_arithmetic(text)[:3]}")
         counted = re.sub(r"^ *if \(ok_f(\d+) && ok_w\1\) \{$", lambda m: m[0] + " rows_ran[0]++;", text, flags=re.M)
         ran = [None, "?", "?"]
         counted = re.sub(r"^ *\} else if \(ok_f\d+\) \{$", lambda m: m[0] + " rows_ran[1]++;", counted, flags=re.M)
         counted = re.sub(r"^ *if \(ok_f\d+\) \{(?=\n *for )", lambda m: m[0] + " rows_ran[2]++;", counted, flags=re.M)
-        for about, t in ("", "extern long rows_ran[3];\n" + counted), ("without fast copies", re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", text)), ("without narrow copies", re.sub(r" bool (ok_w\d+) = true", r" bool \1 = false", text)), \
+        for about, t in ("", "extern long rows_ran[3];\n" + counted), ("without fast copies", guarded.without_fast(text)), ("without narrow copies", guarded.not_narrow(text)), \
                 ("with the counter of the other C compiler", text.replace("#ifdef __clang__\n    (void)n;", "#ifndef __clang__\n    (void)n;")):
             for mode in self.modes:
-                (self.tmp / "rows.gen.c").write_text(t)
+                (self.tmp / "rows.gen.c").write_text(guarded.counting(t) if any("sanitize" in flag for flag in mode) else t)
                 build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "rows.run", self.tmp / "rows.c", self.compile_module("rows", mode))
                 r = run(self.tmp / "rows.run", self.tmp / "rows.bin")
                 m = re.fullmatch(rf"{rows} rows, (\d+) narrow, (\d+) wide, (\d+) fast\n", r.stdout)

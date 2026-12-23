@@ -26,7 +26,8 @@ test: ok ok-opt
 		echo python3 tests/v8/floats.py && CC="$(CC)" python3 tests/v8/floats.py && \
 		echo python3 tests/v8/random_buffers.py && CC="$(CC)" python3 tests/v8/random_buffers.py --dir build/fuzz-buffers && \
 		CC="$(CC)" python3 tests/v8/random_buffers.py --dir build/fuzz-buffers --ok ./ok-opt && \
-		echo python3 tests/v8/buffers.py && CC="$(CC)" python3 tests/v8/buffers.py; \
+		echo python3 tests/v8/buffers.py && CC="$(CC)" python3 tests/v8/buffers.py && \
+		echo python3 tests/v8/hoist.py && CC="$(CC)" python3 tests/v8/hoist.py; \
 	else echo "note: no python3; skipping tests/records/run.py, tests/v7/run.py and tests/v8"; fi
 
 # The comparisons with older compilers. Their sources come from the stored one of v0.7, tests/v8/ok-v7.c, and
@@ -63,6 +64,7 @@ fuzz: ok ok-opt
 	CC="$(CC)" python3 tests/v8/random_buffers.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-buffers
 	CC="$(CC)" python3 tests/v8/random_buffers.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-buffers --ok ./ok-opt
 	CC="$(CC)" python3 tests/v8/buffers.py --rounds 300 --seed $(SEED)
+	CC="$(CC)" python3 tests/v8/hoist.py --seed $(SEED)
 
 clean:
 	rm -rf ok ok.new ok-opt ok-opt.new build
