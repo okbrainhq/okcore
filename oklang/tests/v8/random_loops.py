@@ -183,6 +183,8 @@ class NewProgram(Old):
 
     def block(self, depth, count, loops):
         reals = len(self.reals)
+        # What comes after an `if` whose two branches end in a jump is an error: "unreachable statement".
+        ended = [line.strip() for line in self.ok[-2:]] in (["continue;", "} else {"], ["break;", "} else {"])
         for _ in range(self.r.choice([0, 0, 1])):
             self.real_statement(depth)
         for _ in range(self.r.choice([0, 0, 1])):
@@ -200,8 +202,10 @@ class NewProgram(Old):
         super().block(depth, count, loops)
         del self.reals[reals:]
         if loops and self.r.random() < 0.05:
-            self.line(depth, f"{self.r.choice(['continue', 'break'])};", "pass")
-            self.py[-1] = "    " * depth + self.ok[-1].strip(" ;")
+            jump = self.r.choice(["continue", "break"])
+            if not ended:
+                self.line(depth, f"{jump};", "pass")
+                self.py[-1] = "    " * depth + jump
 
     def ok_source(self):
         return "".join(f"const {n} = {v};\n" for n, v in self.consts.items()) + super().ok_source().replace(") -> None {", ") {", 1)

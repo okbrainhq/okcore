@@ -533,6 +533,10 @@ def instrument(c):
     return "extern long fuzz_loops, fuzz_fast;\n" + c
 
 
+# GCC reports a signed overflow only without the block in the C against an error of GCC (v8/wrapv.py), which -O1 does not have.
+SANITIZE = "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -DOK_NO_GCC_WRAPV"
+
+
 def main():
     p = argparse.ArgumentParser(description="differential fuzzer for the emitted C")
     p.add_argument("--programs", type=int, default=60)
@@ -579,11 +583,12 @@ def main():
 
     failed = False
     # Not worth stopping for: random programs compare a name with itself, assign it to itself and use indexes near
-    # 2^63, and GCC sometimes thinks that a value is used although the check before it has returned.
+    # 2^63, and GCC sometimes thinks that a value is used although the check before it has returned. It also warns
+    # of overflow in a loop that cannot be reached (`if n != n`).
     strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option",
               "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-array-bounds", "-Wno-stringop-overflow",
-              "-Wno-stringop-overread", "-Wno-maybe-uninitialized"]
-    for tag, flags in (("san", "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"), ("o3", "-O3")):
+              "-Wno-stringop-overread", "-Wno-maybe-uninitialized", "-Wno-aggressive-loop-optimizations"]
+    for tag, flags in (("san", SANITIZE), ("o3", "-O3")):
         def build(source):
             run = subprocess.run([a.cc, *strict, *flags.split(), "-c", source, "-o", f"{source}.{tag}.o"],
                                  capture_output=True, text=True)

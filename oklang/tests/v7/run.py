@@ -405,8 +405,8 @@ class Tests(base.Tests):
             sources.append(self.program({f"old{i}": fuzz.Program(self.options.seed + i, records=i % 3 > 0).source}, f"old{i}"))
         for path in sources:
             for command in COMMANDS + ("check-v1", "emit-v1"):
-                a, b = run(self.tmp / "v6", command, path), self.compiler(command, path)
-                check((a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), f"{name}: {command} differs from v0.6: {path}")
+                a = run(self.tmp / "v6", command, path)
+                check((a.returncode, a.stdout, a.stderr) == self.as_before(command, path), f"{name}: {command} differs from v0.6: {path}")
         print(f"{name}: same output as v0.6 for {len(sources)} programs")
 
     def random(self):

@@ -639,7 +639,7 @@ int main(int argc, char **argv) {
     return bad != 0;
 }
 """
-SANITIZE = "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"
+SANITIZE = "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -DOK_NO_GCC_WRAPV"  # the last one as in ../fuzz.py
 VARIANTS = {  # which build of the compiler, how its C is changed, and the flags
     "san": (2, lambda c: guarded.counting(guarded.guarded(c)[0]), SANITIZE),
     "o3": (2, lambda c: c, "-O3 -ffp-contract=off"),

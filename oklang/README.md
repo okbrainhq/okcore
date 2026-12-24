@@ -218,6 +218,7 @@ make test-v7                                        # every byte of output as wi
 make test-v6                                        # the same C as the v0.6 compiler for every program here, and its results as the reference
 make test-v5                                        # the same with the v0.5 compiler, for v0.5 programs
 make fuzz SEED=2                                    # more random programs; another SEED gives other ones
+make toolchain CC=gcc                               # whether this C compiler has one of two known errors
 sh demo/test.sh                                     # standalone C11 embedding demo
 sh bench/all.sh                                     # v0.1 vs v0.2 scalar benchmark
 
@@ -251,6 +252,7 @@ sh systems/size.sh                                  # static v3 vs v4 code-size 
 - **Raw single-syscall file I/O:** `read_at`/`write_at` perform one positional syscall (retrying `EINTR` only) and return `-1` without `errno`; short transfers must be handled in OkLang.
 - **Scalar representations:** `Int` is signed 64-bit (C callers must range-check larger/unsigned values); `Text` is NUL-terminated `const char *` whose return value may alias an input argument.
 - **C11 output only:** no HTML, JS, CSS, or WebAssembly generation target; UI stays outside OkLang.
+- **GCC 14 to 16 can drop a bounds test in C** (GCC PR 126313). The emitted C protects itself; other C in the same program needs `-fwrapv -fwrapv-pointer`, see [the guide](GUIDE.md#gcc-14-to-16).
 - **Toolchain & maturity:** only the first compile error is reported; tested on Linux x86_64 with POSIX 64-bit `off_t` (systems harness requires Linux 5.9+); OkPhotos uses v0.6; the v0.7 applications here are the examples in `platform/` and `okcore/`.
 
 ## More
@@ -263,6 +265,6 @@ sh systems/size.sh                                  # static v3 vs v4 code-size 
 - [systems/RESULTS.md](systems/RESULTS.md) — systems correctness and performance results, with raw data in [systems/results/](systems/results/)
 - [tests/records](tests/records) — tests of records and `ok header`, from OkPhotos `lang/toolchain/tests` with the paths adapted; they cover both `ok` and `ok-opt`; `ok-v6-to-v5.patch` turns the v0.6 source into the exact v0.5 source (sha256 `920ab9a2…`)
 - [tests/v7](tests/v7) — tests of modules, host functions and `while`, with random programs that are also split into modules; `ok-v7-to-v6.patch` turns the stored v0.7 source, `tests/v8/ok-v7.c`, into the exact v0.6 source (sha256 `01f8e3ff…`)
-- [tests/v8](tests/v8) — tests of v0.8 with random programs and a reference model (`floats.py`: exact vectors for `F32` and `F64`, and kernels compared with C, `python3 tests/v8/floats.py --kernels`; `buffers.py`: buffers of all types, `python3 tests/v8/buffers.py --time` times two loops against C; `hoist.py`: loops in a loop, against builds of the compiler that make no test before the loop around, or none at all; `states.py` and `random_states.py`: states, against a model of all memory; `toolchain.py`: whether the C compiler has a known error with floats, `make toolchain`; `guarded.py`: tests that are added to the C, such as that a pointer into a buffer points into it), the source of the v0.7 compiler (`ok-v7.c`, sha256 `9353800b…`), and the comparison with it (`compare.py`), which also says which programs that v0.7 refuses can be valid now; notes of each work package
+- [tests/v8](tests/v8) — tests of v0.8 with random programs and a reference model (`floats.py`: exact vectors for `F32` and `F64`, and kernels compared with C, `python3 tests/v8/floats.py --kernels`; `buffers.py`: buffers of all types, `python3 tests/v8/buffers.py --time` times two loops against C; `hoist.py`: loops in a loop, against builds of the compiler that make no test before the loop around, or none at all; `states.py` and `random_states.py`: states, against a model of all memory; `toolchain.py`: whether the C compiler has a known error with floats, or one that drops a bounds test, and whether the emitted C is right all the same, `make toolchain`; `gcc_bounds.py`, `shapes.py` and `wrapv.py`: the block in the emitted C against the second one; `guarded.py`: tests that are added to the C, such as that a pointer into a buffer points into it), the source of the v0.7 compiler (`ok-v7.c`, sha256 `9353800b…`), and the comparison with it (`compare.py`), which also says which programs that v0.7 refuses can be valid now; notes of each work package
 - [demo/README.md](demo/README.md) — standalone offline C11 embedding demo
 - [bench/README.md](bench/README.md) & [bench/RESULTS.md](bench/RESULTS.md) — earlier v0.1 vs v0.2 scalar benchmark

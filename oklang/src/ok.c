@@ -5419,6 +5419,18 @@ static void print_helper(Helper h) {
            "    *r = v;\n#else\n%.*s#endif\n%s\n", (int)(check - code), code, builtin[h], (int)(end - check), check, end);
 }
 
+/* GCC 14 to 16 have an error (PR tree-optimization/126313) that can drop the first of two tests with the same way out, if the
+ * second one compares with a value that is 0 or 1 only where the first one holds: "the buffer is not empty", then the index
+ * min(1, len(x) - 1). The function then reads or writes in front of an empty buffer and returns OK_OK. With arithmetic that wraps
+ * they do not do that, and the C here has no other use for these options: it never overflows. Who builds the C may not know any of
+ * this, so the file says it itself. Never in a header: there it would reach the C that includes it. With -DOK_NO_GCC_WRAPV
+ * it is off, for tests. See "GCC 14 to 16" in the guide, and tests/v8/toolchain.py, which shows the error. */
+static void print_gcc_wrapv(void) {
+    puts("#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 14 && __GNUC__ <= 16 && !defined(OK_NO_GCC_WRAPV)\n"
+         "#pragma GCC optimize (\"wrapv\", \"wrapv-pointer\") /* GCC PR 126313: these versions can drop a bounds test otherwise */\n"
+         "#endif\n");
+}
+
 static void emit_file(void) {
     bool borrowed = false;
     for (int i = 0; i < records.count; i++)
@@ -5447,6 +5459,7 @@ static void emit_file(void) {
     if (used.floats) puts("#include <float.h>");
     if (used.math) puts("#include <math.h>");
     printf("#include <inttypes.h>\n#include <stdbool.h>\n%s#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n", nstates ? "#include <stddef.h>\n" : "");
+    print_gcc_wrapv();
     if (used.floats) print_float_guards();
     puts("#define OK_OK 0\n#define OK_OVERFLOW 1\n#define OK_DIV_ZERO 2");
     bool more = false; /* than overflow and division by zero */

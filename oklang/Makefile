@@ -31,6 +31,7 @@ test: ok ok-opt
 		echo python3 tests/v8/random_states.py && CC="$(CC)" python3 tests/v8/random_states.py --dir build/fuzz-states && \
 		CC="$(CC)" python3 tests/v8/random_states.py --dir build/fuzz-states --ok ./ok-opt && \
 		echo python3 tests/v8/states.py && CC="$(CC)" python3 tests/v8/states.py && \
+		echo python3 tests/v8/gcc_bounds.py && CC="$(CC)" python3 tests/v8/gcc_bounds.py && \
 		echo python3 tests/v8/toolchain.py && CC="$(CC)" python3 tests/v8/toolchain.py; \
 	else echo "note: no python3; skipping tests/records/run.py, tests/v7/run.py and tests/v8"; fi
 
@@ -72,8 +73,10 @@ fuzz: ok ok-opt
 	CC="$(CC)" python3 tests/v8/random_states.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-states
 	CC="$(CC)" python3 tests/v8/random_states.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-states --ok ./ok-opt
 	CC="$(CC)" python3 tests/v8/states.py --rounds 600 --seed $(SEED)
+	CC="$(CC)" python3 tests/v8/shapes.py
 
-# Whether the C compiler has an error with floats that was found on the way (tests/v8/toolchain.py). With STRICT=--strict it fails then.
+# Whether the C compiler has one of two known errors (tests/v8/toolchain.py). One is with floats; with STRICT=--strict it fails then.
+# The other one drops tests of indexes (GCC 14 to 16); it fails if the C of ok is not protected from that.
 toolchain:
 	CC="$(CC)" python3 tests/v8/toolchain.py $(STRICT)
 

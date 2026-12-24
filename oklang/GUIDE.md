@@ -859,6 +859,30 @@ Programs that call a function of the table above need `-lm` when they are linked
 **Clang 23.1.5 has an error here, in C as in OkLang:** with `-O1` and more it takes `0.0 / f32(n) * 0.1` for 0.0, also if `n` is 0 and the result is a NaN. Then `is_nan` gives
 `false`, and `trunc` does not stop the function. `make toolchain CC=...` says whether a C compiler has it.
 
+### GCC 14 to 16
+
+All releases of GCC from 14.1 to 16.2 have an error (GCC PR tree-optimization/126313) that with `-O2`, `-O3` and sometimes `-Os` can drop a test. In
+OkLang terms: after `x[1..len(x)]`, `x[0..1]` or an unused `x[0]`, an index such as `min(1, len(x) - 1)` was read or written in front of
+an empty buffer, and the function returned 0 and not 3. It is an error of plain C, so other C can have it too.
+
+- **The emitted C protects itself.** For these versions of GCC it has a `#pragma GCC optimize` with `wrapv` and `wrapv-pointer` behind its includes, and
+  with them GCC does not make this error. They change no result: the C never relies on a signed overflow. Other compilers skip these lines.
+- **Build the emitted `.c` as a file of its own** and do not `#include` it in other C: then the options reach nothing else, in particular
+  no host function. For the same reason the header does not have them.
+- **All other C needs `-fwrapv -fwrapv-pointer`** with these versions: host functions, the C that calls OkLang, and C that an `ok` without this block has emitted.
+  GCC's manual calls such a pragma a means for debugging. And with the pragma alone, GCC does not inline a `static inline` function of a header that is included before it into the emitted functions; with
+  both options on the command line it does. So give both to the emitted C as well, where you control the build:
+
+```
+gcc -std=c11 -O3 -ffp-contract=off -fwrapv -fwrapv-pointer -DOK_NO_MAIN -c file.c
+```
+
+- `make toolchain CC=...` says whether a C compiler has the error and whether the emitted C is right with it. `python3 tests/v8/toolchain.py --scan -O2 -- FILE.c...` names functions of
+  other C, built without the two options, that need a look.
+- `-DOK_NO_GCC_WRAPV` switches the block off. It is there to show the error and for sanitizers, and is no way to build a program.
+- **GCC's UBSan does not report a signed overflow where these options are on**, so not in the emitted C either. To look for one, use Clang, or GCC with `-O1` or `-O0`, `-DOK_NO_GCC_WRAPV` and neither
+  option: the error needs `-O2`.
+
 ## Files
 
 | Call                                 | Result                                         |
@@ -1057,7 +1081,7 @@ cc -std=c11 -DOK_NO_MAIN -include parking.h -c parking.c
 ```
 
 `-include` is optional: it makes the C compiler stop if the header is not up to
-date with the C file. A file that uses `read_at`, `write_at` or `sync` then also needs
+date with the C file. What GCC 14 to 16 need for the C around it is under [GCC 14 to 16](#gcc-14-to-16). A file that uses `read_at`, `write_at` or `sync` then also needs
 `-D_GNU_SOURCE` (or `-D_POSIX_C_SOURCE=200809L`) with `-std=c11`.
 
 Every function of the file has this interface and can be called from C, not only
