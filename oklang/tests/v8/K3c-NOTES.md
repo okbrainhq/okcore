@@ -1,8 +1,8 @@
 # K3c: views of C structs and C constants
 
 Item L10 of the proposal, for `ok` and `ok-opt`: `include`, `extern const`, `extern state`, `state … as`, and the types `Size`, `Char` and `Void`. The guide describes it ("What C declares").
-`src/ok.c` went from 5,784 to 6,101 lines. Nothing of K3d is here: `extern fn` and `extern handle` are errors that name `const` and `state`.
-Built on `df1308c`, the tip of K3b.
+`src/ok.c` went from 5,797 to 6,119 lines. Nothing of K3d is here: `extern fn` and `extern handle` are errors that name `const` and `state`.
+Built on K3b's first tip, `df1308c`, and then put on `f1d99a8`, where K2d and K3b are merged: see "Stage two".
 
 ## The conditions, and where they are met
 
@@ -95,7 +95,7 @@ OK_LAYOUT(OK_APART(struct t, p, b)
 - **`Char[]` and `Void[]` inside a function are a `uint8_t *`.** The first line of the function converts the parameter (`ok_p_x` to `ok_v_x`), `load_buffer` the pointer in a state, `gen_view` an array of `Char`. So indexes, slices, fast copies and helpers are those of `U8`. `gen_arg` converts back, and counts bytes with the checked multiplication.
 - A `Char` that is no element of a buffer is read as `(uint8_t)p->c` and stored through `*(uint8_t *)&p->c`. So nothing depends on the sign of `char`.
 - **`Size`:** a read is `const uint64_t t = p->n; if (t > INT64_MAX) return OK_NARROW;`, in every copy of a loop. A store asks `ok_fits_size` unless the value is known to be 0 to 65535, which is all that C promises about a `size_t`.
-- The `#include` lines of the program come after ours, before everything else that is written, and in the header before `extern "C"`.
+- The `#include` lines of the program come after ours, before everything else that is written, and in the header before `extern "C"`. In the C they stand between two copies of K2d's block, see "Stage two".
 
 ## Where the text was open, and what I chose
 
@@ -115,7 +115,7 @@ OK_LAYOUT(OK_APART(struct t, p, b)
 13. **One state for one struct** in a program, whether `extern` or `as`. The same path in two `include` lines is no error.
 14. **`struct NAME` needs the tag:** a `typedef struct { … } NAME;` cannot be viewed. BreadMix's public structs all have one.
 15. **A header without a function:** views and constants can be a module of their own, without a function, as records can.
-16. **The place of the `#include` lines** is after the ones that `ok` writes. K2d puts its block after them, too. Both reviewers have decided on 2026-12-24 that the block comes before the lines of the program and again behind them: stage two.
+16. **The place of the `#include` lines** is after the ones that `ok` writes. Both reviewers have decided on 2026-12-24 that K2d's block comes before the lines of the program and again behind them, see "Stage two".
 
 Nothing in L10 was found to be contradictory.
 
@@ -125,8 +125,8 @@ Nothing in L10 was found to be contradictory.
   compile with GCC and Clang without a warning, and pass the type check for both macOS targets. (By hand; the tests have `views.h` with the same shapes.) `bm_ring_tx` as `U64` passes on Linux and is refused there: the canary of P0-3 works.
 - **`bm_audio_block.in` and `.out` cannot be viewed:** they are pointers to pointers, and there is no buffer of buffers. The C driver has to hand the channels over one by one, or in a struct like `bm_mix_io`.
 - `extra_inserts` and `in_map` are structs without a name: accessors, as the proposal says.
-- **The block of K2d and `static inline` functions of C headers:** with `#pragma GCC optimize ("wrapv", …)` GCC does not inline a function that was compiled without it into one with it, and a header that comes before the block has such functions.
-  Measured with GCC 16.2.1 on a small accessor in a loop, `-O2` and `-O3`: a call is left; with the two flags for the whole build, as BreadMix will have them, none is. It matters for the accessors of K3d.
+- **`static inline` functions of C headers** are inlined into the emitted functions with GCC 14 to 16, and are protected there, because K2d's block stands before the headers, too. BreadMix keeps `-fwrapv -fwrapv-pointer` for all
+  its C: in other C files, and with a header that is forced in with `-include`, nothing else protects them.
 
 ## Tests
 
@@ -167,13 +167,22 @@ Parameters of C functions can be `struct NAME *`: that is the type of a view alr
 
 **Adapters:** a value in a union is a number that C gives (`bits` in `views.ok`).
 
+**C headers and K2d's block (K3d):**
+
+- `emit_file` prints the block, the headers and the block again, and `wrapv.without_block` refuses every other order. What K3d prints comes behind that.
+- **Do not declare a function of a C header again in the emitted C.** If the header defines it `static inline`, GCC 14 to 16 say "optimization attribute on 'f' follows definition but the attribute doesn't match" (`-Wattributes`, on without any `-W`), and
+  with `-Werror` that is an error. It comes from the second block, also after a header that changes no option: the pragma is a new set of options for GCC even where it says the same. Compare the type instead, as `OK_IS` does. The same happens today if
+  a header defines a host function `static inline`, since `ok` declares those; the guide says not to.
+- **The accessor test of the reviews is K3d's:** an accessor with the shape of PR 126313, called from OkLang: status 3, no call left in a loop, and the machine code of the block alone the same as with both flags. `headers` in `gcc_bounds.py`
+  has the header, its endings, the compilers without one of the blocks and the question whether the function was inlined; only the C behind the emitted file (`HEADER_UNIT`) has to become a call from OkLang.
+
 **Units (K4a):** `includes`, the views and the `extern` constants are printed for the whole program, whether a file uses them or not. For a unit, the views in the types of its functions, and what these contain, are needed; so are all constants that are a size in them. The guards `OK_VIEW_` and `OK_ST_` have the hashes that two units have to agree on. `ok graph` finds two views of one struct by `Record.tag`, which every view and every `as` has. `MAX_RECORDS` counts views, too.
 
 **`PATH += e` (L18):** a `Size` and a `Char` are read by `load`, and stored as in `gen_path_assign`.
 
 ## Gate, stage one
 
-**The gate with plain GCC is still to come.** K3b waits for the repair of GCC PR 126313 (K2d), and K3c is built on K3b. What ran, each target in a clean copy of `77edbff` (this file is the only change after it), each for `ok` and `ok-opt`:
+The gate that counts is that of stage two, below. This one was before K2d, when K3b waited for the repair of GCC PR 126313. What ran, each target in a clean copy of `77edbff` (this file is the only change after it), each for `ok` and `ok-opt`:
 
 | | Clang 23.1.5 (`CC=clang`) | GCC 16.2.1 with `-fwrapv -fwrapv-pointer`, a working aid and not the gate |
 |---|---|---|
@@ -184,8 +193,6 @@ Parameters of C functions can be `struct NAME *`: that is the type of a view alr
 The numbers are exit statuses. `tests/fuzz.py` takes `CC` as the name of one program, so GCC with the two flags was a script that adds them to `/usr/bin/gcc`. Programs in `tests/run.sh` that call `gcc` by name had GCC without them.
 
 With plain GCC, only the new tests ran: `views.py`, and `random_views.py` with 300 programs for each emitter, seed 1: exit status 0. That says nothing about the known failure in `random_fields.py`.
-
-**Stage two:** `git rebase --onto oklang-v08 df1308c` once K2d and K3b are merged, then all targets with plain GCC and with Clang. The rest of its work is in the reviews of the block of K2d.
 
 ## Stage 1.5
 
@@ -198,3 +205,72 @@ The tests that were touched ran in clean copies of `db2a898` (this file is the o
 | `views.py`, as in `make test` | 0 | 0 |
 | `views.py --rounds 600 --seed 1`, as in `make fuzz` | 0 | 0 |
 | `random_views.py`, for `ok` and for `ok-opt` (not touched) | 0, 0 | 0, 0 |
+
+## Stage two
+
+**The rebase.** `git rebase --onto oklang-v08 df1308c`, onto `f1d99a8`. By `git range-diff` the last four of the six commits did not change. Three places collided, and both sides are kept: the line about these tests in `README.md`; the steps of `test` and `fuzz` in
+the `Makefile`, where the views run before `gcc_bounds.py` and `shapes.py`; and the lines of `emit_file` where the block and the headers are printed.
+
+- **Builds of the new tests:** none has flags of its own. `views.py` takes them from `records/run.py`, and `random_views.py` from `random_buffers.py`. So those with sanitizers have `-O1 -DOK_NO_GCC_WRAPV` since the rebase, and `-O2` and `-O3` build the C with the block, as it is emitted.
+- **Comparisons with an older compiler:** these tests have none of their own. `compare.py`, `records/run.py` and `v7/run.py` go through `wrapv.without_block`, which now takes programs with C headers, too.
+
+**The block before and behind.** The start of a program with `include "a/one.h"; include "two.h";`:
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 14 && __GNUC__ <= 16 && !defined(OK_NO_GCC_WRAPV)
+#pragma GCC optimize ("wrapv", "wrapv-pointer") /* GCC PR 126313: these versions can drop a bounds test otherwise */
+#endif
+
+#include "a/one.h"
+#include "two.h"
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 14 && __GNUC__ <= 16 && !defined(OK_NO_GCC_WRAPV)
+#pragma GCC optimize ("wrapv", "wrapv-pointer") /* GCC PR 126313: these versions can drop a bounds test otherwise */
+#endif
+
+#define OK_OK 0
+```
+
+| Condition of the reviews, question 2 | Where it is met |
+|---|---|
+| **Fable 1, Astra 1:** what `wrapv.without_block` accepts, and that it takes out the copies only | `without_block`; `program_headers` in `views.py` |
+| no program headers: once, and the bytes of today | the same; every `.ok` file without `include` and the four kernels against `f1d99a8`, see "Gate" |
+| before the first block only comments, directives and the includes of `ok`, with `<string.h>` and one empty line at the end | `HEAD` has the ten names that `ok` can write |
+| between the two only valid `#include "…"` lines, one or more, and one empty line | `PROGRAM`, the same rule as `parse_include` |
+| behind the last one no `#include` and nothing else of a block | `INCLUDE`, `MARKS` |
+| `wrapv.h` is no directive | `program_headers`: `wrapv.h`, `OK_NO_GCC_WRAPV.h`, `pragma-GCC/optimize.h` and five more, alone and together |
+| **Fable 2, Astra 2:** none, one and several paths, each once, in the order of the program; no block in a header | `program_headers`: 16 programs with 0 to 256 headers, some over three files and with paths that come twice, for both emitters |
+| missing, extra or displaced copies are refused | the same: up to 36 wrong texts for each program |
+| **Fable 3, Astra 2:** a header that ends with `reset_options` or `optimize ("no-wrapv")`; status 3 and no byte changed | `headers` in `gcc_bounds.py`: one of the 99 functions, with 0 to 3 elements, all memory compared, both emitters and both kinds of helpers, `-O0` to `-Os` and with sanitizers |
+| a function of the header with the shape of the error gives 3 and is inlined | the same: one call and a loop, `-O2` and `-O3`, and the name is not in the assembly |
+| a compiler without the second block fails | the same: see the table |
+| **Fable 4, Astra 3:** the guide | "GCC 14 to 16", and the row of `include` in "What C declares" |
+| **Fable 5, Astra 3:** both flags stay for BreadMix, above all with `-include` | the guide; the build with `-include` is in `headers` |
+| K3d: the accessor | left to K3d, see above |
+
+What `headers` finds with GCC 16.2.1, `-O2` and `-O3`, an empty buffer; "wrong" is status 0 and a byte written in front of the buffer, in all 8 builds of that row:
+
+| C | The header ends with | Emitted function | Function of the header |
+|---|---|---|---|
+| as emitted, the block alone or with both flags | anything | 3 | 3, inlined |
+| without the second block | nothing | 3 | 3 |
+| without the second block | `reset_options` or `no-wrapv` | **wrong** | 3 |
+| without the first block | anything | 3 | **wrong** |
+| as emitted, `-DOK_NO_GCC_WRAPV` | anything | **wrong** | **wrong** |
+| as emitted, `-DOK_NO_GCC_WRAPV` and both flags | `no-wrapv` | **wrong** | 3 |
+| as emitted, the header of `ok header` forced in with `-include`, the block alone | anything | 3 | **wrong** |
+| the same with both flags | anything | 3 | 3, inlined |
+
+So a header that switches `wrapv` off defeats the flags on the command line, too, and only the second block helps. The test wants each "wrong" exactly where plain C is wrong with the C compiler, and nothing wrong with others, such as Clang.
+**Only GCC 16.2.1 is on this machine:** with GCC 14 and 15 nothing of this ran here. The test takes any `$CC`.
+
+The function of the header is called from C that includes the emitted file, since OkLang cannot call it before K3d.
+
+**Planted faults of this stage:** 32, one at a time, against `program_headers`: 14 in `ok.c` (one of the blocks left out, both on one side, always two, one behind the float guards, one after each header, one in the header; headers in reverse, one missing, one twice) and 18 in `wrapv.py` (each of its rules left out or loosened).
+31 were found at once. The other one, that nobody asked whether `<string.h>` is the last include of `ok`, has a test now and is found.
+With the compiler that leaves out the second block in the place of the real one, `headers` fails, with the memory of the emitted function changed in front of the buffer. The 120 faults of the stages before were not planted again: the part of `ok.c` that they are in is the same.
+
+**Expectations that changed in stage two:** `gcc_bounds.py` wants the block twice in the C of a program with `include`, and `ok.c` to write it at two places. Older tests want nothing else than before.
