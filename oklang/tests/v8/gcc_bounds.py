@@ -20,6 +20,8 @@ Also
     that shape, which must be inlined, too, and for one of the 99, also if the header ends by switching the options off. A compiler that leaves
     out the second block gives C that is wrong with such a header, and one that leaves out the first gives C in which the function of the header is.
     What the block cannot do is here as well: a header that is forced in with -include, in front of everything,
+  - the same with a function of a C header that OkLang calls ('extern fn'): status 3 for an empty buffer and nothing written, no call left in a loop with -O2
+    and -O3, and with the block alone the same assembly as with both flags,
   - the block is in all C once, right behind the includes, and once more behind the C headers of the program if there are any; it is in no header, and
     all else is byte for byte what a compiler gives that does not write it, for every .ok file here,
   - toolchain.py fails with that compiler if plain C is wrong, and only then,
@@ -90,7 +92,7 @@ fn sink(q: U8[]) { }
 FIELDS_LENGTHS = [(0, 0), (0, -1), (0, 1), (0, 2), (0, 3), (1, 0), (1, 2)]  # whether the pointer is NULL, and the length that is stored
 
 
-# A program with a C header. The header has a function of the wrong shape; what calls it stands behind the emitted C, as there is no other way yet.
+# A program with a C header. The header has a function of the wrong shape. Here C that stands behind the emitted C calls it, and below OkLang does.
 SHAPE = WRONG[0]
 HEADER_PROGRAM = f"""include "shape.h";
 extern state shape_at {{ k: U32 }}
@@ -139,6 +141,49 @@ int main(void) { /* the function, the length, the status, and all memory around 
         memset(x, 0x55, sizeof x);
         const int status = f == 0 ? ok_fn_emitted(x + 16, n, &out) : f == 1 ? call_header(x + 16, n) : call_loop(x + 16, n, 3);
         printf("%s %d %d ", f == 0 ? "emitted" : "header", (int)n, status);
+        for (size_t k = 0; k < sizeof x; k++) printf("%02x", x[k]);
+        puts("");
+    }
+    return 0;
+}
+"""
+
+# Functions of a C header that OkLang calls, once and in a loop. ok tests the length that it gives to header_shape, and GCC then knows more about it and
+# does not have the error; what header_state finds in memory it does not know.
+ACCESSOR_HEADER = HEADER.replace("#if defined(__GNUC__)", """struct shape_buf { uint8_t *x; int64_t n; };
+static inline int header_state(struct shape_buf *b) {
+    const int64_t n = b->n;
+    if (1 > n) return 3;
+    const int64_t hi = n - 1;
+    const int64_t i = 1 > hi ? hi : 1;
+    if (i < 0 || i >= n) return 3;
+    b->x[i] = 9;
+    return 0;
+}
+#if defined(__GNUC__)""", 1)
+ACCESSOR_PROGRAM = f"""include "shape.h";
+extern state shape_buf {{ x: mut U8[] len n, n: I64 }}
+extern fn header_shape(x: mut U8[] len n, n: I64) -> I32;
+extern fn header_state(b: mut shape_buf) -> I32;
+fn sink(q: U8[]) {{ }}
+fn emitted(x: mut U8[]) -> Int {{ {SHAPE} }}
+fn once(x: mut U8[]) -> Int {{ return header_shape(x); }}
+fn loop(x: mut U8[], times: Int) -> Int {{ var all = 0; for k in 0..times {{ all = all | header_shape(x); }} return all; }}
+fn state(b: mut shape_buf) -> Int {{ return header_state(b); }}
+fn states(b: mut shape_buf, y: mut U8[]) -> Int {{ var all = 0; for k in 0..len(y) {{ y[k] = header_state(b); all = all | y[k]; }} return all; }}
+"""
+ACCESSOR_DRIVER = r"""#include "shape-gen.h"
+#include <stdio.h>
+#include <string.h>
+int main(void) { /* the function, the length, the status, the result, and all memory around the buffer */
+    static const char *const names[] = { "emitted", "once", "loop", "state", "states" };
+    for (int f = 0; f < 5; f++) for (int64_t n = 0; n < 4; n++) {
+        uint8_t x[32], y[9];
+        struct shape_buf b = { x + 16, n };
+        int64_t out = 0;
+        memset(x, 0x55, sizeof x);
+        const int status = f == 0 ? ok_fn_emitted(x + 16, n, &out) : f == 1 ? ok_fn_once(x + 16, n, &out) : f == 2 ? ok_fn_loop(x + 16, n, 3, &out) : f == 3 ? ok_fn_state(&b, &out) : ok_fn_states(&b, y, 9, &out);
+        printf("%s %d %d %d ", names[f], (int)n, status, (int)out);
         for (size_t k = 0; k < sizeof x; k++) printf("%02x", x[k]);
         puts("");
     }
@@ -461,7 +506,7 @@ class Tests:
         (self.tmp / "shape.ok").write_text(HEADER_PROGRAM)
         (self.tmp / "shape-driver.c").write_text(HEADER_DRIVER)
         for name, end in ENDINGS.items():
-            (self.tmp / name).mkdir()
+            (self.tmp / name).mkdir(exist_ok=True)
             (self.tmp / name / "shape.h").write_text(HEADER.replace("@END@", end))
         compilers = {"as it is": "", "without the second block": "-no-second", "without the first block": "-no-first"}
         for ok, fault in itertools.product(EMITTERS, compilers.values()):
@@ -521,6 +566,63 @@ class Tests:
             print(f"a program with a C header: {len(want)} calls in each of {len(jobs)} builds. As emitted none is wrong, and with -O2 and -O3 the function of the header is inlined, however the header ends")
             for (compiler, lane, end, f), n in sorted(seen.items()):
                 print(f"  wrong with -O2 and -O3: {compiler}, {lane}, a header that ends with {end}: the {f} function, in {n} builds")
+
+    def accessors(self):
+        """A function of a C header with the shape of the error, called from OkLang."""
+        before = base.failures
+        (self.tmp / "call.ok").write_text(ACCESSOR_PROGRAM)
+        (self.tmp / "call-driver.c").write_text(ACCESSOR_DRIVER)
+        for name, end in ENDINGS.items():
+            (self.tmp / name).mkdir(exist_ok=True)
+            (self.tmp / name / "shape.h").write_text(ACCESSOR_HEADER.replace("@END@", end))
+        compilers = {"as it is": "", "without the first block": "-no-first"}
+        for ok, fault in itertools.product(EMITTERS, compilers.values()):
+            for command, end in ("emit", "c"), ("header", "h"):
+                status, code, message = self.emit(f"{ok}{fault}", self.tmp / "call.ok", command)
+                if status != 0:
+                    sys.exit(f"gcc_bounds: {message}")
+                (self.tmp / (f"{ok}{fault}-call.c" if end == "c" else "shape-gen.h")).write_text(code)
+        want = []
+        for f, n in itertools.product(("emitted", "once", "loop", "state", "states"), range(4)):
+            after = b"\x55" * 16 + bytes(9 if k == min(1, n - 1) else 0x55 for k in range(n)) + b"\x55" * (16 - n)
+            want.append((f, n, 3 if f == "emitted" and n == 0 else 0, 3 if f != "emitted" and n == 0 else 0, after.hex()))
+
+        def one(job):
+            compiler, ok, helpers, mode, end, lane = job
+            at, unit = self.tmp / "-".join(map(str, ["call", *job])).replace(" ", "_"), self.tmp / f"{ok}{compilers[compiler]}-call.c"
+            flags = [*C_FLAGS, *MODES[mode], *helpers, *self.lanes[lane], "-I", self.tmp / end, "-DOK_NO_MAIN"]
+            compiled(CC, *flags, "-I", self.tmp, "-o", at, self.tmp / "call-driver.c", unit)
+            r = run(at)
+            got = [(line.split()[0], *map(int, line.split()[1:4]), line.split()[4]) for line in r.stdout.splitlines()]
+            check(r.returncode == 0 and not r.stderr and len(got) == len(want), f"a function of a C header, {job}: {r.returncode}\n{r.stderr[:2000]}")
+            compiled(CC, *flags, "-S", "-o", f"{at}.s", unit)
+            return job, [(w, g) for w, g in zip(want, got) if w != g], pathlib.Path(f"{at}.s").read_text()
+
+        jobs, seen, same, assembly = [job for job in itertools.product(compilers, EMITTERS, HELPERS, MODES, ENDINGS, self.lanes) if job[0] == "as it is" or job[5] == "the block alone"], collections.Counter(), 0, {}
+        for job, wrong, text in self.pool.map(one, jobs):
+            compiler, ok, helpers, mode, end, lane = job
+            about = f"a function of a C header that ends with {end}, called from OkLang, {ok}{' ' + helpers[0] if helpers else ''} {mode}, {lane}, {compiler}"
+            tell = "\n  ".join(f"{w[0]}, {w[1]} elements: status {g[2]}, result {g[3]}, memory {g[4]}" for w, g in wrong[:4])
+            block, flags, which = wrapv.OFF not in self.lanes[lane], set(wrapv.FLAGS) <= set(self.lanes[lane]), {w[0] for w, _ in wrong}
+            check(all(w[1] == 0 for w, _ in wrong) and (self.plain_wrong[mode] or not wrong), f"{about}: wrong in another way, or plain C is right\n  {tell}")
+            if block and compiler == "as it is":
+                check(not wrong, f"{about}: {sorted(which)}\n  {tell}")
+                if mode in ("-O2", "-O3"):
+                    check("header_s" not in text, f"{about}: the function of the header is not inlined")
+                if mode != "sanitized":  # -g writes down the flags
+                    assembly[ok, bool(helpers), mode, end, lane] = text
+            elif mode in ("-O2", "-O3") and self.plain_wrong[mode] and not flags and compiler != "as it is":
+                check({"state", "states"} <= which <= {"once", "loop", "state", "states"}, f"{about}: wrong is {sorted(which)}: this test does not see the error\n  {tell}")
+            for f in which:
+                seen[compiler, lane, end, f] += 1
+        for (*job, lane), text in assembly.items():
+            if lane == "both":
+                check(assembly[(*job, "the block alone")] == text, f"a function of a C header, {job}: the block alone gives other machine code than both flags")
+                same += 1
+        if base.failures == before:
+            print(f"a function of a C header that OkLang calls: {len(want)} calls in each of {len(jobs)} builds. As emitted none is wrong, and with -O2 and -O3 no call of it is left; in {same} pairs of builds the block alone gives the machine code of both flags")
+            for (compiler, lane, end, f), n in sorted(seen.items()):
+                print(f"  wrong: {compiler}, {lane}, a header that ends with {end}: {f}, in {n} builds")
 
     def text(self):
         """The block is all that is new in the C."""
@@ -593,7 +695,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ok-test-") as folder:
         tests = Tests(pathlib.Path(folder))
         tests.plain()
-        for step in tests.functions, tests.fields, tests.headers, tests.text, tests.planted_fault, tests.overflow:
+        for step in tests.functions, tests.fields, tests.headers, tests.accessors, tests.text, tests.planted_fault, tests.overflow:
             step()
     print(f"{base.failures} failed" if base.failures else "ok")
     return base.failures != 0

@@ -1,0 +1,149 @@
+// Functions of C with every kind of parameter and result, for extern_host.c.
+include "extern_host.h";
+
+extern handle xh_file;
+extern handle const xh_node;
+extern handle xh_tree;
+extern const XH_MANY = 70000;
+extern state xh_desk { count: U32, mem: F32[8], file: xh_file, spare: nullable xh_file, fixed: const xh_file, root: xh_node, out: mut F32[] len frames, frames: Size }
+
+extern fn xh_numbers(a: U8, b: I8, c: U16, d: I16, e: U32, f: I32, g: U64, h: I64, i: Size, j: Char, k: Bool, l: F32, m: F64, n: Text);
+extern fn xh_bytes(in: Void[] len n, n: Size, out: mut Void[] len m, m: U16);
+extern fn xh_pair(a: F32[] len n, b: F32[] len n, n: I8);
+extern fn xh_three(n: I64, a: F32[] len n, b: mut F32[] len n, c: F32[] len n, by: F32);
+extern fn xh_digest(out: mut U8[20], in: Char[3]);
+extern fn xh_count8(x: U8[] len n, n: U8);
+extern fn xh_count32(x: F32[] len n, n: U32);
+extern fn xh_counti32(x: F32[] len n, n: I32);
+extern fn xh_count64(x: F32[] len n, n: U64);
+extern fn xh_counti64(x: F32[] len n, n: I64);
+extern fn xh_size(x: F32[] len n, n: Size);
+extern fn xh_order(a: U8, f: xh_file, x: F32[2], n: U8, y: F32[] len n, b: I8);
+extern fn xh_two(a: Void[] len n, b: Void[] len n, n: Size);
+extern fn xh_nothing();
+
+extern fn xh_u8() -> U8;
+extern fn xh_i8() -> I8;
+extern fn xh_u16() -> U16;
+extern fn xh_i16() -> I16;
+extern fn xh_u32() -> U32;
+extern fn xh_i32() -> I32;
+extern fn xh_u64() -> U64;
+extern fn xh_i64() -> I64;
+extern fn xh_a_size() -> Size;
+extern fn xh_char() -> Char;
+extern fn xh_bool() -> Bool;
+extern fn xh_f32() -> F32;
+extern fn xh_f64() -> F64;
+extern fn xh_text() -> Text;
+extern fn xh_open() -> xh_file;
+extern fn xh_find() -> nullable xh_node;
+extern fn xh_next(kind: U32) -> U32;
+extern fn xh_worse(error: I32) -> I32;
+
+extern fn xh_use(f: xh_file);
+extern fn xh_maybe(f: nullable xh_file);
+extern fn xh_look(n: xh_node) -> I32;
+extern fn xh_grow(t: xh_tree) -> I32;
+extern fn xh_view(t: xh_tree) -> xh_node;
+extern fn xh_same(a: xh_node, b: xh_node) -> Bool;
+extern fn xh_work(d: mut xh_desk, f: xh_file, what: I32) -> I64;
+extern fn xh_twice(x: I32) -> I32;
+
+// Arguments.
+fn xo_numbers(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, k: Bool, l: F32, m: F64, n: Text) { xh_numbers(a, b, c, d, e, f, g, h, i, j, k, l, m, n); }
+fn xo_constants() { xh_numbers(255, -128, 65535, -32768, 4294967295, -2147483648, -1, -9223372036854775808, 9223372036854775807, 200, true, 0.5, -0.25, "a\"b"); }
+fn xo_bytes(in: F32[], from: Int, to: Int, out: mut U16[]) { xh_bytes(in[from..to], out); }
+fn xo_text(t: Text, out: mut U8[]) { xh_bytes(bytes(t), out); }
+fn xo_pair(a: F32[], b: F32[], n: Int) { xh_pair(a[0..n], b); }
+fn xo_three(a: F32[], b: mut F32[], c: F32[]) { xh_three(a, b, c, 2.0); }
+fn xo_one(a: mut F32[]) { xh_three(a, a, a, 0.5); }
+fn xo_digest(out: mut U8[], in: U8[], n: Int) { xh_digest(out[1..n], in); }
+fn xo_arrays() -> Int { var h: U8[20]; var s: U8[3]; var x: F32[4]; fill(s, 65); xh_digest(h, s); xh_pair(x, x); xh_three(x, x, x[0..4], 1.0); return h[0] + h[19]; }
+fn xo_short() { var h: U8[19]; var s: U8[3]; xh_digest(h, s); }
+fn xo_short_slice() { var h: U8[24]; var s: U8[3]; xh_digest(h[4..20], s); }
+fn xo_two() { var x: F32[8]; var y: U8[8]; xh_two(x, y); }
+fn xo_two_same() { var x: F32[8]; var y: U8[32]; xh_two(x, y); }
+fn xo_most() { var x: U8[255]; xh_count8(x); }
+fn xo_too_many() { var x: U8[256]; xh_count8(x); }
+fn xo_differ() { var x: F32[4]; var y: F32[3]; xh_pair(x, y); }
+fn xo_count8(x: U8[]) { xh_count8(x); }
+fn xo_count32(x: F32[]) { xh_count32(x); }
+fn xo_counti32(x: F32[]) { xh_counti32(x); }
+fn xo_count64(x: F32[]) { xh_count64(x); }
+fn xo_counti64(x: F32[]) { xh_counti64(x); }
+fn xo_size(x: F32[]) { xh_size(x); }
+fn xo_part(x: F32[], n: Int) { xh_count32(x[0..n]); }
+fn xo_twice(x: Int) -> Int { return xh_twice(x); }
+
+// Everything is computed first, from left to right, then tested in the order of the parameters, and then C is called, or not.
+fn note(log: mut U8[], k: Int, v: Int) -> Int { log[log[0] + 1] = k; log[0] = log[0] + 1; return v; }
+fn xo_order(log: mut U8[], a: Int, f: nullable xh_file, x: F32[], y: F32[], b: Int) { xh_order(note(log, 1, a), f, x[0..note(log, 2, len(x))], y[note(log, 3, 0)..len(y)], note(log, 4, b)); }
+
+// Results.
+fn xo_u8() -> Int { return xh_u8(); }
+fn xo_i8() -> Int { return xh_i8(); }
+fn xo_u16() -> Int { return xh_u16(); }
+fn xo_i16() -> Int { return xh_i16(); }
+fn xo_u32() -> Int { return xh_u32(); }
+fn xo_i32() -> Int { return xh_i32(); }
+fn xo_u64() -> Int { return xh_u64(); }
+fn xo_i64() -> Int { return xh_i64(); }
+fn xo_a_size() -> Int { return xh_a_size(); }
+fn xo_char() -> Int { return xh_char(); }
+fn xo_at_u8() -> Int { var t: U8[128]; return t[xh_u8()]; }
+fn xo_at_i8() -> Int { var t: U8[128]; return t[xh_i8()]; }
+fn xo_at_char() -> Int { var t: U8[128]; return t[xh_char()]; }
+fn xo_at_u16() -> Int { var t: U8[32768]; return t[xh_u16()]; }
+fn xo_at_i16() -> Int { var t: U8[32768]; return t[xh_i16()]; }
+fn xo_put_u32() -> Int { var t: I32[1]; t[0] = xh_u32(); return t[0]; }
+fn xo_put_i32() -> Int { var t: U32[1]; t[0] = xh_i32(); return t[0]; }
+fn xo_add_u64() -> Int { return xh_u64() + 1; }
+fn xo_add_i64() -> Int { return xh_i64() + 1; }
+fn xo_add_size() -> Int { return xh_a_size() + 1; }
+fn xo_bool() -> Bool { return xh_bool(); }
+fn xo_f32() -> F32 { return xh_f32(); }
+fn xo_f64() -> F64 { return xh_f64(); }
+fn xo_a_text() -> Text { return xh_text(); }
+fn xo_drop_text() { drop xh_text(); }
+fn xo_drop_size() { drop xh_a_size(); }
+fn xo_twelve() -> Int { return xh_u8() + xh_i8() * 1000; }
+fn xo_kinds(k: Int) -> Int { return xh_next(xh_next(k) + 1); }
+fn xo_errors(e: Int) -> Int { return xh_worse(e); }
+
+// Handles.
+fn use2(f: xh_file) { xh_use(f); }
+fn xo_open() { xh_use(xh_open()); }
+fn xo_drop_open() { drop xh_open(); }
+fn xo_find() -> Bool { return is_null(xh_find()); }
+fn xo_let() -> Int { let n: xh_node = xh_find(); return xh_look(n); }
+fn xo_found() -> Int { let n = xh_find(); if is_null(n) { return -1; } return xh_look(n); }
+fn xo_plain(f: xh_file) { xh_maybe(f); }
+fn xo_nullable(f: nullable xh_file) { xh_maybe(f); }
+fn xo_needed(f: nullable xh_file) { xh_use(f); }
+fn xo_passed(f: nullable xh_file) { use2(f); }
+fn xo_widened(f: xh_file) -> Bool { let g: nullable xh_file = f; return is_null(g); }
+fn xo_field(d: xh_desk) { xh_use(d.file); }
+fn xo_spare(d: xh_desk) { xh_use(d.spare); }
+fn xo_fixed(d: xh_desk) { xh_use(d.fixed); }
+fn xo_field_to_any(d: xh_desk) { xh_maybe(d.file); }
+fn xo_spare_to_any(d: xh_desk) { xh_maybe(d.spare); }
+fn xo_ask(d: xh_desk) -> Bool { return is_null(d.spare); }
+fn xo_root(d: xh_desk) -> Int { let r = d.root; return xh_look(r) * 10 + xh_look(d.root); }
+fn xo_tree(t: xh_tree) -> Int { let n = xh_view(t); let a = xh_look(n); drop xh_grow(t); return a * 1000 + xh_look(n); }
+fn xo_same(t: xh_tree, d: xh_desk) -> Bool { return xh_same(xh_view(t), d.root); }
+
+// What C changes during a call is seen where it is read again, and what has a name keeps its value.
+fn xo_seen(d: mut xh_desk, what: Int) -> F64 {
+    let count = d.count; let first = d.mem[1]; let f = d.file;
+    d.mem[1] = 10.0;
+    let r = xh_work(d, d.file, what);
+    xh_use(f);
+    return f64(count) * 1000000.0 + f64(first) * 10000.0 + f64(d.mem[1]) * 100.0 + f64(d.count) + f64(r) * 0.125;
+}
+fn xo_sum(d: mut xh_desk, what: Int) -> Int { return d.count * 1000 + xh_work(d, d.file, what) * 0 + d.count; }
+fn xo_length(d: mut xh_desk, what: Int) -> Int { d.out[2] = 1.0; drop xh_work(d, d.file, what); d.out[2] = d.out[2] + 1.0; return len(d.out); }
+fn fill2(x: mut F32[], d: mut xh_desk, what: Int) { drop xh_work(d, d.file, what); for i in 0..len(x) { x[i] = f32(i); } }
+fn xo_view(d: mut xh_desk, what: Int) { fill2(d.out, d, what); }
+fn xo_inner(d: mut xh_desk, n: Int) -> Int { d.count = d.count + n; if n == 0 { return d.count / n; } return d.count; }
+fn xo_loop(d: mut xh_desk, x: mut F32[]) { for i in 0..len(x) { x[i] = f32(d.count); drop xh_work(d, d.file, 1); } }

@@ -4,7 +4,7 @@ the same in Python."""
 F = "\nfn f() { }"
 PATH = "the path of a C header is relative, with letters, digits, '_', '-', '.' and '/', and no part of it is empty or starts with '.'"
 NO_HEADER = 'expected the path of a C header, such as "lib/mixer.h", but found '
-WHAT = "expected 'const' or 'state' after 'extern' but found "
+WHAT = "expected 'const', 'state', 'handle' or 'fn' after 'extern' but found "
 OWN = "names that start with ok_ or OK_ belong to the C that ok writes"
 FIELD = "a field of a state must be Bool, F32, F64, U8, I8, U16, I16, U32, I32, U64, I64, Size, Char, a state declared above, or an array of one of these, but found "
 OLD_FIELD = FIELD.replace("Size, Char, ", "")
@@ -32,7 +32,7 @@ DECLARATIONS = [  # in the first line: (declaration, column, message)
     ("include breadmix;", 9, NO_HEADER + "'breadmix'"), ("include;", 8, NO_HEADER + "';'"), ("include <stdio.h>;", 9, NO_HEADER + "'<'"), ('include "a.h"', "2:1", "expected ';' but found 'fn'"), ('include "a.h", "b.h";', 14, "expected ';' but found ','"),
     *((f'include "{path}";', 9, PATH) for path in ("", "/usr/include/stdio.h", "../x.h", "a/../x.h", "a//x.h", "a/", "a/.h", ".x.h", "./x.h", "a b.h", " a.h", "a.h ", r"a\\b.h", r'a.h\"\n#error x', r"a.h\n", r"a\t.h", "<stdio.h>", "a.h>", "é.h", "a%d.h", "a??/b.h", "a'b.h", "a*/b.h", "C:x.h", "a.h;", "a#b.h", "$a.h", "~/a.h")),
     # extern: what it is for, and what it is not (yet)
-    ("extern fn f(a: Int) -> Int;", 8, WHAT + "'fn'"), ("extern handle h;", 8, WHAT + "'handle'"), ("extern record R { x: Int }", 8, WHAT + "'record'"), ("extern host fn f(c: Host);", 8, WHAT + "'host'"), ("extern;", 7, WHAT + "';'"), ('extern include "x.h";', 8, WHAT + "'include'"),
+    ("extern rt fn f();", 8, WHAT + "'rt'"), ("extern record R { x: Int }", 8, WHAT + "'record'"), ("extern host fn f(c: Host);", 8, WHAT + "'host'"), ("extern;", 7, WHAT + "';'"), ('extern include "x.h";', 8, WHAT + "'include'"),
     ("extern const X;", 15, "expected '=' but found ';'"), ("extern const X = 0.5;", 18, EXTERN), ("extern const X = -1e3;", 18, EXTERN), ('extern const X = "a";', 18, EXTERN), ("const Y = 0.5; extern const X = Y;", 33, "a float constant is one literal"),
     ("extern const X: U8[2] = [1, 2];", 15, "expected '=' but found ':'"), ("extern const X = 1 / 0;", 20, "division by zero in a constant"), ("extern const X = Y;", 18, "unknown name 'Y'"), ("extern const X = true;", 18, "a constant is an Int, a Text or a float literal, but this value is Bool"),
     ("extern const X = 1; const X = 2;", 27, "constant 'X' is already declared at line 1, column 14"), ("extern const X = 1; extern const X = 1;", 34, "constant 'X' is already declared at line 1, column 14"), ("extern const X = 1; extern state X { a: U8 }", 34, "'X' cannot be the name of a constant and of a state"),

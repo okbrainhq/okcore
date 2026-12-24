@@ -1,0 +1,121 @@
+// What a port of BreadMix does with C: it reads a parsed document, a file and control messages, and writes a document. externs.c does the
+// same in C and compares. The bindings of a C header belong into a file of their own, where a reviewer finds them; see the guide.
+include "externs.h";
+
+extern const BM_ERR_IO = -5;
+extern const BM_MAX_TRACKS = 8;
+extern const BM_CTL_PARAM = 1;
+
+extern handle const bm_json;
+extern handle bm_json_out;
+extern handle bm_file;
+
+extern fn bm_json_get(v: nullable bm_json, key: Text) -> nullable bm_json;
+extern fn bm_json_len(v: nullable bm_json) -> Size;
+extern fn bm_json_at(v: nullable bm_json, i: Size) -> nullable bm_json;
+extern fn bm_json_num(v: nullable bm_json, dflt: F64) -> F64;
+extern fn bm_json_bool(v: nullable bm_json, dflt: Bool) -> Bool;
+extern fn bm_json_int(v: nullable bm_json, lo: I64, hi: I64, out: mut I64[1]) -> Bool;
+extern fn ex_json_text(v: nullable bm_json, out: mut Char[] len size, size: Size) -> I64;
+
+extern fn bm_json_begin_object(o: bm_json_out);
+extern fn bm_json_end_object(o: bm_json_out);
+extern fn bm_json_key(o: bm_json_out, key: Text);
+extern fn bm_json_put_num(o: bm_json_out, v: F64);
+extern fn bm_json_put_strn(o: bm_json_out, s: Char[] len len, len: Size);
+
+extern fn bm_file_pread(f: bm_file, buf: mut Void[] len n, n: Size, offset: U64) -> I64;
+extern fn bm_file_pwrite(f: bm_file, buf: Void[] len n, n: Size, offset: U64) -> I32;
+extern fn bm_strerror(err: I32) -> Text;
+
+extern fn bm_db_to_gain(db: F32) -> F32;
+extern fn bm_param_is_automatable(p: U32) -> Bool;
+
+extern state bm_ctl_msg { frame: U64, type: U16, param: U8, strip: U16 }
+extern fn ex_msg_bits(m: bm_ctl_msg) -> U32;
+
+extern state ex_track { gain: F32, pan: F32, mute: Bool, name: Char[16], name_len: U8, color: I64 }
+state Mixer as ex_mixer { tracks: ex_track[BM_MAX_TRACKS], count: U32, automated: U32, log: nullable bm_file, at: U64 }
+
+// { "tracks": [ { "gain_db": -3.5, "pan": 0.25, "mute": true, "name": "kick", "color": 7 }, ... ] }
+fn ex_track_from_json(t: mut ex_track, v: bm_json) {
+    var color: I64[1];
+    t.gain = bm_db_to_gain(f32(bm_json_num(bm_json_get(v, "gain_db"), 0.0)));
+    t.pan = f32(bm_json_num(bm_json_get(v, "pan"), 0.0));
+    t.mute = bm_json_bool(bm_json_get(v, "mute"), false);
+    let n = ex_json_text(bm_json_get(v, "name"), t.name);
+    t.name_len = max(n, 0);
+    t.color = if bm_json_int(bm_json_get(v, "color"), 0, 0xFFFFFF, color) then color[0] else -1;
+}
+
+fn ex_load(m: mut Mixer, root: bm_json) -> Int {
+    let tracks = bm_json_get(root, "tracks");
+    if is_null(tracks) { return -1; }
+    let n = min(bm_json_len(tracks), BM_MAX_TRACKS);
+    for i in 0..n {
+        let v = bm_json_at(tracks, i);
+        if is_null(v) { return -2; }
+        ex_track_from_json(m.tracks[i], v);       // v can be NULL by its type, and is tested once more here
+    }
+    m.count = n;
+    return n;
+}
+
+fn ex_save(m: Mixer, o: bm_json_out) {
+    bm_json_begin_object(o);
+    for i in 0..min(m.count, BM_MAX_TRACKS) {
+        ref t = m.tracks[i];
+        bm_json_key(o, "gain");
+        bm_json_put_num(o, f64(t.gain));
+        bm_json_key(o, "name");
+        bm_json_put_strn(o, t.name[0..t.name_len]);
+    }
+    bm_json_end_object(o);
+}
+
+fn u32_at(b: U8[], at: Int) -> Int { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24); }
+
+// Fills the buffer from a file, however little a read gives. The number of bytes, or a negative error.
+fn ex_read(f: bm_file, buf: mut U8[], offset: Int) -> Int {
+    var done = 0;
+    for pass in 0..len(buf) {
+        let got = bm_file_pread(f, buf[done..len(buf)], offset + done);
+        if got < 0 { return got; }
+        if got == 0 { break; }
+        done = done + got;
+        if done == len(buf) { break; }
+    }
+    return done;
+}
+
+fn ex_put(to: mut U8[], from: U8[]) {
+    fill(to, 0);
+    for i in 0..min(len(to) - 1, len(from)) { to[i] = from[i]; }
+}
+
+fn ex_check_header(f: bm_file, error: mut U8[]) -> Int {
+    var h: U8[12];
+    let got = ex_read(f, h, 4);
+    if got < 0 {
+        ex_put(error, bytes(bm_strerror(got)));
+        return got;
+    }
+    return if got == 12 and h[0] == 0x52 then u32_at(h, 4) else -1;
+}
+
+// A message that changes a gain, and a line in the log if there is one.
+fn ex_apply(m: mut Mixer, msg: bm_ctl_msg) -> Int {
+    if msg.type != BM_CTL_PARAM or msg.strip >= m.count or not bm_param_is_automatable(msg.param) { return 0; }
+    m.tracks[msg.strip].gain = bm_db_to_gain(f32_from_bits(ex_msg_bits(msg)));
+    m.automated = m.automated + 1;
+    if is_null(m.log) { return 1; }
+    var line: U8[4];
+    line[0] = msg.param; line[1] = msg.strip & 255; line[2] = m.automated & 255; line[3] = 10;
+    let rc = bm_file_pwrite(m.log, line, m.at);
+    if rc != 0 { return rc; }
+    m.at = m.at + 4;
+    return 1;
+}
+
+// A function of the header in a loop: it is inlined, and nothing is tested in the loop.
+fn ex_gains(db: F32[], out: mut F32[]) { for i in 0..len(db) { out[i] = bm_db_to_gain(db[i]); } }
