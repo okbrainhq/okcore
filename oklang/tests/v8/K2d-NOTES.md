@@ -104,3 +104,10 @@ No status, result or message that a test expected is another one.
 
 - Buffer fields (K3b) are not on this branch, so there is no test of an effective empty buffer from a field. K3b's own `random_fields.py`, seed 1, is that test, once it has taken this in.
 - BreadMix: vendoring, its flags, a probe, the scan of its C, and G0 with GCC.
+
+## Found on the way
+
+Both are in tests, at `0c5997e`, with other seeds than 1, and neither is a wrong result.
+
+1. `make fuzz SEED=2 CC=gcc` failed in `tests/fuzz.py`, with both emitters: `-Werror=aggressive-loop-optimizations` for a fast copy that cannot be reached. It passes `-Wno-aggressive-loop-optimizations` now, as `random_buffers.py` and `random_states.py` do.
+2. `make fuzz SEED=3` failed in `tests/v8/random_loops.py`, with both emitters: the generator put a jump at the end of both branches of an `if` and more statements behind it, which `ok` refuses. It leaves the second jump out now. The random numbers are used as before, so the programs that were valid stay the same but for that jump.

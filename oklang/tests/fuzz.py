@@ -583,10 +583,11 @@ def main():
 
     failed = False
     # Not worth stopping for: random programs compare a name with itself, assign it to itself and use indexes near
-    # 2^63, and GCC sometimes thinks that a value is used although the check before it has returned.
+    # 2^63, and GCC sometimes thinks that a value is used although the check before it has returned. It also warns
+    # of overflow in a loop that cannot be reached (`if n != n`).
     strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option",
               "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-array-bounds", "-Wno-stringop-overflow",
-              "-Wno-stringop-overread", "-Wno-maybe-uninitialized"]
+              "-Wno-stringop-overread", "-Wno-maybe-uninitialized", "-Wno-aggressive-loop-optimizations"]
     for tag, flags in (("san", SANITIZE), ("o3", "-O3")):
         def build(source):
             run = subprocess.run([a.cc, *strict, *flags.split(), "-c", source, "-o", f"{source}.{tag}.o"],
