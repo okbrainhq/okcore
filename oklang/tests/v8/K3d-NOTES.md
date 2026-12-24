@@ -2,7 +2,7 @@
 
 Item L13 of the proposal, for `ok` and `ok-opt`: `extern fn`, `extern handle` and `nullable`, with the approved `extern handle const` ([ADDENDA.md](../../proposals/v0.8/ADDENDA.md), A4). The guide describes it ("Functions of C").
 `src/ok.c` went from 6,119 to 6,496 lines. Nothing of K4a or K4b is here: `extern rt fn` is an error that names what can stand after `extern`.
-Built on `3d758c8`, the last commit of K3c.
+Built on `3d758c8`, the last commit of K3c with code, and then put on `oklang-v08` at `0af1a0f`, where K3c is merged (`4013252`) and the reviews are filed. No older code changed between the two.
 
 **No syntax goes beyond the approved texts.** What was open in them is under "Where the text was open".
 
@@ -147,7 +147,20 @@ No status, result or message that a test expected is another one, but for that o
 but for the same message.
 **The C of the four kernels of G0 is byte for byte that of `3d758c8`,** from both emitters, and so are their headers.
 
-@GATE@
+## Gate
+
+Each target in a clean copy of `40c4adf`, on top of `oklang-v08` at `0af1a0f`; this file is the only change after it. Each for `ok` and `ok-opt`, with plain GCC 16.2.1 and with Clang 23.1.5. Exit statuses:
+
+| | GCC 16.2.1 | Clang 23.1.5 |
+|---|---|---|
+| `make test` | 0 | 0 |
+| `make test-v5`, `test-v6`, `test-v7` | 0, 0, 0 | 0, 0, 0 |
+| `make fuzz` | 0 | 0 |
+| `make toolchain` | 0 | 0 |
+
+An earlier run of the gate failed in `make test` and `make fuzz`: older tests took the example of the guide, which is two files, for programs of one file. The guide changed for that, and no test.
+
+Beside the gate, `random_externs.py` with 250 programs and 60 calls each, for the seeds 21 and 31 to 34, both emitters and both C compilers: no difference and no warning. The C of 2,750 more random programs compiles with both, for both emitters, without a warning.
 
 ## What K4a and K4b can rely on
 
