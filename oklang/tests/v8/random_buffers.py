@@ -8,7 +8,8 @@ numbers twice: as C, and as Python that follows the rules and knows nothing of t
 and every element must agree, also after a runtime error, when buffers of one type overlap, and when empty ones are NULL.
 
 The C runs with sanitizers and with -O3; with sanitizers also with every preflight made to fail, and with every
-question whether a loop can compute in int32_t answered with no.
+question whether a loop can compute in int32_t answered with no. And then the C of two other builds of src/ok.c, with
+OKLANG_PREFLIGHT=1, which puts no test before the loop around, and with 0, where each loop has one copy with all checks.
 
   --programs N --cases N --seed N   how much, and which (default 60, 40, 1)
   --ok PATH    compiler (./ok)      --cc CC    C compiler (cc)
@@ -20,6 +21,7 @@ import os
 import pathlib
 import random
 import re
+import shlex
 import struct
 import subprocess
 import sys
@@ -372,6 +374,44 @@ class Program(random_loops.NewProgram):
             self.line(depth + 1, f"{c}[{index[0]}] = {value[0]};", f"{c}.put({index[1]}, {value[1]})")
         self.line(depth, "}", "    pass")
 
+    def nest(self, depth):
+        """A short loop around another one, whose tests can go before it: with bounds and a base that have 32 or 64 bits in C, and do or do not change."""
+        r = self.r
+        b = self.buffer(writable=True)
+        if not self.kinds[b][1]:
+            return
+        i, j, v = self.new("i"), self.new("i"), self.new("x")
+
+        def bound(about):
+            x = r.random()
+            if x < 0.3:
+                return about
+            e = self.limit(self.name() if x < 0.6 else about, self.number(-2**31), self.number(2**31 - 1)) if x < 0.85 else self.name()  # an int32_t, or not
+            n = self.new("t")
+            self.line(depth, f"let {n} = {e[0]};", f"{n} = {e[1]}")
+            return n, n
+        start = bound(self.number(r.choice([0, 0, 0, 3, -2**31, -2**31 - 1])))
+        end = bound(r.choice([(f"len({b})", f"{b}.length"), self.number(r.choice([9, 12, 2**32]))]))
+        base = self.number(0) if r.random() < 0.6 else self.name()
+        self.line(depth, f"var {v} = {base[0]};", f"{v} = {base[1]}")
+        passes, left, word = r.choice([2, 3]), r.choice([0, 1]), r.choice(["break", "continue"])
+        self.line(depth, f"for {i} in 0..{passes} {{", f"for {i} in loop(0, {passes}):")
+        if r.random() < 0.3:
+            self.line(depth + 1, f"if {i} == {left} {{ {word}; }}", f"if {i} == {left}: {word}")
+        change = self.arith("+", (v, v), self.number(r.choice([1, -1, 2])))
+        early = r.random() < 0.4
+        if early:
+            self.line(depth + 1, f"{v} = {change[0]};", f"{v} = {change[1]}")
+        self.line(depth + 1, f"for {j} in {start[0]}..{end[0]} {{", f"for {j} in loop({start[1]}, {end[1]}):")
+        for _ in range(r.randint(1, 3)):
+            index = r.choice([lambda: (j, j), lambda: self.arith("-", (j, j), start), lambda: self.arith("+", (v, v), (j, j)), lambda: self.arith("+", self.arith("*", (i, i), (i, i)), (j, j)), lambda: self.arith("+", (j, j), self.name())])()
+            value = self.number(r.randint(0, 15)) if r.random() < 0.6 else self.bits("&", self.element(index, b), self.number(127))
+            self.line(depth + 2, f"{b}[{index[0]}] = {value[0]};", f"{b}.put({index[1]}, {value[1]})")
+        self.line(depth + 1, "}", "    pass")
+        if not early and r.random() < 0.6:
+            self.line(depth + 1, f"{v} = {change[0]};", f"{v} = {change[1]}")
+        self.line(depth, "}", "    pass")
+
     def move(self, depth):
         r = self.r
         t = r.choice(list(CODES))
@@ -400,6 +440,9 @@ class Program(random_loops.NewProgram):
         r = self.r
         marks, kinds = (len(self.ints), len(self.vars), len(self.indexes), len(self.reals)), dict(self.kinds)
         for _ in range(count + r.randint(0, 1)):
+            if loops < 2 and self.loops < 6 and self.buffers and self.ints and r.random() < 0.06:
+                self.loops += 2
+                self.nest(depth)
             x = r.random()
             if x < 0.05 and depth < 4:
                 self.declare(depth)
@@ -596,11 +639,14 @@ int main(int argc, char **argv) {
     return bad != 0;
 }
 """
-VARIANTS = {  # how the C is changed, and the flags
-    "san": (lambda c: guarded.guarded(c)[0], "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
-    "o3": (lambda c: c, "-O3 -ffp-contract=off"),
-    "checked": (lambda c: re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", c), "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
-    "wide": (lambda c: re.sub(r" bool (ok_w\d+) = true;", r" bool \1 = false;", c), "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
+SANITIZE = "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"
+VARIANTS = {  # which build of the compiler, how its C is changed, and the flags
+    "san": (2, lambda c: guarded.counting(guarded.guarded(c)[0]), SANITIZE),
+    "o3": (2, lambda c: c, "-O3 -ffp-contract=off"),
+    "checked": (2, guarded.without_fast, SANITIZE),
+    "wide": (2, guarded.not_narrow, SANITIZE),
+    "near": (1, lambda c: guarded.counting(guarded.guarded(c)[0]), SANITIZE),
+    "plain": (0, lambda c: c, SANITIZE),
 }
 
 
@@ -622,8 +668,12 @@ def main():
     os.makedirs(a.dir, exist_ok=True)
     path = lambda name: os.path.join(a.dir, name)
 
+    # The compiler with less of a preflight: see OKLANG_PREFLIGHT in ok.c
+    compilers = {2: a.ok, 1: path("ok-near"), 0: path("ok-plain")}
+    for level in 0, 1:
+        subprocess.run([*shlex.split(a.cc), "-std=c11", "-O1", *["-DOKLANG_OPTIMIZE"] * os.path.basename(a.ok).endswith("-opt"), f"-DOKLANG_PREFLIGHT={level}", "-o", compilers[level], HERE.parent.parent / "src" / "ok.c"], check=True)
     r = random.Random(a.seed)
-    sources = []
+    sources, before, pointers, counters = [], 0, 0, 0
     with open(path("cases.bin"), "wb") as data:
         for i in range(a.programs):
             programs = random_file(r, f"p{i}")
@@ -631,12 +681,22 @@ def main():
                 f.write("".join(program.ok_source() for program in programs))
             with open(path(f"f{i}.py"), "w") as f:
                 f.write("".join(program.py_source() for program in programs))
-            emitted = subprocess.run([a.ok, "emit", path(f"f{i}.ok")], capture_output=True, text=True)
-            if emitted.returncode != 0:
-                sys.exit(f"random_buffers: {emitted.stderr.strip()}")
-            for tag, (change, _) in VARIANTS.items():
+            texts = {}
+            for level, compiler in compilers.items():
+                emitted = subprocess.run([compiler, "emit", path(f"f{i}.ok")], capture_output=True, text=True)
+                if emitted.returncode != 0:
+                    sys.exit(f"random_buffers: {emitted.stderr.strip()}")
+                texts[level] = emitted.stdout
+                if guarded.raw_arithmetic(emitted.stdout):
+                    sys.exit(f"random_buffers: arithmetic with an int32_t as it is, in {path(f'f{i}.ok')}: {guarded.raw_arithmetic(emitted.stdout)[0]}")
+            if re.search(r"\bok_[gab]\d+\b", texts[1]) or re.search(r"\bok_[fgabw]\d+\b", texts[0]) or texts[1].count(guarded.LOOP) != texts[2].count(guarded.LOOP):
+                sys.exit(f"random_buffers: the compilers with less of a preflight, {path(f'f{i}.ok')}")
+            before += len(re.findall(r"bool ok_g\d+ = ", texts[2]))
+            pointers += guarded.guarded(texts[2])[1]
+            counters += texts[2].count("ok_counter(ok_v")
+            for tag, (level, change, _) in VARIANTS.items():
                 with open(path(f"f{i}.{tag}.c"), "w") as f:
-                    f.write(instrument(change(emitted.stdout)))
+                    f.write(instrument(change(texts[level])))
             env = dict(RULES, MIN=MIN, MAX=MAX)
             exec("".join(program.py_source() for program in programs), env)
             for number in range(a.cases):
@@ -646,6 +706,9 @@ def main():
                 except (fuzz.TooLong, float_model.Unspecified):
                     continue
                 data.write(struct.pack(f"={9 + 3 * N}q", i, number, len(memory), overlap, *(v[0] for v in views), *(v[1] for v in views), *lengths, *numbers, status, result) + memory + after)
+    print(f"buffers seed {a.seed}: {before} loops with a test before the loop around, {pointers} elements behind the pointer of a group, {counters} uses of a counter")
+    if a.programs >= 60 and not (before and pointers and counters):
+        sys.exit("random_buffers: these programs do not have all that they are for")
     kinds = [t for t, _, _ in PARAMS.values()]
     const = ["" if can else "const " for _, can, _ in PARAMS.values()]
     driver = {"@DECLARE@": "\n".join(f"F({i})" for i in range(a.programs)), "@TABLE@": ", ".join(f"ok_fn_p{i}" for i in range(a.programs)), "@N@": str(N),
@@ -659,9 +722,10 @@ def main():
 
     failed = False
     # As in ../fuzz.py: a random program can do silly things that compilers warn about.
-    strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option", "-Wno-tautological-compare", "-Wno-type-limits", "-Wno-self-assign", "-Wno-array-bounds",
-              "-Wno-stringop-overflow", "-Wno-stringop-overread", "-Wno-maybe-uninitialized", "-Wno-aggressive-loop-optimizations"]
-    for tag, (_, flags) in VARIANTS.items():
+    clang = "clang" in subprocess.run([*shlex.split(a.cc), "--version"], capture_output=True, text=True).stdout
+    strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option", "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-array-bounds",
+              "-Wno-stringop-overflow", "-Wno-stringop-overread", "-Wno-maybe-uninitialized", "-Wno-aggressive-loop-optimizations"] + ["-Wtautological-constant-out-of-range-compare"] * clang  # what -Wtype-limits is for GCC
+    for tag, (_, _, flags) in VARIANTS.items():
         sources = [path(f"f{i}.{tag}.c") for i in range(a.programs)] + [path("driver.c")]
 
         def build(source):

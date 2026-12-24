@@ -59,6 +59,11 @@
 #ifndef OKLANG_OPTIMIZE
 #define OKLANG_OPTIMIZE 0
 #endif
+/* For tests, which compare with a compiler that has less of it: with 0 no loop is written twice, and with 1 all of a
+ * preflight is next to its loop, and nothing before the loop around. See "loop preflight". */
+#ifndef OKLANG_PREFLIGHT
+#define OKLANG_PREFLIGHT 2
+#endif
 
 #define MAX_SRC (1 << 20) /* source bytes */
 #define MAX_NAME 63       /* bytes in a name */
@@ -623,6 +628,7 @@ typedef struct Sym {
     int visible;        /* how many are visible, this one included */
     int loop;           /* the last preflight of a loop that contains the definition */
     Range range;        /* what that preflight knows about its value */
+    bool small;         /* K_LET: it is an int32_t in the C that is being written; all other Ints with a name are int64_t */
     int narrow;         /* K_INDEX: the last preflight of a loop whose narrow copy computes with it in int32_t */
     const char *counter; /* and the int32_t with its value, while that copy is written; else NULL */
     const char *c;      /* K_TABLE: its name in C */
@@ -4032,7 +4038,7 @@ static bool find_assigned(const Stmt *s, Table *names) {
 
 /* Whether parts of a preflight can go before the loop around. In v0.7 none did. */
 static bool can_hoist(void) {
-    if (!enclosing || (!typed_buffers && !bit_operators)) return false;
+    if (OKLANG_PREFLIGHT < 2 || !enclosing || (!typed_buffers && !bit_operators)) return false;
     if (!enclosing->listed) enclosing->few = find_assigned(enclosing->loop->then_body, &enclosing->assigned);
     enclosing->listed = true;
     return enclosing->few;
@@ -4044,6 +4050,15 @@ static const char *outer_bound(const Expr *e) {
     if (e->kind == E_INT) return int_constant(e->ival);
     if (e->kind == E_VAR && is_outside(e->sym)) return place(e);
     return e->kind == E_CALL && e->fn == B_LEN && e->args[0]->kind == E_VAR ? length(e->args[0]) : NULL;
+}
+
+/* Such a bound as an int64_t. The name of an int32_t gets a temporary, whose declaration goes to the end of 'wide': "end - 1" must
+ * not be computed in 32 bits, and C compilers warn if an int32_t is compared with a constant beyond it. */
+static const char *wide_bound(const Expr *e, const char *bound, const char **wide) {
+    if (e->kind != E_VAR || !e->sym->small) return bound;
+    const char *const t = new_temp();
+    *wide = text("%s%*sconst int64_t %s = %s;\n", *wide, 4 * enclosing->in, "", t, bound);
+    return t;
 }
 
 /* The operands of a loop. Without a step, count and step are NULL. */
@@ -4072,8 +4087,12 @@ static bool try_preflight(Stmt *s, const Loop *l, int in) {
     Range index = new_range();
     pre.id++;
     pre.flag = ntmp;
-    const char *const start = outer_bound(s->e), *const end = outer_bound(s->e2);
+    const char *start = outer_bound(s->e), *end = outer_bound(s->e2), *wide_bounds = "";
     const bool outer = start && end && !l->count;
+    if (outer) {
+        start = wide_bound(s->e, start, &wide_bounds);
+        end = wide_bound(s->e2, end, &wide_bounds);
+    }
     put_at(in, "if (ok_f%d) {\n", pre.flag);
     if (is_constant(s->e) && is_constant(s->e2) && (!s->e3 || is_constant(s->e3))) {
         index = constants(s->lo, s->hi);
@@ -4099,14 +4118,15 @@ static bool try_preflight(Stmt *s, const Loop *l, int in) {
     }
     put_at(in, "}\n");
     if ((pre.proven > 0 || (pre.valid > 0 && pre.converted > 0)) && !pre.files && !(pre.nested && pre.open > 0)) {
-        const char *test = outer ? text("ok_g%d", pre.flag) : text("%s < %s", l->start, l->end);
-        if (!outer && before.len > 0) test = text("ok_g%d && %s", pre.flag, test);
+        const bool guarded = before.len > 0; /* there is an ok_g if and only if something is computed with it */
+        const char *test = guarded && outer ? text("ok_g%d", pre.flag) : text("%s < %s", l->start, l->end);
+        if (guarded && !outer) test = text("ok_g%d && %s", pre.flag, test);
         const char *const wide = pre.wide ? text("%*sbool ok_w%d = true; /* and whether all operands of f32 and f64 fit in int32_t */\n", 4 * in, "", pre.flag) : "";
         insert(old_len, text("%*sbool ok_f%d = %s; /* whether no index in this loop can be out of range */\n%s", 4 * in, "", pre.flag, test, wide));
-        if (before.len == 0) return true;
+        if (!guarded) return true;
         test = outer ? text("%s < %s", start, end) : "true";
         const char *const first = text("%*sbool ok_g%d = %s; /* the part of ok_f%d that is the same in each pass */\n", 4 * enclosing->in, "", pre.flag, test, pre.flag);
-        add(&enclosing->before, "%s%.*s", first, (int)before.len, before.s);
+        add(&enclosing->before, "%s%s%.*s", wide_bounds, first, (int)before.len, before.s);
         return true;
     }
     body.len = old_len;
@@ -4127,12 +4147,20 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
 
 static const char *gen_expr(const Expr *e, int in);
 
+/* An int64_t operand for an int32_t one. */
+static const char *widen(const char *operand, int in) {
+    const char *t = new_temp();
+    put_at(in, "const int64_t %s = %s;\n", t, operand);
+    return t;
+}
+
 /* ---- views
  *
  * What an argument for a buffer is in C: a pointer and a length in elements. The ends of a slice are
  * computed and checked before the next argument, and the pointer comes after the check.
  * An empty buffer can be NULL, and C has no NULL + 0; but then a valid slice of it starts at 0.
- * Without 'pointer', for len, there is only the length. */
+ * Without 'pointer', for len, there is only the length, and it is an int64_t: the checker knows no range of it, so nobody
+ * who compares it expects the int32_t that the end of a slice can be. */
 typedef struct { const char *p, *n; } View;
 
 static View gen_view(const Expr *e, bool pointer, int in) {
@@ -4144,7 +4172,7 @@ static View gen_view(const Expr *e, bool pointer, int in) {
     if (e->kind != E_SLICE) return (View){ pointer ? place(e) : NULL, length(e) };
     const char *from = gen_expr(e->b, in), *to = gen_expr(e->c, in), *p = pointer ? place(e->a) : NULL;
     put_checked(in, "ok_%s(%s, %s, %s)", use(H_SLICE), length(e->a), from, to);
-    if (is_constant(e->b) && e->b->lo == 0) return (View){ p, to };
+    if (is_constant(e->b) && e->b->lo == 0) return (View){ p, pointer || e->c->kind == E_INT || !is_small(e->c) ? to : widen(to, in) };
     const char *start = new_temp(), *n = new_temp();
     if (!pointer) start = NULL;
     else if (e->b->lo > 0) put_at(in, "%sconst %s = %s + %s;\n", e->type->c, start, p, from);
@@ -4412,13 +4440,6 @@ static const char *element(const Expr *e, const char *index, int in) {
     return text("%s[%" PRId64 "]", p, e->offset - first);
 }
 
-/* An int64_t operand for an int32_t one. */
-static const char *widen(const char *operand, int in) {
-    const char *t = new_temp();
-    put_at(in, "const int64_t %s = %s;\n", t, operand);
-    return t;
-}
-
 /* Emits the statements that compute e and returns the operand that holds its
  * value. Operators become one statement each, in evaluation order, so
  * that a runtime error can return early and and/or can skip their right side.
@@ -4564,7 +4585,7 @@ static void gen_for(Stmt *s, int in) {
         if (s->e3->lo <= 0) put_trap(ST_STEP, in, "%s <= 0", l.step);
         put_at(in, "const uint64_t %s = ok_%s(%s, %s, %s);\n", l.count, use(H_COUNT), l.start, l.end, l.step);
     }
-    if (fast || checked || !preflight(s, &l, in)) {
+    if (OKLANG_PREFLIGHT < 1 || fast || checked || !preflight(s, &l, in)) {
         gen_loop(s, &l, in);
         return;
     }
@@ -4630,7 +4651,8 @@ static void gen_let(const Stmt *s, int in) {
         return;
     }
     const char *value = gen_expr(s->e, in);
-    if (s->kind == S_LET && s->e->type == &ty_int && is_small(s->e))
+    s->sym->small = s->kind == S_LET && s->e->type == &ty_int && is_small(s->e);
+    if (s->sym->small)
         put_at(in, "const int32_t %s = (int32_t)%s;\n", name, value);
     else
         put_at(in, "%s%s%s = %s;\n", s->e->type->c, s->kind == S_LET ? "const " : "", name, value);

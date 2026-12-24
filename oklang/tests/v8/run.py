@@ -154,7 +154,7 @@ def caller(header, calls):
                 assert len(want) == len(data), (name, args)
                 end.append(f"    check(memcmp(b{i} ? b{i} : (const void *)\"\", {c_bytes(want)}, {len(data)}) == 0, {label}, \"bytes\");\n    free(b{i});")
             else:
-                passed.append({"Int": c_int, "Bool": lambda v: "true" if v else "false", "Text": lambda v: random_programs.quoted(v, True),
+                passed.append({"Int": c_int, "Host": lambda v: "(ok_host *)(void *)&failed", "Bool": lambda v: "true" if v else "false", "Text": lambda v: random_programs.quoted(v, True),
                                "F32": lambda v: f"f32_of({c_bits(t, v)})", "F64": lambda v: f"f64_of({c_bits(t, v)})"}[t](v))
         if ret:
             out.append(f"    {C_TYPES.get(ret) or random_programs.NewProgram.c_type(ret)} out, before;\n    memset(&out, 0x5a, sizeof out);\n    memcpy(&before, &out, sizeof out);")
@@ -212,12 +212,13 @@ class Tests(v7.Tests):
         path = self.program({"table": source} if isinstance(source, str) else source)
         text = self.generate(path).read_text()
         (self.tmp / "table.c").write_text(caller((self.tmp / "table.h").read_text(), calls))
-        texts = [text] + [re.sub(r" bool (ok_f\d+) = ", r" bool \1 = false && ", text)] * (twin and " bool ok_f" in text) + \
-            [re.sub(r" bool (ok_w\d+) = true", r" bool \1 = false", text)] * (twin and " bool ok_w" in text)  # not narrow
+        check(not guarded.raw_arithmetic(text), f"{about}: arithmetic with an int32_t as it is: {guarded.raw_arithmetic(text)[:3]}")
+        texts = [text] + [guarded.without_fast(text)] * (twin and " bool ok_f" in text) + [guarded.not_narrow(text)] * (twin and " bool ok_w" in text)
         for mode in self.modes:
+            build(*C_FLAGS, *mode, "-I", self.tmp, "-c", "-o", self.tmp / "table.calls.o", self.tmp / "table.c")
             for i, t in enumerate(texts):
-                (self.tmp / "table.gen.c").write_text(guarded.guarded(t)[0] if any("sanitize" in flag for flag in mode) else t)
-                build(*C_FLAGS, *mode, "-I", self.tmp, "-o", self.tmp / "table", self.tmp / "table.c", self.compile_module("table", mode))
+                (self.tmp / "table.gen.c").write_text(guarded.counting(guarded.guarded(t)[0]) if any("sanitize" in flag for flag in mode) else t)
+                build(*mode, "-o", self.tmp / "table", self.tmp / "table.calls.o", self.compile_module("table", mode))
                 r = run(self.tmp / "table")
                 check(r.returncode == 0 and not r.stdout and not r.stderr, f"{about} {mode}{['', ' without fast copies', ' without narrow copies'][i]}: {r.returncode}\n{r.stdout[:3000]}{r.stderr[:3000]}")
         return len(texts) > 1
