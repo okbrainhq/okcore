@@ -56,14 +56,17 @@ fn stamp(file: File, record: Bytes, offset: Int) -> Int {
 ## Syntax
 
 ```
-file   := { use } { fn | record | state | const | host }  at least one fn or host
+file   := { use } { fn | record | state | const | host | include | extern }  at least one fn or host
 use    := "use" NAME ";"
 const  := "const" NAME "=" ( TEXT | expr ) ";"     see Constants
         | "const" NAME ":" ETYPE "[" expr "]" "=" "[" expr { "," expr } "]" ";"
 host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" [ "->" TYPE ] ";"
 record := "record" NAME "{" NAME ":" FTYPE { "," NAME ":" FTYPE } "}"
 FTYPE  := "Int" | "Bool" | "F32" | "F64"
-state  := "state" NAME "{" NAME ":" STYPE { "," NAME ":" STYPE } "}"
+state  := "state" NAME [ "as" NAME ] "{" NAME ":" STYPE { "," NAME ":" STYPE } "}"
+include := "include" TEXT ";"                      see What C declares
+extern := "extern" "const" NAME "=" expr ";"
+        | "extern" "state" NAME "{" NAME ":" [ "const" ] STYPE { "," NAME ":" [ "const" ] STYPE } "}"
 STYPE  := ( ETYPE | "Bool" ) DIMS                 ETYPE can be a state above
         | [ "mut" ] ETYPE DIMS "[" "]" "len" ( expr | NAME { "." NAME } )     a buffer field
 DIMS   := [ "[" expr "]" [ "[" expr "]" [ "[" expr "]" ] ] ]
@@ -71,6 +74,7 @@ fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYP
 TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record
 PTYPE  := TYPE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host" | [ "mut" ] NAME     a state
 ETYPE  := "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64" | "F32" | "F64" | NAME     of an element; the name of a state
+        | "Size" | "Char" | "Void"                only for C, below an include, an extern or an "as"
 block  := "{" { stmt } "}"
 stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
         | "var" NAME [ ":" ( "Int" | "Bool" | "Text" | "F32" | "F64" ) ] "=" expr ";"
@@ -93,15 +97,15 @@ expr   := "if" expr "then" expr "else" expr
 PLACE  := NAME { "[" expr "]" | "." NAME }        more than one step only in a state
 ```
 
-- `let`, `var`, assignments, calls, `return`, `break`, `continue`, `use`, `const` and `host fn` end with `;`. Blocks always
+- `let`, `var`, assignments, calls, `return`, `break`, `continue`, `use`, `const`, `include` and `host fn` end with `;`. Blocks always
   use `{ }`. No `;` after the `}` of a block, a function, or the declaration of a record or a state.
 - `// ...` comments run to the end of the line. There are no block comments.
 - Names: letters, digits, `_`; not starting with a digit; at most 63
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step break continue drop record state const use host mut ref Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
-  U32 I32 U64 I64` and the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
+- `var for while in step break continue drop record state const use host include extern as mut ref Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
+  U32 I32 U64 I64 Size Char Void` and the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
 ## Several functions
@@ -454,6 +458,125 @@ fn same_memory(a: mut Count, b: mut Count) -> Int {
   it in each pass, and an index or a conversion with it is tested in each pass: `x[r.pos + i]` and `f32(r.pos + i)` are slow, with `pos` they
   are fast. The end of a loop is no problem: it is read once. Arrays in a state are as good as buffers: `m.mix[i]` with a loop index gets a loop
   without tests, like `out[i]`.
+
+## What C declares
+
+Most of what a program works on often exists in C already: a struct in a header, and the constants for its arrays. A program can use them as they are.
+Take this header:
+
+~~~c
+/* deck/deck.h: what the C program gives to a deck */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define DECK_CHANNELS 2
+#define DECK_NOW UINT64_MAX              /* a frame: at once */
+
+typedef enum deck_kind { DECK_GAIN, DECK_MUTE } deck_kind;
+
+struct deck_msg {
+    uint64_t frame;
+    deck_kind kind;
+    union { float f; uint32_t u; } value;
+};
+struct deck_block {
+    const uint32_t rate;                 /* set once */
+    uint32_t frames;
+    const float *in[DECK_CHANNELS];      /* NULL: silent */
+    float *out[DECK_CHANNELS];
+    char title[32];
+    size_t dropped;
+};
+struct deck;                             /* defined by the OkLang program */
+~~~
+
+```
+include "deck/deck.h";                                  // deck.ok: a gain and a mute, on its structs
+
+extern const DECK_CHANNELS = 2;
+extern const DECK_NOW = -1;                             // all 64 bits
+extern const DECK_MUTE = 1;
+
+extern state deck_msg { frame: U64, kind: U32 }         // value is a union: its bits come as a number
+extern state deck_block {
+    frames: U32, rate: const U32,
+    in: F32[DECK_CHANNELS][] len frames, out: mut F32[DECK_CHANNELS][] len frames,
+    title: Char[32], dropped: Size
+}
+
+state Deck as deck { gain: F32, mute: Bool, last: deck_msg, next: U64 }
+
+fn message(d: mut Deck, b: mut deck_block, msg: deck_msg, bits: Int) {
+    if msg.frame != DECK_NOW and msg.frame < d.next { b.dropped = b.dropped + 1; return; }
+    if msg.kind == DECK_MUTE { d.mute = bits != 0; } else { d.gain = f32_from_bits(bits); }
+}
+
+fn add(out: mut F32[], in: F32[], gain: F32) { for i in 0..len(out) { out[i] = out[i] + in[i] * gain; } }
+
+fn run(d: mut Deck, b: deck_block) {
+    if d.mute or text_is(b.title, "off") { return; }
+    for c in 0..DECK_CHANNELS {
+        if not is_null(b.in[c]) and not is_null(b.out[c]) { add(b.out[c], b.in[c], d.gain); }
+    }
+    d.next = d.next + b.frames;
+}
+```
+
+| Declaration | Meaning |
+|---|---|
+| `include "deck/deck.h";` | the C of this program, and its header, have an `#include` with this path |
+| `extern const NAME = VALUE;` | an `Int` constant that C has too, as a macro or in an `enum`. Used like every other [constant](#constants), also as a size |
+| `extern state NAME { ... }` | **a view** of `struct NAME`, which C defines: some of its members, in any order |
+| `state NAME as TAG { ... }` | an ordinary [state](#states) that is `struct TAG` in C, which no header defines. Its fields have their own names there, without `f_` |
+
+They stand next to the other declarations, above their first use, and can be in a [module](#modules). A good place is one module for each C header.
+
+- **`ok` does not read C, so the C compiler compares the two.** The emitted C and the header have a `_Static_assert` for each constant and each field. A
+  value, a type, the size of an array, a `const` or a name that is wrong stops the C compiler, and the message names it. So does a field that is `volatile`,
+  `_Atomic`, a bit-field, a part of a packed struct, or an array without a size, and two fields that share memory.
+- **A view says only what the program needs.** Other members stay as they are: no program can read, change, copy or clear them. So a view cannot be copied with `=`,
+  cleared, or be a `var`, and nor can a state with one in it. In all else it is a state: a parameter `deck_block` or `mut deck_block`, a field, an element
+  of an array or a buffer, a place for a `ref`, with paths, [buffer fields](#buffer-fields) and the same checks.
+- **Types** are exactly those of C: a `U32` is a `uint32_t` or what is the same type, and no `int`. An `enum` is a `U32` or an `I32`: the C compiler says which one. A
+  struct in the struct has a view of its own, which is declared above and used as the type.
+- **`const` before the type** says that the member is const in C, and has to be there if it is. Such a field can only be read, with all that is in it. Without `mut`, a buffer field
+  fits a pointer to `const` elements and one to others.
+- **A constant** is a number of any integer type in C. One of a `uint64_t` from 2^63 on is written as the `Int` with the same 64 bits, as in a [`U64`](#buffers): `UINT64_MAX` is -1.
+- The path of a header has letters, digits, `_`, `-`, `.` and `/`. It is relative, and no part of it starts with a `.`. Which directories are searched is up to the C compiler. A
+  header that several files name is included once.
+- A name that starts with `ok_` belongs to the C that `ok` writes, so no struct or constant of C can have one. There is one view of a struct in a program, or one state that defines it.
+
+### Size, Char and Void
+
+Three types are only there for C. They are known below the first `include`, `extern` or `as` of a program.
+
+| Type | In C | Use |
+|---|---|---|
+| `Size` | `size_t` | a field, or the elements of a buffer: an `Int` from 0 on. **What is no `Int`, 2^63 or more, stops the function when it is read** (status 4), and nothing below 0 or too large for a `size_t` can be stored. It can be the length of a buffer field |
+| `Char` | `char` | the same: a number from 0 to 255, also where a C compiler has a signed `char` |
+| `Void[]` | `void *` | a buffer of bytes, as a buffer field or a parameter. Its length is in bytes, and it has no elements of its own |
+
+- **`Char[]` and `Void[]` can be passed as a `U8[]`**, and `mut` ones as a `mut U8[]`: `text_is(b.title, "off")`, or a function that reads bytes. So a program looks into
+  a `void *` with a function that has a `U8[]`.
+- **A parameter `Char[]` or `Void[]` takes a buffer or an array of numbers of every type**, and its length is then the number of bytes: `f(x)` with 8 elements of `F32` gives it 32. It takes no
+  buffer of states, no array of `Bool`, and no array of buffers: nobody gets at a pointer, a length or a state byte by byte.
+- `copy` and `fill` take a `Char[]` and a `Size[]`, but no `Void[]`; both sides of a `copy` have one type, as always.
+- A `Size` as the length of a buffer field is read, and tested, whenever the buffer is used, unless its pointer is `NULL`: then the length is 0, whatever it says.
+- Arrays with `var`, tables, records and values do not have these types: use `U8` and `I64`.
+
+### What the C compiler cannot see
+
+These are duties of who writes a view, as [those of a call](#what-c-owes-a-running-call) are of the C program. List them next to it.
+
+1. **A view names direct members of the struct only.** It names no member of a union, and no member of a union or a struct that has no name itself: C lets a program write
+   `s.u` for `struct { union { float f; uint32_t u; }; }`, and one such member looks like any other field. For what is in a union, write a C function that gives it as a number.
+2. All that a view shows has a valid value before the first call: a `Bool` is 0 or 1, and nobody has forgotten to set a length.
+3. Behind a buffer field are as many elements as its length says, and behind a `Void[]` plain bytes: no pointers, no structs with a view, and no `Bool`.
+4. Nothing that a program can write to is a part of something that it cannot see: a counter, a lock or a pointer of the C program.
+5. Two C types can be the same type for the compiler, for example `size_t` and `uint64_t` on Linux, but not on macOS. So the C has to be compiled for each target, and
+   `Size` is right for a `size_t` on all of them.
+6. Every C file that uses the struct is compiled with the same flags. A C++ compiler that reads the header compares sizes and places, but not the types.
 
 ## Host functions
 
@@ -1104,7 +1227,7 @@ On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
 Source at most 1 MiB; ASCII only outside Text literals and comments; at most 256
 functions in a file and 32 parameters in a function; at most 256 records and states, records with 64 fields and states with 256; at most
-64 files, 1024 functions and 1024 records and states in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, not counting what is behind its buffer fields, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
+64 files, 1024 functions and 1024 records and states in a program (host functions count as functions); at most 256 C headers in a program; at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, not counting what is behind its buffer fields, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
 expressions at most 100 deep (each `else if` or nested conditional expression
 adds a level), and at most 100 chained operators in one expression. Loops, `[ ]`
 and calls count as nesting. File offsets and buffer lengths are 64-bit; Linux
@@ -1117,7 +1240,7 @@ program is a valid v0.8 program with the same results and runtime errors, and gi
 the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
 bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
 result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, constants, `F32` and `F64` with their literals and
-functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states, `clear`, buffer fields, `is_null` and `ref`; v0.7 added `use`,
+functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states, `clear`, buffer fields, `is_null`, `ref`, `include`, `extern const`, `extern state`, `state … as`, `Size`, `Char` and `Void`; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -1166,11 +1289,14 @@ define `level` do not link.
 | a record `R`     | `const ok_rec_R *`, not `NULL`; it is only read         |
 | a state `S`, `mut S` | `const ok_st_S *`, `ok_st_S *`, not `NULL`          |
 | `S[]`, `mut S[]` | the same pointers, then `int64_t` length in states      |
+| a view `V`, `mut V` | `const struct V *`, `struct V *`, not `NULL`; the same for `state V2 as V` |
+| `Size[]`, `Char[]` | `const size_t *`, `const char *`, then `int64_t` length in elements |
+| `Void[]`, `mut Void[]` | `const void *`, `void *`, then `int64_t` length in bytes |
 
 `U8` is `uint8_t`, `I32` is `int32_t`, and so on; `F64` is `double`. The last parameter, `ok_out`, points to the result: `int64_t`, `bool`, `float`, `double`,
 `const char *` or `ok_rec_R`. A function without a result does not have it, but returns a status like
 every other: `int ok_fn_raise(uint8_t *peaks, int64_t peaks_len, int64_t lane, int64_t value);`.
-[Constants](#constants) are not in the header. For example, the `stamp` function above is
+[Constants](#constants) are not in the header, but for the check of an `extern const`. For example, the `stamp` function above is
 
 ```c
 int ok_fn_stamp(int file, uint8_t *record, int64_t record_len, int64_t offset, int64_t *ok_out);
@@ -1223,7 +1349,8 @@ int ok_fn_mix(ok_st_Mixer *m, int64_t n);
 - The C program allocates a state, and sets it to 0 or to something else before the first call. A `Bool` in it must be 0 or 1. What has to stay
   as it is while the function runs is in [What C owes a running call](#what-c-owes-a-running-call).
 - The bytes between the fields have no meaning: `clear` leaves them alone, and a copy may change them. So compare states field by field.
-- Two files can declare the same state, as they can the same record.
+- Two files can declare the same state, as they can the same record, and the same view of a struct.
+- [`state NAME as TAG`](#what-c-declares) is `struct TAG`, with the names of the fields as they are. In the header, the `#include` lines of the program come before everything else.
 
 For each [host function](#host-functions), the header declares the C function that the
 program has to define. The parameters follow the table above, and `ok_out` points to an
@@ -1278,7 +1405,7 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 | 1      | Int overflow                                                          |
 | 2      | `/` or `%` by zero                                                    |
 | 3      | index or slice of a buffer or an array in a state out of range, a `copy` between different lengths, or no 0 for `text_len` or `text_is` |
-| 4      | stored value does not fit the element or the field, or the argument of `f32_from_bits` has more than 32 bits |
+| 4      | stored value does not fit the element or the field, a [`Size`](#size-char-and-void) is no `Int`, or the argument of `f32_from_bits` has more than 32 bits |
 | 5      | bad `offset` or `count` in `read_at` or `write_at`                    |
 | 6      | `step` is not positive                                                |
 | 7      | `clamp` with `lo > hi`                                                |
@@ -1293,7 +1420,7 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 - `Bytes` and `Samples` are always passed as writable pointers, even
   if the function only reads them. A `T[]` has a pointer to `const`.
 - Buffers with the same type of elements can overlap, or be the same: the function reads and writes them in the order of the
-  program, also if one of them is behind a buffer field. **Memory must not be passed as elements of two different types**, for example as `F32[]` and as `I32[]`; that is undefined in C.
+  program, also if one of them is behind a buffer field. **Memory must not be passed as elements of two different types**, for example as `F32[]` and as `I32[]`; that is undefined in C, but for `U8`, `I8`, `Char` and `Void`.
   A `Text` and the constant tables never change, so nothing that is passed as writable can be part of them.
 - Every rule above is always checked; there is no option to turn that off. Where
   the compiler can prove that a check cannot fail, the C does not repeat it. A
