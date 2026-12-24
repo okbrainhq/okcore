@@ -676,7 +676,7 @@ struct mixer { struct tr trk[8]; float *out[4]; uint32_t block; };
     def guide(self):
         """The examples of the guide with a C header compile, with a header that has what they view."""
         guide = (v8.ROOT / "GUIDE.md").read_text()
-        blocks = [b for b in re.findall(r"^```\n(.*?)^```$", guide, re.M | re.S) if re.match(r"include \"", b)]
+        blocks = [b for b in re.findall(r"^```\n(.*?)^```$", guide, re.M | re.S) if re.match(r"include \"", b) and re.search(r"^fn ", b, re.M)]  # not one with only declarations: see externs.py
         check(len(blocks) >= 1, f"{len(blocks)} examples with a C header in GUIDE.md")
         headers = dict(re.findall(r"^~~~c\n/\* (\S+): .*?\n(.*?)^~~~$", guide, re.M | re.S))
         for i, text in enumerate(blocks):

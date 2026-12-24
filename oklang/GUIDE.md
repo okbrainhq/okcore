@@ -67,12 +67,18 @@ state  := "state" NAME [ "as" NAME ] "{" NAME ":" STYPE { "," NAME ":" STYPE } "
 include := "include" TEXT ";"                      see What C declares
 extern := "extern" "const" NAME "=" expr ";"
         | "extern" "state" NAME "{" NAME ":" [ "const" ] STYPE { "," NAME ":" [ "const" ] STYPE } "}"
+        | "extern" "handle" [ "const" ] NAME ";"
+        | "extern" "fn" NAME "(" [ NAME ":" CTYPE { "," NAME ":" CTYPE } ] ")" [ "->" CTYPE ] ";"     see Functions of C
 STYPE  := ( ETYPE | "Bool" ) DIMS                 ETYPE can be a state above
+        | HANDLE
         | [ "mut" ] ETYPE DIMS "[" "]" "len" ( expr | NAME { "." NAME } )     a buffer field
 DIMS   := [ "[" expr "]" [ "[" expr "]" [ "[" expr "]" ] ] ]
 fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYPE ] block
-TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record
-PTYPE  := TYPE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host" | [ "mut" ] NAME     a state
+CTYPE  := ETYPE | "Bool" | "Text" | HANDLE | "mut" NAME       a number, a state above, ...
+        | [ "mut" ] ETYPE "[" ( "]" "len" NAME | expr "]" )    a buffer with its length; not as a result
+HANDLE := [ "nullable" ] NAME                     the name of a handle
+TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record; of a 'let' also HANDLE
+PTYPE  := TYPE | HANDLE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host" | [ "mut" ] NAME     a state
 ETYPE  := "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64" | "F32" | "F64" | NAME     of an element; the name of a state
         | "Size" | "Char" | "Void"                only for C, below an include, an extern or an "as"
 block  := "{" { stmt } "}"
@@ -97,14 +103,14 @@ expr   := "if" expr "then" expr "else" expr
 PLACE  := NAME { "[" expr "]" | "." NAME }        more than one step only in a state
 ```
 
-- `let`, `var`, assignments, calls, `return`, `break`, `continue`, `use`, `const`, `include` and `host fn` end with `;`. Blocks always
+- `let`, `var`, assignments, calls, `return`, `break`, `continue`, `use`, `const`, `include`, `host fn`, `extern fn` and `extern handle` end with `;`. Blocks always
   use `{ }`. No `;` after the `}` of a block, a function, or the declaration of a record or a state.
 - `// ...` comments run to the end of the line. There are no block comments.
 - Names: letters, digits, `_`; not starting with a digit; at most 63
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step break continue drop record state const use host include extern as mut ref Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
+- `var for while in step break continue drop record state const use host include extern as handle nullable mut ref Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
   U32 I32 U64 I64 Size Char Void` and the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
@@ -261,7 +267,7 @@ fn star(old: Edit) -> Edit { return apply(old, Change { rating: 5, clear: false 
   every file of the program.
 - So a module **with functions** can be part of only one of the C files that are linked
   into a program; otherwise these functions are defined twice. A module with only
-  records, constants and [host functions](#host-functions) can be part of any number.
+  records, states, constants, [host functions](#host-functions) and [what C declares](#what-c-declares), `extern fn` included, can be part of any number.
 
 ## Records
 
@@ -529,6 +535,8 @@ fn run(d: mut Deck, b: deck_block) {
 | `extern const NAME = VALUE;` | an `Int` constant that C has too, as a macro or in an `enum`. Used like every other [constant](#constants), also as a size |
 | `extern state NAME { ... }` | **a view** of `struct NAME`, which C defines: some of its members, in any order |
 | `state NAME as TAG { ... }` | an ordinary [state](#states) that is `struct TAG` in C, which no header defines. Its fields have their own names there, without `f_` |
+| `extern fn NAME(...) -> TYPE;` | a function of C with the signature that it has there: see [Functions of C](#functions-of-c) |
+| `extern handle NAME;` | a pointer to a `NAME` of C that only C looks into: see [Handles](#handles) |
 
 They stand next to the other declarations, above their first use, and can be in a [module](#modules). A good place is one module for each C header.
 
@@ -599,6 +607,197 @@ These are duties of who writes a view, as [those of a call](#what-c-owes-a-runni
    `Size` is right for a `size_t` on all of them.
 6. Every C file that uses the struct is compiled with the same flags. A C++ compiler that reads the header compares sizes and places, but not the types.
 
+## Functions of C
+
+A program can call a function that C has already, with the signature that it has there. This header is what the examples use:
+
+~~~c
+/* deck/store.h: settings, files and levels of a C program */
+#ifndef DECK_STORE_H
+#define DECK_STORE_H
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct node node;                       /* a parsed document: all readers take and give const pointers */
+const node *node_get(const node *v, const char *key);           /* NULL: there is none */
+double node_num(const node *v, double dflt);                    /* dflt: v is NULL, or no number */
+bool node_int(const node *v, int64_t *out);
+
+typedef struct file file;
+int64_t file_read(file *f, void *to, size_t n, uint64_t at);    /* how many bytes; below 0: an error */
+const char *file_error(int code);                               /* a text that is always there */
+
+struct event { uint64_t frame; uint16_t kind; union { float gain; uint32_t bits; } value; };
+
+static inline float db_to_gain(float db) { return db <= -60.0f ? 0.0f : powf(10.0f, db * 0.05f); }
+
+/* Adapters, for what cannot be bound as it is. */
+static inline uint32_t event_bits(const struct event *e) { return e->value.bits; }
+int64_t node_text(const node *v, char *to, size_t size);        /* copies the text: its length, or -1 */
+#endif
+~~~
+
+`store_c.ok`, one file with everything that `deck/store.h` gives to OkLang:
+
+```
+include "deck/store.h";
+
+extern handle const node;                                       // const node *
+extern fn node_get(v: nullable node, key: Text) -> nullable node;
+extern fn node_num(v: nullable node, dflt: F64) -> F64;
+extern fn node_int(v: nullable node, out: mut I64[1]) -> Bool;
+extern fn node_text(v: nullable node, to: mut Char[] len size, size: Size) -> I64;
+
+extern handle file;                                             // file *
+extern fn file_read(f: file, to: mut Void[] len n, n: Size, at: U64) -> I64;
+extern fn file_error(code: I32) -> Text;
+
+extern state event { frame: U64, kind: U16 }
+extern fn event_bits(e: event) -> U32;
+extern fn db_to_gain(db: F32) -> F32;
+```
+
+`strip.ok`, a program with `use store_c;`:
+
+```
+use store_c;
+
+state Strip as deck_strip { gain: F32, color: I64, name: Char[16], name_len: U8, take: nullable file }
+
+fn load(s: mut Strip, root: node) -> Bool {
+    let v = node_get(root, "strip");
+    if is_null(v) { return false; }
+    var color: I64[1];
+    s.gain = db_to_gain(f32(node_num(node_get(v, "gain_db"), 0.0)));
+    s.color = if node_int(node_get(v, "color"), color) then color[0] else -1;
+    s.name_len = max(node_text(node_get(v, "name"), s.name), 0);
+    return true;
+}
+
+fn read_all(f: file, to: mut U8[], at: Int) -> Int {
+    var done = 0;
+    for pass in 0..len(to) {
+        let got = file_read(f, to[done..len(to)], at + done);   // the length comes from the slice
+        if got < 0 { return got; }                              // a failure is a result, and no runtime error
+        done = done + got;
+        if got == 0 or done == len(to) { break; }
+    }
+    return done;
+}
+
+fn header(s: Strip, h: mut U8[]) -> Int {
+    if is_null(s.take) { return 0; }
+    return read_all(s.take, h, 0);                              // tested once more here, since the type says that it can be NULL
+}
+
+fn on_event(s: mut Strip, e: event) { if e.kind == 1 { s.gain = f32_from_bits(event_bits(e)); } }
+```
+
+### How to bind a function
+
+`extern fn` repeats the prototype of the C function, with its own name and the same parameters in the same order. The C compiler compares the two: see
+[below](#what-the-c-compiler-compares).
+
+| Parameter or result in C | In the `extern fn` | In the call |
+|---|---|---|
+| `uint8_t`, `int8_t`, ... `uint64_t`, `int64_t`, `size_t`, `char` | `U8`, `I8`, ... `U64`, `I64`, `Size`, `Char` | an `Int`. **One that does not fit stops the function (status 4), and C is not called.** A `U64` has the 64 bits of the `Int`, as in a buffer |
+| `int`, `unsigned`, an `enum` | `I32`, `U32`; the C compiler says which one an `enum` is, mostly `U32` | an `Int` |
+| `float`, `double`, `bool` | `F32`, `F64`, `Bool` | the same |
+| `const char *` | `Text` | a `Text`. As a result, only a text that is never changed and never freed; `NULL` is status 8 |
+| `const T *p` with its length `n` | `p: T[] len n, n: Size` | **a buffer, and nothing for `n`** |
+| `T *p` with its length `n` | `p: mut T[] len n, n: Size` | the same with a buffer that can be changed |
+| `uint8_t out[20]`, `int64_t *out` | `out: mut U8[20]`, `out: mut I64[1]` | a buffer with **at least** that many elements, else status 3 |
+| `const void *p`, `const char *p` with a length in bytes | `p: Void[] len n`, `p: Char[] len n` | a buffer of numbers of any type; `n` is its number of bytes |
+| `const struct s *p`, `struct s *p` | `p: s`, `p: mut s` | a [state](#states), also a [view](#what-c-declares) or one with `as` |
+| `h *p` | `p: h` or `p: nullable h`, with `extern handle h;` | a [handle](#handles) |
+| `void` as the result | no `->` | the call is a statement |
+
+- **A buffer never goes to C without its length.** `len n` names the parameter that is the length, which can stand before or behind the buffer and has a type of integers. The call does not write it: ok takes
+  it from the buffer or the slice, in elements. If it does not fit the type of `n`, that is status 4. Several buffers can have one length, `out: mut F32[] len n, in: F32[] len n, n: U32`: if theirs
+  differ, that is status 3. To pass less, pass a slice.
+- **Everything is tested before the call.** All arguments are computed, from left to right. Then they are tested in the order of the parameters. If a test fails, the function stops, and C is never called.
+- **What the function gives** is an ordinary value: a `U8` is known to be 0 to 255, a `Size` from 2^63 on is status 4, and a `Bool` is a `Bool`. Whatever says "it did not work" is up to the program. A result has to be used, or
+  thrown away with `drop`.
+- An `extern fn` can be called anywhere, also without a `Host`, by every function below it. It can be `static inline` in the header. An empty buffer can be a `NULL` in C.
+- Its name and those of its types go to C as they are; names of parameters are only for the reader, and cannot be those of a handle, a state or a constant that the file sees. There is no `Int` in it, no record, no `Bytes` and no `Samples`: write `I64`, a state, `mut U8[]`.
+- **One file for each C header, with only declarations in it.** Every program can `use` it, also several programs that are linked together: it defines nothing. `ok` does not take it by itself, since a program needs a function.
+  A file that is changed there is checked with the first program that uses it.
+
+### Handles
+
+`extern handle file;` makes the type `file`, which is a `file *` in C. The program passes it on, and nobody but C knows what it points to. The struct can be incomplete.
+
+- **It is borrowed.** A handle comes from C: as a parameter, a field of a state, or the result of an `extern fn`. It can have a name with `let`, and be an argument. That is all: it cannot be returned, stored in a state,
+  put into a `var`, compared, or made. So no copy lives longer than the call that got it. A state with a handle in it cannot be copied, cleared or be a `var`; only C sets the field.
+- **A `file` is never `NULL`, a `nullable file` can be.** For a plain one that is tested wherever it comes from C: a parameter when the function starts, a field each time it is read, a result when it is there. `NULL` is status 8.
+- `is_null(h)` asks for a `nullable` one. It can be passed where a plain one is needed, or get a plain name with `let f: file = s.take;`: then it is tested there, and `NULL` is status 8 before anything is called. A plain
+  one is good for a `nullable` parameter too. An `if is_null(h) { ... }` does not change its type.
+- **`extern handle const node;`** is a `const node *` wherever it stands: as a parameter, a result, a field and a `let`. A function of C that changes the object takes a `node *`, and the C compiler refuses to bind it. That is what it is
+  good for: most readers of a document take and give const pointers.
+- **There is one declaration for a name,** plain or `const`, and no way from one kind to the other. If C uses a type both ways, declare it plain, and write a small function in C for each reader, which needs no cast:
+  `static inline float mixer_level(mixer *m) { return bm_mixer_level(m); }`. If both kinds have to go around in a program, give the struct a second name in C, `typedef struct node node_edit;`, declare
+  `extern handle node_edit;` as well, and one C function `const node *node_view(node_edit *n) { return n; }`. The way back does not exist.
+- In a view, `take: file` fits a member `file *take`, and `take: const file` a `file *const take`, as for [every field](#const-members). `root: node` fits a `const node *root`.
+- There are no buffers and no arrays of handles, and a conditional expression does not give one: use an `if` statement with a call in each block.
+
+### What must stay an adapter in C
+
+An adapter is a small C function in front of one that cannot be bound, or must not. Put it `static inline` into a header of its own if it only reads, else into a C file.
+
+| In C | The adapter |
+|---|---|
+| a struct as a value or a result, a pointer to a pointer, `...`, a pointer to a function | takes and gives numbers, states and buffers |
+| a result that points to a struct with a view, `const struct event *next(queue *q)` | copies it into a state of the caller, `to: mut event`, and says whether there was one |
+| a second result, `bool node_int(const node *v, int64_t *out)` | none: bind `out: mut I64[1]`, and pass a `var out: I64[1];` |
+| a member of a union, or of a struct without a name | gives it as a number: `event_bits` above, with `f32_from_bits` in OkLang |
+| a number that several threads use | reads or writes the atomic with the right order |
+| a text that is freed or changed later, or no text for `NULL` | copies it into a buffer (`node_text`), or compares it: a `Text` that C gives has to stay for ever |
+| a length that is no number of elements: frames of two channels, an end pointer, a size of all rows | takes the number of elements, tests it and computes the rest |
+| `NULL` for a buffer with a length of 0 is not allowed, or `NULL` means something of its own | tests the length first, or is a function with another name for that meaning |
+| a function that is not safe for *every* value of its types: an index without a test, a `float` that becomes an `int`, an `enum` with a `switch` that has no `default` | tests that first, and gives an error as its result |
+| memory that must not overlap: `restrict`, `memcpy` | copies in the right order, or refuses it |
+| a lock, or whatever else has to be given back | **none.** A runtime error between the two calls would leave it locked. C takes it before the call into OkLang and gives it back after that |
+| a function that closes, frees, keeps or hands over the object, or moves memory of which a state has a view | **none. This stays in C,** before or after the call into OkLang |
+
+A function that needs to look into a state which OkLang defines (`state Mixer as bm_mixer`) stands in a C file that includes the header of `ok header`; in a header that the program includes, the struct is not complete yet.
+
+### What a binding promises
+
+The C compiler knows the types. The rest is up to who writes the `extern fn`, and to the review of that file:
+
+1. **The function is safe for every call that OkLang can make:** all values of its types, empty buffers, and buffers and states that are the same memory or overlap.
+2. **It keeps [what C owes a running call](#what-c-owes-a-running-call):** it keeps no pointer that it got, and nothing that the running functions have is freed, moved, or gets another length, also not through a handle or another pointer. It can change numbers in
+   everything that is `mut` or behind a handle, and the program sees that where it reads them again; what has a name with `let` stays as it was.
+3. What it stores is valid, also if it fails: a `Bool` is 0 or 1. It has a result of its type in every case, and it returns: no `longjmp` and no `exit` over the functions that are running.
+4. A parameter that must not be `NULL`, for example one with `__attribute__((nonnull))`, is no `nullable` handle, and no buffer that can be empty.
+5. A `Text` that it gives is never changed and never freed. A handle that it gives is valid until the call into OkLang that got it has returned.
+6. If the audio thread calls it, it does not wait, allocate or log.
+
+### What the C compiler compares
+
+The emitted C and the header have this for each `extern fn`, and stop with the message if the type is not exactly that one: number and order of parameters, widths, `const`, levels of pointers, the result.
+
+```c
+OK_LAYOUT(OK_IS_FUNCTION(file_read, int64_t (*)(file *, void *, size_t, uint64_t), int64_t (*)(struct ok_nothing *)), "another type in C: extern fn file_read(f: file, ...) -> I64");
+```
+
+- A `const` that is missing on one side is another type, in both directions, and so is a prototype without parameters, `int f();`, which says nothing. A `const` of the parameter itself does not matter, nor does a `typedef` for the same type.
+- A name that no header declares stops the C compiler, too. The function is not declared again, so it can be `static inline`, and a macro with its name does no harm: the call is `(file_read)(...)`.
+- C++ has no `_Generic`, so there the header compares nothing of a function. The emitted C is always compiled as C.
+- Two C types can be the same one: `Size` and `U64` on Linux. On macOS they are not, so the C has to be compiled for each target.
+
+### What a call costs
+
+- The call itself, and nothing else for a handle, a `Bool`, a float, a `Text` or a state. Nothing is copied.
+- One test for each number that does not surely fit: `v & 255` for a `U8`, a constant, or a `let` with a known range need none. One for each buffer after the first with the same length or with a least length, and
+  one for the length itself. Of what is known when the program is compiled, such as the size of an array, nothing is tested.
+- One test for each plain handle that is a parameter, is read from a field or comes from C, and for each `nullable` one that is passed as a plain one; for a result that is a `Size`, too. Give a handle a name before a loop.
+- **A `static inline` function is inlined,** also by GCC 14 to 16: in a loop whose tests all went [before it](#variables-and-loops) nothing is left of the call but what the function does. A function in another file is a call in each pass, and no C compiler makes vectors
+  of such a loop. In a hot loop, give the whole buffer to one C function, or write the kernel in OkLang.
+- After a call, fields of states and elements of buffers are read again. A number that stays the same belongs into a `let`.
+
 ## Host functions
 
 A host function is declared in OkLang and defined in the C program. With them a program
@@ -658,6 +857,8 @@ fn sync_run(ctx: Host, buffer: Bytes) -> Int {
 - **An ordinary failure is a result**, for example -1 or a record with a `Bool`. The C
   function can also fail as a whole: that is a runtime error (status 8), and stops all
   calling functions.
+- A host function has the C interface that OkLang gives it, and is written for this program. A function that exists already
+  in C, with a signature of its own, is an [`extern fn`](#functions-of-c), and needs no `Host`.
 
 ### while
 
@@ -1082,7 +1283,7 @@ an empty buffer, and the function returned 0 and not 3. It is an error of plain 
   Such a build needs both options on the command line.
 - **Build the emitted `.c` as a file of its own** and do not `#include` it in other C: then the options reach no other C file, in particular
   no host function that is defined in one. For the same reason the header of `ok header` does not have them. Define host functions in a `.c` file, and not `static inline` in a header that the program includes: GCC then warns that
-  the options of the two declarations are not the same.
+  the options of the two declarations are not the same. An [`extern fn`](#functions-of-c) can be `static inline`, since the emitted C does not declare it again.
 - **All other C needs `-fwrapv -fwrapv-pointer`** with these versions: host functions, the C that calls OkLang, and C that an `ok` without this block has emitted.
   GCC's manual calls such a pragma a means for debugging. So give both to the emitted C as well, where you control the build:
 
@@ -1199,10 +1400,10 @@ fn grade(score: Int) -> Text {
 ## Not in the language
 
 `&&`, `||`, `!` (use `and`, `or`, `not`); `+=`; `break` out of two loops; `while` without a
-`Host`; a `var` with a record; `Bool` constants and computed float constants; changing, comparing or nesting records, field defaults,
+`Host`; a `var` with a record or a handle; `Bool` constants and computed float constants; changing, comparing or nesting records, field defaults,
 updating a copy in one step, methods; built-in functions besides those of
 [Int](#int-functions), [floats](#floats), [files](#files) and [buffers](#buffers); `clamp` and `%` for floats; buffers of `Bool`, `Text` or records,
-arrays with more than one dimension or an initial value; keeping or returning a buffer or a slice, or setting a buffer field; recursion, calls
+arrays with more than one dimension or an initial value; keeping or returning a buffer or a slice, or setting a buffer field; keeping, returning, comparing or making a handle, and buffers or arrays of them; C functions with `...`, with a struct as a value or with a pointer to a function; recursion, calls
 of a function defined further down, function values; paths, renaming or private names in
 modules; `?:`; unsigned or narrow integers outside of buffers; allocation; opening or closing files; Text concatenation
 or ordering (`<`), and a Text made of bytes; numbers in a Text; single quotes; `/* */`; brace-free bodies in
@@ -1226,10 +1427,10 @@ file, for example `fn parking_fee(minutes: Int, vehicle: Text, member: Bool) -> 
 ## Running the compiled program
 
 If the parameters of the last function are all `Int`, `Bool` or `Text`, the file
-becomes a command-line program that runs that function. If it has a buffer, state,
+becomes a command-line program that runs that function. If it has a buffer, state, handle,
 `File`, `Host`, `F32`, `F64` or record parameter, or returns a float, a record or nothing, there is no `main`; call
 it from C as described under [Embedding](#embedding-optional). The same goes for every
-program that declares a host function.
+program that declares a host function or an `extern fn`.
 
 The program takes exactly one command-line argument per parameter, in order:
 
@@ -1253,8 +1454,8 @@ On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 ## Limits
 
 Source at most 1 MiB; ASCII only outside Text literals and comments; at most 256
-functions in a file and 32 parameters in a function; at most 256 records and states, records with 64 fields and states with 256; at most
-64 files, 1024 functions and 1024 records and states in a program (host functions count as functions); at most 256 C headers in a program; at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, not counting what is behind its buffer fields, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
+functions in a file and 32 parameters in a function; at most 256 records, states and handles, records with 64 fields and states with 256; at most
+64 files, 1024 functions and 1024 records, states and handles in a program (host functions and functions of C count as functions); at most 256 C headers in a program; at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, not counting what is behind its buffer fields, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
 expressions at most 100 deep (each `else if` or nested conditional expression
 adds a level), and at most 100 chained operators in one expression. Loops, `[ ]`
 and calls count as nesting. File offsets and buffer lengths are 64-bit; Linux
@@ -1267,7 +1468,7 @@ program is a valid v0.8 program with the same results and runtime errors, and gi
 the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
 bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
 result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, constants, `F32` and `F64` with their literals and
-functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states, `clear`, buffer fields, `is_null`, `ref`, `include`, `extern const`, `extern state`, `state … as`, `Size`, `Char` and `Void`; v0.7 added `use`,
+functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states, `clear`, buffer fields, `is_null`, `ref`, `include`, `extern const`, `extern state`, `state … as`, `Size`, `Char`, `Void`, `extern fn`, `extern handle` and `nullable`; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -1319,6 +1520,7 @@ define `level` do not link.
 | a view `V`, `mut V` | `const struct V *`, `struct V *`, not `NULL`; the same for `state V2 as V` |
 | `Size[]`, `Char[]` | `const size_t *`, `const char *`, then `int64_t` length in elements |
 | `Void[]`, `mut Void[]` | `const void *`, `void *`, then `int64_t` length in bytes |
+| a [handle](#handles) `h`, `nullable h` | `h *`, or `const h *` with `extern handle const`. `NULL` for one that is not `nullable` is status 8, before anything else happens |
 
 `U8` is `uint8_t`, `I32` is `int32_t`, and so on; `F64` is `double`. The last parameter, `ok_out`, points to the result: `int64_t`, `bool`, `float`, `double`,
 `const char *` or `ok_rec_R`. A function without a result does not have it, but returns a status like
@@ -1431,12 +1633,12 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 | 0      | done, result in `*ok_out`                                             |
 | 1      | Int overflow                                                          |
 | 2      | `/` or `%` by zero                                                    |
-| 3      | index or slice of a buffer or an array in a state out of range, a `copy` between different lengths, or no 0 for `text_len` or `text_is` |
-| 4      | stored value does not fit the element or the field, a [`Size`](#size-char-and-void) is no `Int`, or the argument of `f32_from_bits` has more than 32 bits |
+| 3      | index or slice of a buffer or an array in a state out of range, a `copy` between different lengths, no 0 for `text_len` or `text_is`, or a buffer that is too short for a [function of C](#functions-of-c) or has another length than the other one with the same `len` |
+| 4      | stored value does not fit the element or the field, a [`Size`](#size-char-and-void) is no `Int`, a number or a length does not fit the parameter of a [function of C](#functions-of-c), or the argument of `f32_from_bits` has more than 32 bits |
 | 5      | bad `offset` or `count` in `read_at` or `write_at`                    |
 | 6      | `step` is not positive                                                |
 | 7      | `clamp` with `lo > hi`                                                |
-| 8      | a host function returned a status other than 0                        |
+| 8      | a host function returned a status other than 0, or there is a `NULL` where a [handle](#handles) or a `Text` of a function of C must not be one |
 | 9      | `trunc` or `round_even` of a float that has no `Int` value            |
 | 10     | a shift count is not 0 to 63                                          |
 
@@ -1490,19 +1692,20 @@ OkLang cannot free, move or resize memory, so only the C program can take away w
 > **What C hands to a call stays put until that call returns.**
 
 1. **What is handed over** is everything that the call can reach: states, the states and arrays in them, the memory behind their buffer fields, the pointers and lengths
-   in those fields, buffers and texts.
+   in those fields, buffers and texts, what a [handle](#handles) points to, and a handle that a function of C gives to the running call.
 2. **It stays put** until the function that C called has returned: no C code frees, moves, shrinks or unmaps any of it, sets one of the pointers, or changes a length. It does not
-   matter how that code got there: as a host function with the state as an argument or with the `Host`, with a pointer that it has kept, in another thread, or in a second call of an OkLang function.
+   matter how that code got there: as a host function or an [`extern fn`](#functions-of-c) with the state as an argument, with the `Host` or a handle, with a pointer that it has kept, in another thread, or in a second call of an OkLang function.
    This holds after a runtime error too, until the outermost call is back.
-3. **A call inside a call** (a host function that calls OkLang) has the same promise for what it gets. When it returns, that ends for what only it
+3. **A call inside a call** (a host function or an `extern fn` that calls OkLang) has the same promise for what it gets. When it returns, that ends for what only it
    had. What the outer call has stays put all the time, also if both have it.
-4. **Contents can change.** A host function can write to elements and fields that it gets as `mut`, and the caller sees that in the order of the program. What it writes
+4. **Contents can change.** A C function can write to elements and fields that it gets as `mut`, and the caller sees that in the order of the program. What it writes
    has to be valid, also if it fails: a `Bool` is 0 or 1, and behind each buffer there are as many elements as its length says, each at an address that is right for its type.
-5. **C keeps no pointer** from the arguments of a host function after that has returned.
+5. **C keeps no pointer** from the arguments of a host function or an `extern fn` after that has returned.
 6. **While a call runs, no other thread writes** what the call can reach, or reads what the call can write. Numbers that threads share are atomics, and belong behind host functions.
 7. **No writable alias of a pointer or a length:** a buffer or a `mut` state must not contain a buffer field or the length of one, of another state that is passed; nor a
    `Text`, a table of constants, or `ok_out`. All other data can be the same memory, or overlap, if it has the same type.
-8. Memory that OkLang has no view of is the business of C alone. A host function can grow a buffer of its own that no state and no argument shows.
+8. Memory that OkLang has no view of is the business of C alone. A C function can grow a buffer of its own that no state and no argument shows, for example
+   the text behind the handle of a writer.
 
 **The compiler checks nothing of this**, as it trusts the length of a buffer. These programs are all valid, and it is up to C that nothing moves:
 

@@ -8,6 +8,7 @@ addition: the item that it belongs to, what was added, why, who approved it and 
 | A1 | L10 | `const` for a field of an `extern state` | 2026-12-24 |
 | A2 | the emitted C; no item of the language | a block of `#pragma GCC optimize` against an error of GCC 14 to 16 | 2026-12-24 |
 | A3 | A2 and L10 | the place of this block in a program with `include` | 2026-12-24 |
+| A4 | L13 | `extern handle const NAME;`: a handle that is a pointer to const | 2026-12-24 |
 
 ## A1. `const` for a field of an `extern state` (L10)
 
@@ -102,3 +103,34 @@ So the block may reach functions of C headers, inside this one file. That goes b
 and `review-astra-k3c-questions-2.md` (sha256 `cfb063ba5b48cb0da4a623ba4db19179858a7bddca13e420e1c4d297e60b2afe`), which supersedes question 2 of `review-astra-k3c-questions.md`.
 
 **Built in** package K3c: `tests/v8/K3c-NOTES.md`.
+
+## A4. `extern handle const` (L13)
+
+**Added to L13:**
+
+> `extern handle const NAME;` declares a borrowed handle that is `const NAME *` in C wherever it stands: as a parameter, a result, a field and a `let`. The word stands once, between `handle` and the name, and at no use
+> of the handle. In all else it is a handle like `extern handle NAME;`, which is `NAME *`. A program has one declaration of a name, and there is no conversion between the two kinds.
+
+```ok
+extern handle const bm_json;
+extern fn bm_json_get(v: bm_json, key: Text) -> nullable bm_json;    // const bm_json *(const bm_json *, const char *)
+```
+
+**Why.** `const` is a part of the exact type that L13 compares. BreadMix's 12 readers of a document take and give `const bm_json *`, so with a handle that is a `bm_json *` none of them could be bound, and an adapter
+would have to cast the `const` away from what it gives back. With the word it is the other way round: a function that changes the object cannot be bound for such a handle, because its type does not fit. The two functions of that
+header which are not const, for parsing and freeing, stay in C anyway.
+
+**Conditions of the reviews:**
+
+1. One declaration for each name, in the shared module: no second one, plain or const, and no `const` where the handle is used.
+2. No conversion in either direction, neither by itself nor written. A type that C uses both ways is declared plain, and its readers get reviewed adapters in C, which add `const` without a cast. If both values have to go around,
+   the C header gives the struct a second typedef (`typedef H H_read;`), and the two names are two handles; only a reviewed C function goes from the plain one to the const one, and nothing goes back.
+3. The C compares the full prototype, `_Generic(&fn, ...)` in a `_Static_assert`, and refuses a mismatch of a parameter or of the result in both directions. A member of a view is compared by its address: `h: H` of a
+   const handle needs a `const H **`, and `h: const H` a `const H *const *`. No cast, no comparison by value, and the struct can be incomplete.
+4. Such handles are set by C only, make a state not plain, and cannot be looked into, stored or returned; L13 and L23 hold for them.
+5. `nullable` is independent of the word, for parameters, results and fields, with `is_null`. A `NULL` for one that is not nullable is status 8: at the entry, as a result, when a field is read, and before a call that would get it.
+
+**Approved by** both reviewers on 2026-12-24: `review-fable-port-waves.md`, section 5 (a) and section 8 (sha256 `b0a66c1c03b6158d49480e11a02a45edd13113d8a94631bbcb648657aa0464cc`),
+and `review-astra-k3d-handles.md` (sha256 `a1e6f4d44d2b31e7c3f944c5e74ae7996841c51784afe4a1a1153dbbf01be1af`).
+
+**Built in** package K3d: `tests/v8/K3d-NOTES.md`.
