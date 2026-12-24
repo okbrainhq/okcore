@@ -16,6 +16,9 @@ python3 tests/v8/views.py
     every byte of all memory, and all pointers,
   - a Size at the ends of its type and beyond, on this target, and on one with 32 bits if programs for it run here,
   - views.ok with views.c: a mixer behind a C header with the shapes of BreadMix's, against the same in C,
+  - the C headers of a program and the block against GCC PR 126313 (wrapv.py): none, one and several, each once and in the order of the program, between
+    the two copies of the block; that no header has a block; and that a missing, an extra or a displaced copy is noticed. What GCC makes of
+    it is in gcc_bounds.py,
   - what is in the C, loops with what a view gives them, limits, headers of several files, the guide, and changed programs.
 
 Random programs are in random_views.py. Everything runs for both builds of the compiler; functions run in all modes of run.py, and with
@@ -39,6 +42,7 @@ v8, base, buffers, Buffer = buffer_fields.v8, buffer_fields.base, buffer_fields.
 from run import CC, C_FLAGS, build, check, run
 import guarded
 import state_model
+import wrapv
 import view_cases as cases
 fuzz, WARNINGS = buffer_fields.fuzz, buffer_fields.WARNINGS
 sys.modules["fuzz"] = fuzz  # as in buffer_fields.py
@@ -523,6 +527,52 @@ void _start(void) {
 
     # ---------------------------------------------------------------- C
 
+    def program_headers(self):
+        """Where the C headers of the program are, and the block against GCC PR 126313, in the C and in the header."""
+        f, B = "fn f(x: Int) -> Int { return x; }\n", wrapv.BLOCK
+        lines = lambda paths: "".join(f'#include "{p}"\n' for p in paths) + "\n" * bool(paths)
+        # What a header can be called says nothing about the block.
+        odd = ["wrapv.h", "OK_NO_GCC_WRAPV.h", "pragma-GCC/optimize.h", "a/b-1/x.y.h", "string.h", "_/-", "x..y/z.", "0.h"]
+        programs = [([], {"root": f}), ([], {"root": "state S { x: U32 }\nfn f(s: S) -> F32 { return sqrt(f32(s.x)); }"}), (["a.h"], {"root": 'include "a.h";\n' + f}), (["a.h"], {"root": 'include "a.h"; include "a.h";\n' + f}),
+                    (["z.h", "a.h", "m/a.h"], {"root": 'include "z.h";\ninclude "a.h";\ninclude "z.h";\ninclude "m/a.h";\ninclude "a.h";\n' + f}),
+                    (["b.h", "a.h", "c.h", "d.h"], {"root": 'use one;\nuse two;\ninclude "a.h";\ninclude "d.h";\n' + f, "one": 'include "b.h";\ninclude "a.h";\nfn g() { }', "two": 'use one;\ninclude "c.h";\ninclude "b.h";\nfn h() { }'}),
+                    ([f"h{i}.h" for i in range(256)], {"root": "".join(f'include "h{i}.h"; ' for i in range(256)) + f})]
+        programs += [([p], {"root": f'include "{p}";\n' + f}) for p in odd] + [(odd, {"root": "".join(f'include "{p}";\n' for p in odd) + f})]
+        for paths, files in programs:
+            about, path = f"a program with {len(paths)} C headers: {paths[:4]}", self.program(files)
+            text, header = self.compiler("emit", path), self.compiler("header", path)
+            check(text.returncode == header.returncode == 0, f"{about}\n{text.stderr}{header.stderr}")
+            text, header = text.stdout, header.stdout
+            start = text.index("#include <string.h>\n\n") + len("#include <string.h>\n\n")
+            old, wrong = text[:start] + lines(paths) + text[start:].replace(B + (lines(paths) + B) * bool(paths), "", 1), wrapv.without_block(text)[1]
+            check(not wrong and wrapv.without_block(text)[0] == old and wrapv.without_block(text.encode("latin-1")) == (old.encode("latin-1"), None), f"{about}: {wrong or 'more is taken out than the block'}")
+            check(wrapv.program_headers(text) == paths and text.count("#include \"") == len(paths), f"{about}: in the C are {wrapv.program_headers(text)[:9]}")
+            check(text.startswith(old[:start] + B + (lines(paths) + B) * bool(paths)), f"{about}: the start of the C\n{text[:1500]}")
+            check(re.findall(r'^#include "(.*)"$', header, re.M) == paths, f"{about}: in the header are {re.findall(r'^ *# *include.*', header, re.M)[:20]}")
+            check(B not in header and not any(m in re.sub(r'^#include ".*"$', "", header, flags=re.M) for m in wrapv.MARKS), f"{about}: a block in the header")
+            # Each of these is refused.
+            head, tail, P = old[:start], old[start + len(lines(paths)):], lines(paths)
+            changed = B.replace("PR 126313", "PR 126314")
+            bad = {"no block": old, "three": head + B + P + B + B + tail, "behind the definitions": head + P + "#define X 1\n" + B + tail, "in front of all": B + old, "in front of the includes of ok": head.replace("#include <inttypes.h>\n", B + "#include <inttypes.h>\n") + P + tail,
+                   "another block": head + changed + P + B * bool(paths) + tail, "one more at the end": text + B, "one more #include": text + '#include "late.h"\n', "one more, indented": text + "  # include <late.h>\n", "one more between the functions": text.replace("\nint ok_fn_", '\n#include "late.h"\nint ok_fn_', 1),
+                   "a stray directive": text + '#pragma GCC optimize ("O1")\n', "one in front": text.replace("#include <inttypes.h>\n", "#pragma GCC reset_options\n#include <inttypes.h>\n"), "a header of the program in front": text.replace("#include <inttypes.h>\n", '#include "x.h"\n#include <inttypes.h>\n'),
+                   "an odd header in front": text.replace("#include <inttypes.h>\n", "#include <x.h>\n#include <inttypes.h>\n"), "code in front": text.replace("#include <inttypes.h>\n", "int x;\n#include <inttypes.h>\n"), "no empty line in front": text.replace("#include <string.h>\n\n", "#include <string.h>\n", 1),
+                   "another include of ok at the end": text.replace("#include <stdio.h>\n#include <string.h>\n", "#include <string.h>\n#include <stdio.h>\n")}
+            if paths:
+                between = lambda b: head + B + b + B + tail
+                bad |= {"only the first": head + B + P + tail, "only the second": head + P + B + tail, "both in front": head + B + B + P + tail, "both behind": head + P + B + B + tail, "the second behind the definitions": head + B + P + "#define X 1\n" + B + tail,
+                        "the first not whole": head + changed + P + B + tail, "the second not whole": head + B + P + changed + tail, "no empty line behind them": between(P[:-1]), "two empty lines": between(P + "\n"), "an empty line in front of them": between("\n" + P), "<> between": between("#include <a.h>\n" + P),
+                        "a comment between": between("/* x */\n" + P), "a comment behind one": between(P.replace("\n", " /* x */\n", 1)), "a directive between": between("#pragma GCC reset_options\n" + P), "code between": between("int x;\n" + P), "a path upwards": between('#include "../a.h"\n' + P), "an absolute one": between('#include "/a.h"\n' + P),
+                        "two on a line": between(P.replace('"\n', '" "x.h"\n', 1)), "an indented one": between(" " + P)}
+            else:
+                bad |= {"two without a C header": head + B + B + tail, "an empty line between them": head + B + "\n" + B + tail}
+            for what, c in bad.items():
+                check(c != text and wrapv.without_block(c)[1] and wrapv.without_block(c)[0] == c, f"{about}: without_block takes {what}")
+        for name in "views", "view_host":
+            check(wrapv.without_block(self.generate(HERE / f"{name}.ok").read_text())[1] is None, f"the block in the C of {name}.ok")
+        if self.name() == "default":
+            print(f"{len(programs)} programs with 0 to 256 C headers: the block once, or before them and behind them; {len(bad)} ways to have it wrong are refused for each with a C header")
+
     def compiled_text(self):
         source = 'include "sub-1/t_2.x.h";\ninclude "t.h";\nextern const N = -1;\nextern state t { b: const F32[2], a: U32, p: F32[] len a }\nstate S as t_s { v: t, k: I64, vs: t[2], c: Char }\n'
         more = "state Q { v: t, p: F32[] len v.a, s: S, w: F32[] len s.k }\n"
@@ -663,7 +713,7 @@ def main():
         tests = Tests(pathlib.Path(tmp), options)
         for name in buffer_fields.BUILDS:
             tests.use(name)
-            for step in tests.errors, tests.valid, tests.bytes, tests.protected, tests.routes, tests.views, tests.member_types, tests.targets, tests.small, tests.layout, tests.twins, tests.edges, tests.interface, tests.hosts, tests.const_is_no_promise, tests.compiled_text, tests.same_loops, tests.limits, tests.guide:
+            for step in tests.errors, tests.valid, tests.bytes, tests.protected, tests.routes, tests.views, tests.member_types, tests.targets, tests.small, tests.layout, tests.twins, tests.edges, tests.interface, tests.hosts, tests.const_is_no_promise, tests.program_headers, tests.compiled_text, tests.same_loops, tests.limits, tests.guide:
                 step()
         tests.malformed()
         print(f"{len(cases.DECLARATIONS) + len(cases.FUNCTIONS)} declarations that are refused, {len(cases.NOT_TAKEN)} arguments, and {len(cases.PROTECTED) + len(cases.NOT_PLAIN)} statements that would change what only C changes, or copy a view")

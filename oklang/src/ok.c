@@ -5994,7 +5994,9 @@ static void print_helper(Helper h) {
  * min(1, len(x) - 1). The function then reads or writes in front of an empty buffer and returns OK_OK. With arithmetic that wraps
  * they do not do that, and the C here has no other use for these options: it never overflows. Who builds the C may not know any of
  * this, so the file says it itself. Never in a header: there it would reach the C that includes it. With -DOK_NO_GCC_WRAPV
- * it is off, for tests. See "GCC 14 to 16" in the guide, and tests/v8/toolchain.py, which shows the error. */
+ * it is off, for tests. See "GCC 14 to 16" in the guide, and tests/v8/toolchain.py, which shows the error.
+ * It stands before the C headers of the program, so that it reaches their inline functions, and GCC can put these into the functions
+ * here, which needs the same options in both; and once more behind them, because a header can switch the options off. */
 static void print_gcc_wrapv(void) {
     puts("#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 14 && __GNUC__ <= 16 && !defined(OK_NO_GCC_WRAPV)\n"
          "#pragma GCC optimize (\"wrapv\", \"wrapv-pointer\") /* GCC PR 126313: these versions can drop a bounds test otherwise */\n"
@@ -6030,7 +6032,10 @@ static void emit_file(void) {
     if (used.math) puts("#include <math.h>");
     printf("#include <inttypes.h>\n#include <stdbool.h>\n%s#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n", nstates || c_types ? "#include <stddef.h>\n" : "");
     print_gcc_wrapv();
-    print_includes();
+    if (includes.count > 0) {
+        print_includes();
+        print_gcc_wrapv();
+    }
     if (used.floats) print_float_guards();
     puts("#define OK_OK 0\n#define OK_OVERFLOW 1\n#define OK_DIV_ZERO 2");
     bool more = false; /* than overflow and division by zero */
