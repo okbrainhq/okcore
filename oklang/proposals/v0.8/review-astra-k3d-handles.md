@@ -1,0 +1,12 @@
+**Yes with conditions.** `extern handle const H;` means borrowed `const H *` everywhere, including `let`. `bm_json_get` should return `nullable bm_json`; parsing and freeing stay in C.
+
+- One declaration per name in the shared module. No per-use pointee qualifier, duplicate plain/const pair, casts or implicit conversion either way. For mixed APIs declare plain `H` and use reviewed C reader adapters adding const without casts. If both values must circulate, a C header can give the same struct a second typedef (`typedef H H_read;`); declare `extern handle H; extern handle const H_read;` as distinct nominal types. Only an explicit reviewed C helper may widen; never strip const.
+- In C, `_Static_assert` with `_Generic(&fn, …)` on the full prototype, rejecting either parameter or result mismatch in both directions. Check view members by address: `h: H` above (const handle) requires `const H **`; K3c `h: const H` requires `const H *const *`. No cast, by-value shortcut or requirement for a complete pointee. Handles are C-set only, make states non-plain, cannot be inspected, stored or returned by OkLang; L13/L23 lifetime rules stand.
+- `nullable` is independent on arguments, results and fields; allow `is_null`. Trap 8 on NULL nonnullable entry, result or field read, and before calling a nonnullable parameter with NULL. Test both handle kinds and no call on failure.
+
+**Test asks — confirmed for both emitters:**
+1. Header `static inline`: full warnings, C11 prototype assertion in `.c`, generated header consumable as C and C++, no redeclaration in either. No accessor call in the optimized GCC fixture with both wrap flags; not a universal inlining guarantee.
+2. Two independent roots use one extern-only file. Emit separately, link together with one C provider and driver, call both; no duplicate definitions.
+3. Nonnegative `bm_param`-like enum in both positions as `U32`: Linux GCC/Clang and Clang targeting x86_64/arm64 macOS. Require C compatibility, not size or C++ type identity; reject an incompatible enum. [source](https://gcc.gnu.org/onlinedocs/gcc/Structures-unions-enumerations-and-bit-fields-implementation.html)
+
+**Tested, C only:** Extracted `0b128da` declarations; handle prototype, field-address and `bm_param (*)(bm_param)` vs `U32 (*)(U32)` checks passed on all four configurations (macOS syntax-only). GCC `-fshort-enums` failed the enum assertion as intended. No K3d implementation assumed.
