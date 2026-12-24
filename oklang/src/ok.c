@@ -7,17 +7,19 @@
  * on a few small files.
  *
  * User text never reaches the C output raw: names get an ok_ prefix, Int and float
- * literals are re-printed from their value and Text literals are re-escaped.
+ * literals are re-printed from their value and Text literals are re-escaped. The exceptions are the names that
+ * C has given (see "what C declares"), which are identifiers, and the path of a header, which has only the characters of one.
  *
- * The words added after v0.2 (var, for, in, step, record, use, host, while, const, state,
+ * The words added after v0.2 (var, for, in, step, record, use, host, while, const, state, include, extern, as,
  * break, continue, drop, mut, ref, len, Bytes, Samples, File, Host and the built-in function names)
  * are recognized by position and are not reserved, so every older program keeps its
- * meaning. The types F32, F64, U8, ... and the functions that came with v0.8 are not reserved either: a
+ * meaning. The types F32, F64, U8, Size, ... and the functions that came with v0.8 are not reserved either: a
  * record or a function of the program with such a name is used instead, where it is visible.
  *
  * A record is a value; a state is memory that belongs to somebody else, or to a 'var' of a function, and its
  * fields can be assigned. What a program does with it is always about a place in it: see "paths" below. A state can also
- * have pointers to buffers that the C program owns ("buffer fields"), with their lengths next to them.
+ * have pointers to buffers that the C program owns ("buffer fields"), with their lengths next to them. An 'extern state' is
+ * a view of a struct that C declares, and the C compiler compares the two.
  *
  * A function can call the ones before it in the file, and nothing else besides
  * the built-in functions. So a call is resolved while it is parsed, there is no
@@ -84,6 +86,7 @@
 #define MAX_ALL_FNS 1024  /* functions in a program */
 #define MAX_ALL_RECORDS 1024
 #define MAX_CONSTS 1024   /* constants in a file */
+#define MAX_INCLUDES 256  /* C headers in a program */
 #define MAX_ALL_CONSTS 4096
 #define MAX_FIELDS 64     /* fields in a record */
 #define MAX_STATE_FIELDS 256 /* fields in a state */
@@ -429,6 +432,7 @@ typedef enum {
     H_GET_I8, H_GET_U16, H_GET_U32, H_GET_I32, H_GET_U64, H_GET_I64, H_GET_F32, H_GET_F64,
     H_PUT_I8, H_PUT_U16, H_PUT_U32, H_PUT_I32, H_PUT_U64, H_PUT_I64, H_PUT_F32, H_PUT_F64,
     H_SLICE, H_COPY, H_TEXT_LEN, H_TEXT_IS, H_COUNTER, H_LEAST, H_END, H_EXTENT,
+    H_FITS_SIZE, H_GET_SIZE, H_PUT_SIZE, H_SIZE_EXTENT,
     NHELPERS
 } Helper;
 
@@ -449,7 +453,10 @@ typedef enum {
  *
  * TK_STORED is the form of a value in memory. No expression has such a type: an
  * element is read as a 'value', and has to fit lo..hi when it is stored. U64 is the one that
- * reinterprets: it holds the 64 bits of an Int.
+ * reinterprets: it holds the 64 bits of an Int. Size, Char and Void are there for what C declares: size_t, of which a value
+ * that is no Int stops the function; char, which is read and written as an unsigned char; and the bytes behind a void *,
+ * which has no 'value', so it is no number, and only a buffer can have it as elements. Inside a function, the
+ * pointer of a Char[] or a Void[] is always a uint8_t *; see "views".
  *
  * TK_NONE is the result of a function without one. A call of it is a statement.
  *
@@ -490,6 +497,11 @@ static const Type stored_types[] = { /* those of v0.8 */
     STORED(U64, uint64_t, ty_int, INT64_MIN, INT64_MAX, U64, 8), STORED(I64, int64_t, ty_int, INT64_MIN, INT64_MAX, I64, 8),
     STORED(F32, float, ty_f32, INT64_MIN, INT64_MAX, F32, 4), STORED(F64, double, ty_f64, INT64_MIN, INT64_MAX, F64, 8),
 };
+static const Type ty_size = { .kind = TK_STORED, .name = "Size", .c = "size_t ", .value = &ty_int, .cast = "(size_t)", .lo = 0, .hi = INT64_MAX,
+                              .get = H_GET_SIZE, .put = H_PUT_SIZE, .bytes = 8, .align = 8, .bytes32 = 4, .align32 = 4 };
+static const Type ty_char = { .kind = TK_STORED, .name = "Char", .c = "char ", .value = &ty_int, .cast = "(uint8_t)", .lo = 0, .hi = UINT8_MAX,
+                              .get = H_GET_U8, .put = H_PUT_U8, .bytes = 1, .align = 1, .bytes32 = 1, .align32 = 1 };
+static const Type ty_void = { .kind = TK_STORED, .name = "Void", .c = "void ", .bytes = 1, .align = 1, .bytes32 = 1, .align32 = 1 };
 static const Type ty_bytes = { .kind = TK_BUFFER, .name = "Bytes", .c = "uint8_t *", .elem = &ty_u8, .writable = true };
 static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int16_t *", .elem = &ty_i16, .writable = true };
 static const Type ty_octets = { .kind = TK_BUFFER, .name = "U8[]", .c = "const uint8_t *", .elem = &ty_u8, .bytes = 8, .align = 8, .bytes32 = 4, .align32 = 4 };
@@ -514,11 +526,13 @@ static bool is_borrowed(const Type *t) { return is_buffer(t) || t->kind == TK_FI
 static bool is_number(const Type *elem) { return elem->kind == TK_STORED && elem->value && (elem->value == &ty_int || is_float(elem->value)); }
 static bool is_wide(const Type *stored) { return stored->lo < INT32_MIN || stored->hi > INT32_MAX; } /* an Int that need not fit in int32_t */
 static bool is_u64(const Type *stored) { return stored->get == H_GET_U64; }
+static bool is_byte(const Type *elem) { return elem == &ty_char || elem == &ty_void; } /* of C; a U8 has its own pointers */
 
 static bool typed_buffers; /* whether the program has any with a type of v0.8, or a state */
 static bool bit_operators; /* or an operator on bits */
 static int nstates;        /* how many states are declared so far, also in other files */
 static int npointers;      /* and buffer fields in them */
+static bool c_types;       /* whether there is an 'include', an 'extern' or an 'as' so far: the names Size, Char and Void are only known then */
 
 /* What an array has as elements, and those as elements, down to something that is no array. */
 static const Type *innermost(const Type *t) {
@@ -572,10 +586,12 @@ static bool is_visible(const Module *m) {
 typedef struct {
     Token name;
     const Type *type;
-    bool fixed;         /* in a state: it is the length of a buffer field, or a state with that in it. Only the C program changes it */
+    bool fixed;         /* in a state: it is the length of a buffer field, or a state with that in it, or 'constant'. Only the C program changes it */
+    bool constant;      /* in a view: it is const in C */
     Table path;         /* the rest is for a buffer field, or an array of them. Of Token: the field that is the length, if it is one */
     const char *length; /* the length as it is in the source; a constant as a number */
     const char *c_length; /* and in C: a constant, or f_NAME.f_NAME in the struct with the buffer field */
+    const Type *length_type; /* that of the field; NULL for a constant */
     int64_t longest;    /* which it cannot exceed */
 } Member;
 
@@ -597,8 +613,11 @@ typedef struct Record {
     bool state;            /* the rest is for a state */
     const Type *changing;  /* mut NAME */
     bool plain;            /* all in it is numbers, Bool, and arrays and states of these. Only such a state can be copied,
-                            * cleared, or be a 'var'. The one other thing that a field can be is a buffer field. */
+                            * cleared, or be a 'var'. Not plain are a buffer field and a view, and what is around them. */
     bool cleared;          /* the C has a function that clears it */
+    const char *tag;       /* the name of its struct in C, if the program gives it one: then the fields have their own names in C, too. Else NULL */
+    bool view;             /* 'extern state': C defines the struct, and it can have more fields */
+    bool open;             /* only C knows its size: it is a view, or there is one in it. Then Type.bytes and .align are 1, or less than the real ones */
     int number;            /* its place in 'records' */
 } Record;
 
@@ -808,6 +827,7 @@ typedef struct {
     Sym *table;           /* what the name of a table means */
     const char **items;   /* the elements of a table, in C */
     const Module *module; /* where it is declared */
+    bool external;        /* 'extern const': C has it too, with this name */
 } Const;
 
 static Table consts = TABLE(Const);
@@ -905,7 +925,14 @@ static const Type *find_stored(const Token *name) {
     if (is_name(name, ty_i16.name)) return &ty_i16;
     for (size_t i = 0; i < sizeof stored_types / sizeof *stored_types; i++)
         if (is_name(name, stored_types[i].name)) return &stored_types[i];
-    return NULL;
+    if (!c_types) return NULL;
+    return is_name(name, ty_size.name) ? &ty_size : is_name(name, ty_char.name) ? &ty_char : is_name(name, ty_void.name) ? &ty_void : NULL;
+}
+
+/* Memory of the program itself, an array or a table, does not have the types that are only there for C. */
+static void refuse_c_type(const Type *elem) {
+    if (elem == &ty_size || is_byte(elem))
+        fail(tok.line, tok.col, "%s is only for parameters and for fields of states, which C declares too; use %s here", elem->name, elem == &ty_size ? "I64" : "U8");
 }
 
 /* A visible state, or a type of numbers in memory: what buffers and arrays can have as elements everywhere. */
@@ -936,9 +963,9 @@ static int64_t parse_size(int64_t most, const char *too_large) {
     return size;
 }
 
-/* Whether the current token is a "mut" that belongs to the type after it, and not a record of that name. */
-static bool at_mut(void) {
-    if (v1 || !is_name(&tok, "mut")) return false;
+/* Whether the current token is this word and belongs to the type after it, and is not a record of that name. */
+static bool at_modifier(const char *word) {
+    if (v1 || !is_name(&tok, word)) return false;
     const Token t = tok;
     const size_t p = pos;
     const int l = line, c = col;
@@ -950,6 +977,8 @@ static bool at_mut(void) {
     col = c;
     return found;
 }
+
+static bool at_mut(void) { return at_modifier("mut"); }
 
 /* [ "mut" ] T "[" "]", or "mut" and a state */
 static const Type *parse_buffer_type(void) {
@@ -979,7 +1008,7 @@ static const Type *parse_type(bool param) {
         fail(tok.line, tok.col, "only a parameter can have type %s[], and only 'var NAME: %s[8];' declares an array", elem->name, elem->name);
     else if (find_float(&tok)) t = find_float(&tok);
     else if (elem && !is_state(elem) && !find_any_record(&tok))
-        fail(tok.line, tok.col, "%s is only the type of an element, as in %s[]; a value of it is an Int", elem->name, elem->name);
+        fail(tok.line, tok.col, elem == &ty_void ? "%s is only the type of what is behind a pointer, as in %s[]" : "%s is only the type of an element, as in %s[]; a value of it is an Int", elem->name, elem->name);
     else if (tok.kind != T_KINT) {
         const Record *r = tok.kind == T_NAME ? find_any_record(&tok) : NULL; /* also one named Host, as in v0.6 */
         t = find_borrowed(&tok);
@@ -1446,6 +1475,7 @@ static Stmt *new_stmt(SKind kind) {
 
 /* A state can only be a 'var', be copied or be cleared if C would have nothing to say about it. */
 static void need_plain(const Type *t, int l, int c, const char *what) {
+    if (t->record->view) fail(l, c, "a state %s cannot be %s: it is a view, and its struct in C can have more in it", t->record->type->name, what);
     if (!t->record->plain)
         fail(l, c, "a state %s cannot be %s: only one of numbers, Bools, and arrays and states of these can", t->record->type->name, what);
 }
@@ -1468,6 +1498,7 @@ static Stmt *parse_array(Stmt *s, const Type *elem) {
     Buf limit = { 0 };
     add(&limit, "the arrays of a function can have %d bytes, and with this one it would be more", MAX_ARRAYS);
     if (is_state(elem)) need_plain(elem, tok.line, tok.col, "a 'var'");
+    refuse_c_type(elem);
     next();
     next();
     const int64_t size = parse_size((MAX_ARRAYS - fn->arrays) / elem->bytes, limit.s);
@@ -1709,7 +1740,7 @@ static const char *make_usage(const char *start, const Table *members, const cha
     add(&b, "%s", start);
     for (int i = 0; i < members->count; i++) {
         const Member *m = member(members, i);
-        add(&b, "%s%.*s: %s%s%s", i ? ", " : "", (int)m->name.len, m->name.s, m->type->name, m->length ? " len " : "", m->length ? m->length : "");
+        add(&b, "%s%.*s: %s%s%s%s", i ? ", " : "", (int)m->name.len, m->name.s, m->constant ? "const " : "", m->type->name, m->length ? " len " : "", m->length ? m->length : "");
     }
     add(&b, "%s", end);
     return b.s;
@@ -1734,8 +1765,8 @@ static const Type *new_type(Type type) {
 static void name_record(Record *r, Type t) {
     Buf name = { 0 }, c = { 0 }, start = { 0 }, changing = { 0 };
     add(&name, "%.*s", (int)r->name.len, r->name.s);
-    add(&c, r->state ? "ok_st_%s " : "ok_rec_%s ", name.s);
-    add(&start, "%s { ", name.s);
+    add(&c, r->tag ? "struct %s " : r->state ? "ok_st_%s " : "ok_rec_%s ", r->tag ? r->tag : name.s);
+    add(&start, "%s%s%s { ", name.s, r->tag && !r->view ? " as " : "", r->tag && !r->view ? r->tag : "");
     add(&changing, "mut %s", name.s);
     t.kind = r->state ? TK_STATE : TK_RECORD;
     t.name = name.s;
@@ -1754,10 +1785,36 @@ static bool at_state(void) { return !v1 && is_name(&tok, "state"); }
 static bool at_host(void) { return !v1 && is_name(&tok, "host"); }
 static bool at_use(void) { return !v1 && is_name(&tok, "use"); }
 static bool at_const(void) { return !v1 && is_name(&tok, "const"); }
+static bool at_extern(void) { return !v1 && is_name(&tok, "extern"); }
+static bool at_include(void) { return !v1 && is_name(&tok, "include"); }
 
 /* A constant and a record of one name cannot both be visible: NAME { would be unclear. */
 static _Noreturn void fail_const_record(const Token *name, const Record *r) {
     fail(name->line, name->col, "'%.*s' cannot be the name of a constant and of a %s", (int)name->len, name->s, record_kind(r));
+}
+
+/* ---- what C declares
+ *
+ * A program can use constants and structs of C headers, whose paths it names with 'include'. It says again what they are, with
+ * 'extern', because ok does not read C; and the emitted C, like the header, has a _Static_assert for all of that. So a wrong view stops the C compiler:
+ * print_view says what is compared. 'state NAME as TAG' is the other way round: the program defines 'struct TAG', which C only declares.
+ * Only here names of the program are names in C as they are. */
+
+static Table includes = TABLE(Token); /* the paths, in the order of the program */
+
+static void refuse_c_word(const Token *name) {
+    static const char *const words[] = { "auto", "bool", "break", "case", "char", "const", "continue", "default", "do", "double", "enum", "extern", "float", "for", "goto",
+                                         "inline", "int", "long", "register", "restrict", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+                                         "unsigned", "void", "volatile", "while" }; /* and those that no name here can be; if a program has one with _ and a capital letter, C says so */
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++)
+        if (is_name(name, words[i])) fail(name->line, name->col, "'%s' is a word of C, so nothing has this name there", words[i]);
+}
+
+/* A name that C gives to a constant or to a struct. What starts with ok_ is the C of a program: a view of that would get around the rules for it. */
+static void check_c_name(const Token *name) {
+    refuse_c_word(name);
+    if (name->len > 2 && (memcmp(name->s, "ok_", 3) == 0 || memcmp(name->s, "OK_", 3) == 0))
+        fail(name->line, name->col, "names that start with ok_ or OK_ belong to the C that ok writes");
 }
 
 static const Expr *check_const(Expr *e, bool literal);
@@ -1773,6 +1830,7 @@ static void parse_table(Const *k) {
     const Type *elem = find_stored(&tok);
     if (!elem || !is_next('['))
         fail(colon.line, colon.col, "expected '=' but found ':' (only a table has a type: const NAME: F32[2] = [0.5, 1.0];)");
+    refuse_c_type(elem);
     next();
     next();
     Buf limit = { 0 }, c = { 0 };
@@ -1795,14 +1853,16 @@ static void parse_table(Const *k) {
     *k->table = (Sym){ .name = k->name, .type = buffer_type(elem, false, size), .kind = K_TABLE, .lo = INT64_MIN, .hi = INT64_MAX, .c = c.s };
 }
 
-/* "const" NAME "=" expr ";", or a table */
-static void parse_const(void) {
+/* "const" NAME "=" expr ";", or a table. After "extern": an Int constant that C has too. */
+static void parse_const(bool external) {
     if (module->nconsts++ == MAX_CONSTS) fail(tok.line, tok.col, "more than %d constants", MAX_CONSTS);
     if (consts.count == MAX_ALL_CONSTS) fail(tok.line, tok.col, "more than %d constants in the program", MAX_ALL_CONSTS);
     Const *k = new_entry(&consts);
     next();
     k->module = module;
+    k->external = external;
     k->name = expect_name("a constant name");
+    if (external) check_c_name(&k->name);
     const Const *old = find_const(&k->name);
     if (old && old->module == module) fail_duplicate("constant", "declared", &k->name, &old->name, module);
     if (old)
@@ -1810,12 +1870,13 @@ static void parse_const(void) {
              (int)k->name.len, k->name.s, old->module->name, old->module->path, old->name.line, old->name.col);
     if (find_record(&k->name)) fail_const_record(&k->name, find_record(&k->name));
     fn = NULL; /* a call is not in a function */
-    if (tok.kind == T_COLON) {
+    if (tok.kind == T_COLON && !external) {
         parse_table(k);
     } else {
         expect(T_ASSIGN, "'='");
         const bool literal = at_number();
         k->value = tok.kind == T_TEXT ? parse_operand() : check_const(parse_expr(), literal);
+        if (external && k->value->kind != E_INT) fail(k->value->line, k->value->col, "an 'extern const' is an Int; the C compiler compares it with the constant in C");
     }
     expect(T_SEMI, "';'");
     consts.count++; /* from here on it can be used */
@@ -1910,19 +1971,25 @@ static void find_length(const Record *r, Member *m) {
         if (i == 0) field->fixed = true;
         t = field->type;
         add(&source, "%s%.*s", i ? "." : "", (int)name->len, name->s);
-        add(&c, "%sf_%.*s", i ? "." : "", (int)name->len, name->s);
+        add(&c, "%s%s%.*s", i ? "." : "", in->tag ? "" : "f_", (int)name->len, name->s);
     }
-    if (t->kind != TK_STORED || t->value != &ty_int || is_u64(t))
-        fail(name->line, name->col, "'%s' is %s; the length of a buffer field is a number of type U8, I8, U16, I16, U32, I32 or I64", source.s, t->name);
+    if (t->kind != TK_STORED || t->value != &ty_int || is_u64(t) || t == &ty_char)
+        fail(name->line, name->col, "'%s' is %s; the length of a buffer field is a number of type U8, I8, U16, I16, U32, I32%s", source.s, t->name, c_types ? ", I64 or Size" : " or I64");
     m->length = source.s;
     m->c_length = c.s;
+    m->length_type = t;
     m->longest = t->hi;
 }
 
 /* The type of a field m of a state r: a type of numbers in memory, Bool, a state declared above, or an array of one of these; or a
- * buffer field, [ "mut" ] T { "[" size "]" } "[" "]" "len" LENGTH. */
+ * buffer field, [ "mut" ] T { "[" size "]" } "[" "]" "len" LENGTH. In a view, "const" can come before it: the member is const in C. */
 static const Type *parse_field_type(const Record *r, Member *m) {
     static const char too_large[] = "a state can have at most 2147483647 bytes, and with this field it would be more";
+    if (c_types && at_modifier("const")) {
+        if (!r->view) fail(tok.line, tok.col, "'const' is for a field of an 'extern state', where the member of the struct in C is const");
+        m->constant = m->fixed = true;
+        next();
+    }
     const Token start = tok;
     const bool writable = at_mut();
     if (writable) next();
@@ -1935,8 +2002,8 @@ static const Type *parse_field_type(const Record *r, Member *m) {
     const Record *other = tok.kind == T_NAME && !t ? find_any_record(&tok) : NULL;
     if (other && other->state) fail_if_hidden("state", &tok, other->module);
     if (!t)
-        fail(tok.line, tok.col, "a field of a state must be Bool, F32, F64, U8, I8, U16, I16, U32, I32, U64, I64, a state declared above, or an array of one of these, "
-             "but found %s", describe());
+        fail(tok.line, tok.col, "a field of a state must be Bool, F32, F64, U8, I8, U16, I16, U32, I32, U64, I64, %sa state declared above, or an array of one of these, "
+             "but found %s", c_types ? "Size, Char, " : "", describe());
     for (next(); tok.kind == T_LBRACKET; ) {
         pointer = is_next(']');
         if (n == MAX_DIMENSIONS && !pointer) fail(tok.line, tok.col, "an array has at most %d dimensions", MAX_DIMENSIONS);
@@ -1954,6 +2021,8 @@ static const Type *parse_field_type(const Record *r, Member *m) {
         parse_length(m, t);
         t = buffer_type(t, writable, 0);
         npointers++;
+    } else if (t == &ty_void) {
+        fail(start.line, start.col, "Void is only the type of what is behind a pointer: Void[] len 64, or len and the name of a field");
     } else if (writable) {
         fail(start.line, start.col, "'mut' belongs to a buffer field, such as mut F32[] len 64; everything else in a state can be changed where the state can");
     }
@@ -1967,8 +2036,21 @@ static const Type *parse_field_type(const Record *r, Member *m) {
 /* n, or the next number after it that is a multiple of align. */
 static int64_t aligned(int64_t n, int align) { return (n + align - 1) / align * align; }
 
-/* "state" NAME "{" NAME ":" TYPE { "," NAME ":" TYPE } "}" */
-static void parse_state(void) {
+/* The struct that a state is in C. Nothing else in the program can be the same one. */
+static void parse_tag(Record *r, const Token *name) {
+    Buf tag = { 0 };
+    check_c_name(name);
+    add(&tag, "%.*s", (int)name->len, name->s);
+    for (int i = 0; i < records.count; i++) {
+        const Record *old = record_at(i);
+        if (old->tag && strcmp(old->tag, tag.s) == 0)
+            fail(name->line, name->col, "'struct %s' of C belongs to state '%s' already; there is one state for it in a program", tag.s, old->type->name);
+    }
+    r->tag = tag.s;
+}
+
+/* "state" NAME [ "as" NAME ] "{" NAME ":" TYPE { "," NAME ":" TYPE } "}". After "extern", it is a view of 'struct NAME' of C. */
+static void parse_state(bool view) {
     if (module->nrecords++ == MAX_RECORDS) fail(tok.line, tok.col, "more than %d records and states", MAX_RECORDS);
     if (records.count == MAX_ALL_RECORDS) fail(tok.line, tok.col, "more than %d records and states in the program", MAX_ALL_RECORDS);
     Record *r = new_entry(&records);
@@ -1981,12 +2063,22 @@ static void parse_state(void) {
     r->number = records.count;
     r->state = true;
     r->fields = (Table)TABLE(Member);
+    r->view = r->open = view;
     r->name = expect_name("a state name");
     r->plain = strlen(OKLANG_NOT_PLAIN) == 0 || strncmp(r->name.s, OKLANG_NOT_PLAIN, strlen(OKLANG_NOT_PLAIN)) != 0;
     const Record *old = find_any_record(&r->name);
     if (old) fail_duplicate("state", "declared", &r->name, &old->name, old->module);
     if (find_borrowed(&r->name)) fail(r->name.line, r->name.col, "'%s' is a built-in type", find_borrowed(&r->name)->name);
     if (find_const(&r->name)) fail_const_record(&r->name, r);
+    r->plain &= !view;
+    if (view) {
+        parse_tag(r, &r->name);
+    } else if (is_name(&tok, "as")) {
+        next();
+        const Token tag = expect_name("the name of a struct in C");
+        parse_tag(r, &tag);
+        c_types = true;
+    }
     expect(T_LBRACE, "'{'");
     while (tok.kind != T_RBRACE || r->fields.count == 0) {
         if (r->fields.count > 0) expect(T_COMMA, "',' or '}'");
@@ -1994,11 +2086,13 @@ static void parse_state(void) {
         const Token name = expect_name("a field name");
         if (find_field(r, &name) < r->fields.count)
             fail(name.line, name.col, "field '%.*s' is already declared", (int)name.len, name.s);
+        if (r->tag) refuse_c_word(&name);
         expect(T_COLON, "':' and a type after the field name");
         const Token start = tok;
         Member m = { .name = name };
         const Type *t = m.type = parse_field_type(r, &m), *const base = innermost(t);
         r->plain &= !is_pointer(base) && !(is_state(base) && !base->record->plain);
+        r->open |= is_state(base) && base->record->open;
         *(Member *)new_entry(&r->fields) = m;
         r->fields.count++;
         bytes = aligned(bytes, t->align) + t->bytes;
@@ -2010,9 +2104,42 @@ static void parse_state(void) {
     next();
     for (int i = 0; i < r->fields.count; i++)
         if (is_pointer(innermost(member(&r->fields, i)->type))) find_length(r, member(&r->fields, i));
+    if (view) bytes = align = bytes32 = align32 = 1;
     name_record(r, (Type){ .bytes = (int)aligned(bytes, align), .align = align, .bytes32 = (int)aligned(bytes32, align32), .align32 = align32 });
     records.count++; /* from here on it can be used */
     nstates++;
+}
+
+/* "include" TEXT ";". The path stands in an #include of the C, so it is only what the path of a header needs to be: names with letters,
+ * digits, '_', '-' and '.', with a '/' between them, and none that starts with a '.'. */
+static void parse_include(void) {
+    next();
+    const Token path = tok;
+    if (tok.kind != T_TEXT) fail(tok.line, tok.col, "expected the path of a C header, such as \"lib/mixer.h\", but found %s", describe());
+    bool good = path.len > 0 && path.s[path.len - 1] != '/';
+    for (size_t i = 0; i < path.len && good; i++) {
+        const unsigned char c = (unsigned char)path.s[i];
+        const bool first = i == 0 || path.s[i - 1] == '/';
+        good = is_word(c) || (!first && (c == '.' || c == '/')) || c == '-';
+    }
+    if (!good) fail(path.line, path.col, "the path of a C header is relative, with letters, digits, '_', '-', '.' and '/', and no part of it is empty or starts with '.'");
+    next();
+    expect(T_SEMI, "';'");
+    c_types = true;
+    for (int i = 0; i < includes.count; i++)
+        if (same_name(entry(&includes, i), &path)) return; /* once is enough */
+    if (includes.count == MAX_INCLUDES) fail(path.line, path.col, "more than %d C headers in the program", MAX_INCLUDES);
+    *(Token *)new_entry(&includes) = path;
+    includes.count++;
+}
+
+/* What C declares: "extern" and a constant or a state */
+static void parse_extern(void) {
+    next();
+    c_types = true;
+    if (at_const()) parse_const(true);
+    else if (at_state()) parse_state(true);
+    else fail(tok.line, tok.col, "expected 'const' or 'state' after 'extern' but found %s", describe());
 }
 
 /* NAME "(" [ NAME ":" TYPE { "," NAME ":" TYPE } ] ")" [ "->" TYPE ], after "fn" */
@@ -2204,11 +2331,13 @@ static void parse_file(void) {
     while (at_use()) parse_use();
     do {
         if (at_record()) parse_record();
-        else if (at_state()) parse_state();
-        else if (at_const()) parse_const();
+        else if (at_state()) parse_state(false);
+        else if (at_const()) parse_const(false);
+        else if (at_extern()) parse_extern();
+        else if (at_include()) parse_include();
         else parse_function();
         if (v1 && tok.kind == T_FN) fail(tok.line, tok.col, "only one function per file");
-    } while (tok.kind == T_FN || at_record() || at_state() || at_const() || at_host());
+    } while (tok.kind == T_FN || at_record() || at_state() || at_const() || at_extern() || at_include() || at_host());
     if (at_use()) fail(tok.line, tok.col, "'use' must come first in the file, before every function and record");
     if (tok.kind != T_EOF)
         fail(tok.line, tok.col, "expected %s but found %s",
@@ -2768,7 +2897,8 @@ static const char *fixed_note(const Expr *place) {
     for (const Expr *e = place; e != end; e = e->a)
         if (e->kind == E_FIELD && e->member && e->member->fixed) found = e;
     if (!found && end->kind == E_VAR && end->sym && end->sym->kind == K_REF && !is_buffer(end->type)) return fixed_note(end->sym->place);
-    if (found) add(&b, ": '%s' is the length of a buffer field, or has it in it, and only the C program changes that", place_name(found));
+    if (found && found->member->constant) add(&b, ": '%s' is const in C", place_name(found));
+    else if (found) add(&b, ": '%s' is the length of a buffer field, or has it in it, and only the C program changes that", place_name(found));
     return found ? b.s : "";
 }
 
@@ -2812,9 +2942,15 @@ static void check_limit(Expr *e) {
     *e = (Expr){ .kind = E_INT, .line = e->line, .col = e->col, .type = &ty_int, .ival = v, .lo = v, .hi = v };
 }
 
-/* Whether both are buffers with the same elements, or the same state. */
-static bool is_alike(const Type *a, const Type *b) {
-    return is_buffer(a) ? is_buffer(b) && a->elem == b->elem : is_state(a) && is_state(b) && a->record == b->record;
+/* Whether a parameter with elements 'want' can have a buffer with elements 'got'. A Char[] or a Void[] is a buffer of bytes, and so is what is in
+ * numbers of any type, but not what is in a state, or a pointer. The other way round, bytes are a U8[] and nothing else. */
+static bool holds(const Type *want, const Type *got) {
+    return want == got || (is_byte(want) && (is_number(got) || is_byte(got))) || (want == &ty_u8 && is_byte(got));
+}
+
+/* Whether both are buffers with the same elements, or bytes, or the same state. */
+static bool is_alike(const Type *want, const Type *got) {
+    return is_buffer(want) ? is_buffer(got) && holds(want->elem, got->elem) : is_state(want) && is_state(got) && want->record == got->record;
 }
 
 /* Whether 'got' can be where 'want' is: a read-only buffer or state not as mut. */
@@ -2952,6 +3088,7 @@ static const Type *check_buffer(Expr *e) {
 /* PLACE[index], for a read or a write. */
 static const Type *check_element(Expr *e) {
     const Type *t = check_buffer(e);
+    if (t->elem == &ty_void) fail(e->line, e->col, "'%s' is %s, which has no elements here; pass it to a function as a U8[]", place_name(e->a), t->name);
     const Type *index = check_expr(e->b);
     if (index != &ty_int) fail(e->b->line, e->b->col, "an index must be Int but is %s", index->name);
     mark_lets(e->b);
@@ -3720,6 +3857,29 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
     [H_EXTENT] = { "extent",
         "/* How many elements a buffer in a state has: none if its pointer is NULL or its length is negative. */\n"
         "static int64_t ok_extent(const void *p, int64_t n) { return p && n > 0 ? n : 0; }\n" },
+    /* A size_t is never negative, and may have 32 or 64 bits. Through uint64_t no comparison is always true in C, which would be a warning. */
+    [H_FITS_SIZE] = { "fits_size", "static bool ok_fits_size(int64_t v) { return v >= 0 && (uint64_t)(size_t)v == (uint64_t)v; }\n" },
+    [H_GET_SIZE] = { "get_size",
+        "static int ok_get_size(const size_t *p, int64_t n, int64_t i, int64_t *r) {\n"
+        "    if (i < 0 || i >= n) return OK_INDEX;\n"
+        "    if ((uint64_t)p[i] > INT64_MAX) return OK_NARROW;\n"
+        "    *r = (int64_t)p[i];\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_PUT_SIZE] = { "put_size",
+        "static int ok_put_size(size_t *p, int64_t n, int64_t i, int64_t v) {\n"
+        "    if (i < 0 || i >= n) return OK_INDEX;\n"
+        "    if (!ok_fits_size(v)) return OK_NARROW;\n"
+        "    p[i] = (size_t)v;\n"
+        "    return OK_OK;\n"
+        "}\n" },
+    [H_SIZE_EXTENT] = { "size_extent",
+        "/* The same for a length that is a size_t. */\n"
+        "static int ok_size_extent(const void *p, size_t n, int64_t *r) {\n"
+        "    if (p && (uint64_t)n > INT64_MAX) return OK_NARROW;\n"
+        "    *r = p ? (int64_t)n : 0;\n"
+        "    return OK_OK;\n"
+        "}\n" },
 };
 
 typedef struct {
@@ -3741,8 +3901,9 @@ static const char *use(Helper h) {
     if (h == H_SHL || h == H_SHR) used.status[ST_SHIFT] = true;
     if (h == H_TO_INT) used.status[ST_CONVERT] = true;
     const bool put = h == H_PUT_U8 || h == H_PUT_I16 || (h >= H_PUT_I8 && h <= H_PUT_I32);
-    if (put) used.status[ST_NARROW] = true;
-    if (put || h == H_GET_U8 || h == H_GET_I16 || (h >= H_GET_I8 && h <= H_TEXT_IS)) used.status[ST_INDEX] = true;
+    if (h == H_PUT_SIZE) use(H_FITS_SIZE);
+    if (put || h == H_GET_SIZE || h == H_PUT_SIZE || h == H_SIZE_EXTENT) used.status[ST_NARROW] = true;
+    if (put || h == H_GET_SIZE || h == H_PUT_SIZE || h == H_GET_U8 || h == H_GET_I16 || (h >= H_GET_I8 && h <= H_TEXT_IS)) used.status[ST_INDEX] = true;
     return helpers[h].name;
 }
 
@@ -4666,17 +4827,30 @@ static void gen_steps(const Expr *e, Steps *s, int in) {
     if (e->kind == E_INDEX) s->index[s->n++] = gen_expr(e->b, in);
 }
 
+/* The name that a field of a state has in C. */
+static const char *field_name(const Record *r, const Token *name) { return text("%s%.*s", r->tag ? "" : "f_", (int)name->len, name->s); }
+
 /* The C name of a pointer to a state, if e is the name of a parameter or a 'ref'; else NULL. */
 static const char *state_pointer(const Expr *e) {
     if (e->kind != E_VAR || !is_state(e->type) || (e->sym->kind != K_PARAM && e->sym->kind != K_REF)) return NULL;
     return text(e->sym->kind == K_REF ? "ok_v_%.*s" : "ok_p_%.*s", (int)e->name.len, e->name.s);
 }
 
+/* What a pointer to the elements of a buffer is inside a function, and a cast to that from what it is in C, if one is needed. */
+static const char *pointer_type(const Type *buffer) { return !is_byte(buffer->elem) ? buffer->c : buffer->writable ? "uint8_t *" : "const uint8_t *"; }
+static const char *pointer_cast(const Type *buffer) { return !is_byte(buffer->elem) ? "" : buffer->writable ? "(uint8_t *)" : "(const uint8_t *)"; }
+
 /* The pointer and the length that are in a buffer field now. */
 static View load_buffer(const Expr *field, const Where *at, int in) {
     const char *const p = new_temp(), *const n = new_temp(), *const c = field->member->c_length;
-    put_at(in, "%sconst %s = %s;\n", field->type->c, p, at->c);
-    put_at(in, "const int64_t %s = ok_%s(%s, %s%s);\n", n, use(H_EXTENT), p, *c == 'f' ? at->owner : "", c);
+    const Type *const length = field->member->length_type;
+    put_at(in, "%sconst %s = %s%s;\n", pointer_type(field->type), p, pointer_cast(field->type), at->c);
+    if (length == &ty_size) {
+        put_at(in, "int64_t %s;\n", n);
+        put_checked(in, "ok_%s(%s, %s%s, &%s)", use(H_SIZE_EXTENT), p, at->owner, c, n);
+    } else {
+        put_at(in, "const int64_t %s = ok_%s(%s, %s%s);\n", n, use(H_EXTENT), p, length ? at->owner : "", c);
+    }
     return (View){ p, n };
 }
 
@@ -4686,7 +4860,7 @@ static Where put_steps(const Expr *e, const Steps *s, int *n, int in) {
     const Where a = put_steps(e->a, s, n, in);
     if (e->kind == E_FIELD) {
         const char *const owner = state_pointer(e->a) ? text("%s->", state_pointer(e->a)) : text("%s.", a.c);
-        return (Where){ text("%sf_%.*s", owner, (int)e->name.len, e->name.s), owner };
+        return (Where){ text("%s%s", owner, field_name(e->a->type->record, &e->name)), owner };
     }
     const char *const index = s->index[(*n)++];
     const View v = is_buffer_field(e->a) ? load_buffer(e->a, &a, in) : (View){ a.c, length(e->a) };
@@ -4708,6 +4882,13 @@ static const char *pointer_to(const Expr *e, const char *where) { return state_p
 /* The number or the Bool at a place in memory now, in a temporary. So a later store or call does not change it. */
 static const char *load(const Expr *e, const char *where, int in) {
     const char *t = new_temp();
+    if (e->stored == &ty_char) where = text("(uint8_t)%s", where);
+    if (e->stored == &ty_size) { /* the only number that can be there and is no Int */
+        const char *const size = new_temp();
+        put_at(in, "const uint64_t %s = %s;\n", size, where);
+        put_trap(ST_NARROW, in, "%s > INT64_MAX", size);
+        where = text("(int64_t)%s", size);
+    }
     if (is_u64(e->stored)) put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SIGNED), where);
     else put_at(in, "const %s%s = %s;\n", e->type != &ty_int ? e->type->c : is_wide(e->stored) ? "int64_t " : "int32_t ", t, where);
     return t;
@@ -4720,7 +4901,10 @@ static const char *load(const Expr *e, const char *where, int in) {
  * An empty buffer can be NULL, and C has no NULL + 0; but then a valid slice of it starts at 0.
  * Without 'pointer', for len, there is only the length, and it is an int64_t: the checker knows no range of it, so nobody
  * who compares it expects the int32_t that the end of a slice can be. (That of a buffer field is an int64_t too. It has a range, that of the
- * field with the length; an int64_t is never too narrow.) */
+ * field with the length; an int64_t is never too narrow.)
+ *
+ * The pointer of a Char[] or a Void[] is a uint8_t * from here on, wherever it comes from. C has the other types in the signature of a
+ * function, whose first lines convert it, and in structs. */
 static View gen_view(const Expr *e, bool pointer, int in) {
     if (e->kind == E_CALL) { /* bytes(t) */
         const char *t = gen_expr(e->args[0], in), *n = new_temp();
@@ -4734,18 +4918,28 @@ static View gen_view(const Expr *e, bool pointer, int in) {
     int n_steps = 0;
     const Where at = pointer || whole->kind != E_VAR ? put_steps(whole, &s, &n_steps, in) : (Where){ NULL, NULL };
     const View all = is_buffer_field(whole) ? load_buffer(whole, &at, in) : (View){ pointer ? at.c : NULL, length(whole) };
-    const char *const p = all.p;
+    const bool in_state = pointer && whole->kind != E_VAR && !is_buffer_field(whole);
+    const char *const p = in_state && is_byte(whole->type->elem) ? text("(%s%s)", pointer_cast(whole->type), all.p) : all.p;
     for (int i = 0; i < n_steps && !pointer; i++) put_at(in, "(void)%s;\n", s.index[i]); /* nobody needs one that is not tested */
-    if (whole == e) return all;
+    if (whole == e) return (View){ p, all.n };
     put_checked(in, "ok_%s(%s, %s, %s)", use(H_SLICE), all.n, from, to);
     /* An operand must not look like an int32_t, nor like a constant that does not fit one: see the comparisons in gen_expr. */
     if (is_constant(e->b) && e->b->lo == 0) return (View){ p, pointer || (e->c->kind == E_INT) == is_small(e->c) ? to : widen(to, in) };
     const char *start = new_temp(), *n = new_temp();
     if (!pointer) start = NULL;
-    else if (e->b->lo > 0) put_at(in, "%sconst %s = %s + %s;\n", e->type->c, start, p, from);
-    else put_at(in, "%sconst %s = %s > 0 ? %s + %s : %s;\n", e->type->c, start, from, p, from, p);
+    else if (e->b->lo > 0) put_at(in, "%sconst %s = %s + %s;\n", pointer_type(e->type), start, p, from);
+    else put_at(in, "%sconst %s = %s > 0 ? %s + %s : %s;\n", pointer_type(e->type), start, from, p, from, p);
     put_at(in, "const int64_t %s = (int64_t)%s - %s;\n", n, to, from);
     return (View){ start, n };
+}
+
+/* The number of bytes in n elements. It fits an Int if C has told the truth about the length. */
+static const char *count_bytes(const Type *buffer, const char *n, int in) {
+    if (buffer->elem->bytes == 1) return n;
+    const char *const t = new_temp(), *const size = buffer->elem == &ty_size ? "(int64_t)sizeof(size_t)" : int_constant(buffer->elem->bytes);
+    put_at(in, "int64_t %s;\n", t);
+    put_checked(in, "ok_%s(%s, %s, &%s)", use(H_MUL), n, size, t);
+    return t;
 }
 
 /* An argument as it stands in the C call. The type is that of the parameter. A record
@@ -4754,7 +4948,8 @@ static const char *gen_arg(const Expr *e, const Type *type, int in) {
     if (is_state(type)) return pointer_to(e, gen_place(e, in).c);
     if (is_buffer(type)) {
         const View v = gen_view(e, true, in);
-        return text("%s, %s", v.p, v.n);
+        if (!is_byte(type->elem)) return text("%s, %s", v.p, v.n);
+        return text("%s%s, %s", type->elem == &ty_void ? "" : type->writable ? "(char *)" : "(const char *)", v.p, count_bytes(e->type, v.n, in)); /* a void * needs no cast */
     }
     if (is_borrowed(type)) return place(e);
     const char *value = gen_expr(e, in);
@@ -4815,6 +5010,10 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
  * fail, so only what can happen is tested; for a Bytes and a Samples, the C stays what it was. */
 static void put_narrow(const Type *elem, const Expr *e, const char *value, int in) {
     if (e->type != &ty_int) return;
+    if (elem == &ty_size) { /* C only promises that a size_t has 16 bits */
+        if (low(e) < 0 || high(e) > UINT16_MAX) put_trap(ST_NARROW, in, "!ok_%s(%s)", use(H_FITS_SIZE), value);
+        return;
+    }
     const bool below = low(e) < elem->lo, above = high(e) > elem->hi;
     if ((below && above) || ((below || above) && (elem == &ty_u8 || elem == &ty_i16)))
         put_trap(ST_NARROW, in, "%s < %" PRId64 " || %s > %" PRId64, value, elem->lo, value, elem->hi);
@@ -5025,8 +5224,8 @@ static const char *element(const Expr *e, const char *index, int in) {
     if (!is_neighbour(e)) return text("%s[%s]", buffer, index);
     const int64_t first = e->group->first;
     const char *const p = new_temp();
-    if (first == 0) put_at(in, "%sconst %s = %s + %s;\n", e->a->type->c, p, buffer, index);
-    else put_at(in, "%sconst %s = %s + ((int64_t)%s + %s);\n", e->a->type->c, p, buffer, index, int_constant(first));
+    if (first == 0) put_at(in, "%sconst %s = %s + %s;\n", pointer_type(e->a->type), p, buffer, index);
+    else put_at(in, "%sconst %s = %s + ((int64_t)%s + %s);\n", pointer_type(e->a->type), p, buffer, index, int_constant(first));
     return text("%s[%" PRId64 "]", p, e->offset - first);
 }
 
@@ -5226,7 +5425,7 @@ static void gen_path_assign(const Expr *to, const Expr *e, int in) {
     value = gen_expr(e, in);
     const Where target = put_steps(to, &s, &n, in);
     put_narrow(to->stored, e, value, in);
-    put_at(in, "%s = %s%s;\n", target.c, to->stored->cast ? to->stored->cast : "", value);
+    put_at(in, to->stored == &ty_char ? "*(uint8_t *)&%s = %s%s;\n" : "%s = %s%s;\n", target.c, to->stored->cast ? to->stored->cast : "", value);
 }
 
 /* The index of the target, then the value, then the check of both, then the store. */
@@ -5347,7 +5546,7 @@ static void print_c_signature(const Fn *f) {
         const int len = (int)p->name.len;
         if (i > 0) printf(", ");
         if (is_record(p->type) || is_state(p->type)) printf("%s%s*ok_p_%.*s", p->type->writable ? "" : "const ", p->type->c, len, p->name.s);
-        else printf("%sok_v_%.*s", p->type->c, len, p->name.s);
+        else printf("%sok_%c_%.*s", p->type->c, is_buffer(p->type) && is_byte(p->type->elem) ? 'p' : 'v', len, p->name.s);
         if (is_buffer(p->type)) printf(", int64_t ok_n_%.*s", len, p->name.s);
     }
     if (has_result(f)) printf("%s%s*ok_out)", f->params.count ? ", " : "", f->ret->c);
@@ -5355,8 +5554,8 @@ static void print_c_signature(const Fn *f) {
 }
 
 /* A field of a C struct. */
-static void print_field(const Member *m) {
-    printf("    %sf_%.*s", innermost(m->type)->c, (int)m->name.len, m->name.s);
+static void print_field(const Record *r, const Member *m) {
+    printf("    %s%s", innermost(m->type)->c, field_name(r, &m->name));
     for (const Type *t = m->type; is_array(t); t = t->elem) printf("[%" PRId64 "]", t->size);
     puts(";");
 }
@@ -5367,20 +5566,93 @@ static void print_bytes(int64_t n, int64_t n32) {
     else printf("(sizeof(void *) == 8 ? %" PRId64 " : %" PRId64 ")", n, n32);
 }
 
+/* A C type without the space before the name that it declares. */
+static const char *bare(const char *c) {
+    const size_t n = strlen(c);
+    return n > 0 && c[n - 1] == ' ' ? text("%.*s", (int)n - 1, c) : c;
+}
+
+/* The C type of a field; with 'pointer', of a pointer to it. A field that is const in C has another type than one that is not.
+ * With 'plain', a buffer field without 'mut' is a pointer to elements that C can change. */
+static const char *member_type(const Member *m, bool pointer, bool plain) {
+    const Type *const base = innermost(m->type);
+    const char *const c = plain && is_pointer(base) ? base->c + strlen("const ") : base->c;
+    const char *t = is_pointer(base) ? text("%s%s", c, m->constant ? "const " : "") : text("%s%s", m->constant ? "const " : "", c);
+    if (pointer) t = text("%s%s", t, is_array(m->type) ? "(*)" : "*");
+    for (const Type *a = m->type; is_array(a); a = a->elem) t = text("%s[%" PRId64 "]", t, a->size);
+    return bare(t);
+}
+
+/* What the C compiler compares for a view of a struct that C defines, field by field:
+ *   - its type, exactly: that of its address, which has the sizes of an array, const, volatile and _Atomic in it, and which a bit-field does
+ *     not have. The size, too: for Clang a pointer to an array without a size is one to any array;
+ *   - that it is aligned, in the struct and with it, as it is not in a packed one;
+ *   - that it shares no byte with another field of the view, as the members of a union do.
+ * It cannot see that a single field is in a union that has no name; that no view says so is up to its author. */
+static void print_view(const Record *r) {
+    const char *const name = r->tag;
+    printf("/* extern state %s */\n#ifndef OK_VIEW_%s\n#define OK_VIEW_%s 0x%016" PRIx64 "u\n", r->usage, name, name, r->shape);
+    for (int i = 0; i < r->fields.count; i++) {
+        const Member *const m = member(&r->fields, i);
+        const Type *const base = innermost(m->type);
+        const char *const field = field_name(r, &m->name), *const type = member_type(m, false, false), *const align = is_pointer(base) ? "void *" : bare(base->c);
+        const char *is = text("OK_IS(&((struct %s *)0)->%s, %s)", name, field, member_type(m, true, false));
+        if (is_pointer(base) && !base->writable) is = text("(%s || OK_IS(&((struct %s *)0)->%s, %s))", is, name, field, member_type(m, true, true));
+        printf("OK_LAYOUT(%s && OK_SIZE(struct %s, %s) == sizeof(%s), \"member '%s' of struct %s has another type than in OkLang: %s%s\");\n", is, name, field, type, field, name, m->constant ? "const " : "", m->type->name);
+        printf("OK_LAYOUT(offsetof(struct %s, %s) %% OK_ALIGNOF(%s) == 0 && OK_ALIGNOF(struct %s) %% OK_ALIGNOF(%s) == 0, \"member '%s' of struct %s is not aligned\");\n", name, field, align, name, align, field, name);
+        if (i > 0) printf("OK_LAYOUT(");
+        for (int k = 0; k < i; k++) printf("%sOK_APART(struct %s, %s, %s)", k ? "\n    && " : "", name, field, field_name(r, &member(&r->fields, k)->name));
+        if (i > 0) printf(", \"member '%s' of struct %s shares memory with another field of the view\");\n", field, name);
+    }
+    printf("#elif OK_VIEW_%s != 0x%016" PRIx64 "u\n#error \"another OkLang file has another view of struct %s\"\n#endif\n\n", name, r->shape, name);
+}
+
+/* The alignment of a field, in C. */
+static void print_align(const Type *t) {
+    const Type *const base = innermost(t);
+    if (is_state(base) && base->record->open) printf("OK_ALIGNOF(%s)", bare(base->c));
+    else print_bytes(t->align, t->align32);
+}
+
+/* The layout of a state with a C struct in it, whose size ok does not know: each field comes right after the one before it. */
+static void print_open_layout(const Record *r, const char *type) {
+    const Token *last = NULL;
+    printf("OK_LAYOUT(sizeof(%s) <= INT32_MAX", type);
+    for (int i = 0; i < r->fields.count; i++) {
+        const Member *const m = member(&r->fields, i);
+        const Type *const base = innermost(m->type);
+        printf("\n    && offsetof(%s, %s) == ", type, field_name(r, &m->name));
+        if (last) printf("OK_AFTER(%s, %s, ", type, field_name(r, last));
+        if (last) print_align(m->type);
+        printf(last ? ")" : "0");
+        if (!is_state(base) || !base->record->open) {
+            printf(" && OK_SIZE(%s, %s) == ", type, field_name(r, &m->name));
+            print_bytes(m->type->bytes, m->type->bytes32);
+        }
+        last = &m->name;
+    }
+    printf("\n    && sizeof(%s) == OK_AFTER(%s, %s, OK_ALIGNOF(%s))", type, type, field_name(r, last), type);
+}
+
 /* The C type of a state. ok relies on its size, and C code on both sides on all of it, so the C compiler has to agree with
  * parse_state about the layout. */
 static void print_state(const Record *r) {
-    const char *name = r->type->name;
+    const char *name = r->type->name, *const type = bare(r->type->c);
     int64_t at = 0, at32 = 0;
-    printf("/* state %s */\n#ifndef OK_ST_%s\n#define OK_ST_%s 0x%016" PRIx64 "u\ntypedef struct ok_st_%s {\n", r->usage, name, name, r->shape, name);
-    for (int i = 0; i < r->fields.count; i++) print_field(member(&r->fields, i));
-    printf("} ok_st_%s;\nOK_LAYOUT(sizeof(ok_st_%s) == ", name, name);
-    print_bytes(r->type->bytes, r->type->bytes32);
-    for (int i = 0; i < r->fields.count; i++) {
+    printf("/* state %s */\n#ifndef OK_ST_%s\n#define OK_ST_%s 0x%016" PRIx64 "u\n%sstruct %s {\n", r->usage, name, name, r->shape, r->tag ? "" : "typedef ", r->tag ? r->tag : type);
+    for (int i = 0; i < r->fields.count; i++) print_field(r, member(&r->fields, i));
+    printf("}%s%s;\n", r->tag ? "" : " ", r->tag ? "" : type);
+    if (r->open) {
+        print_open_layout(r, type);
+    } else {
+        printf("OK_LAYOUT(sizeof(%s) == ", type);
+        print_bytes(r->type->bytes, r->type->bytes32);
+    }
+    for (int i = 0; i < r->fields.count && !r->open; i++) {
         const Member *m = member(&r->fields, i);
         at = aligned(at, m->type->align);
         at32 = aligned(at32, m->type->align32);
-        printf("\n    && offsetof(ok_st_%s, f_%.*s) == ", name, (int)m->name.len, m->name.s);
+        printf("\n    && offsetof(%s, %s) == ", type, field_name(r, &m->name));
         print_bytes(at, at32);
         at += m->type->bytes;
         at32 += m->type->bytes32;
@@ -5396,12 +5668,12 @@ static void print_clears(void) {
         const Record *r = record_at(k);
         const char *name = r->type->name;
         if (!r->cleared) continue;
-        printf("static void ok_clear_%s(ok_st_%s *p) {\n", name, name);
+        printf("static void ok_clear_%s(%s*p) {\n", name, r->type->c);
         for (int i = 0; i < r->fields.count; i++) {
             const Member *m = member(&r->fields, i);
             const Type *t = m->type;
             Buf at = { 0 };
-            add(&at, "p->f_%.*s", (int)m->name.len, m->name.s);
+            add(&at, "p->%s", field_name(r, &m->name));
             printf("    ");
             for (const char *x = index; is_buffer(t); t = t->elem, x++) {
                 printf("for (int64_t %c = 0; %c < %" PRId64 "; %c++) ", *x, *x, t->size, *x);
@@ -5414,17 +5686,55 @@ static void print_clears(void) {
     }
 }
 
+/* The C headers that the program names. */
+static void print_includes(void) {
+    for (int i = 0; i < includes.count; i++) {
+        const Token *const path = entry(&includes, i);
+        printf("#include \"%.*s\"\n%s", (int)path->len, path->s, i + 1 == includes.count ? "\n" : "");
+    }
+}
+
+static bool has_external(void) { /* an 'extern const' */
+    for (int i = 0; i < consts.count; i++)
+        if (const_at(i)->external) return true;
+    return false;
+}
+
+/* The constants that C has too. Each has the type of an integer there, and is the same Int: a uint64_t from 2^63 on is a negative one, as in a U64. */
+static void print_externals(void) {
+    if (!has_external()) return;
+    puts("#ifndef OK_IS_INT\n#ifdef __cplusplus /* the types are compared in C, which has _Generic */\n#define OK_IS_INT(value) true\n#else\n"
+         "#define OK_IS_INT(value) _Generic((value), _Bool: 1, char: 1, signed char: 1, unsigned char: 1, short: 1, unsigned short: 1, int: 1, \\\n"
+         "    unsigned: 1, long: 1, unsigned long: 1, long long: 1, unsigned long long: 1, default: 0)\n#endif\n#endif");
+    for (int i = 0; i < consts.count; i++) {
+        const Const *const k = const_at(i);
+        const int len = (int)k->name.len;
+        if (k->external) printf("OK_LAYOUT(OK_IS_INT(%.*s) && (int64_t)(%.*s) == %s, \"%.*s is not %" PRId64 " in C, but in OkLang\");\n", len, k->name.s, len, k->name.s, int_constant(k->value->ival), len, k->name.s, k->value->ival);
+    }
+    puts("");
+}
+
 /* The C types of the records and states. The host can include the headers of several files,
  * and -include one ahead of the emitted C, so each type is defined only once.
  * Two files can declare the same record, but not one name with other fields. */
 static void print_records(void) {
-    if (nstates > 0) puts("#ifndef OK_LAYOUT /* C and C++ have two names for it */\n#ifdef __cplusplus\n#define OK_LAYOUT static_assert\n"
+    bool open = false; /* there is a view */
+    for (int i = 0; i < records.count; i++) open |= record_at(i)->open;
+    if (nstates > 0 || has_external()) puts("#ifndef OK_LAYOUT /* C and C++ have two names for it */\n#ifdef __cplusplus\n#define OK_LAYOUT static_assert\n"
                           "#else\n#define OK_LAYOUT _Static_assert\n#endif\n#endif\n");
+    print_externals();
+    if (open)
+        puts("#ifndef OK_IS /* what a view of a C struct is compared with; the types only in C, which has _Generic */\n#ifdef __cplusplus\n#define OK_IS(pointer, type) true\n"
+             "#define OK_ALIGNOF alignof\n#else\n#define OK_IS(pointer, type) _Generic((pointer), type: 1, default: 0)\n#define OK_ALIGNOF _Alignof\n#endif\n"
+             "#define OK_SIZE(state, field) sizeof(((state *)0)->field)\n#define OK_END(state, field) (offsetof(state, field) + OK_SIZE(state, field))\n"
+             "#define OK_APART(state, a, b) (OK_END(state, a) <= offsetof(state, b) || OK_END(state, b) <= offsetof(state, a))\n"
+             "#define OK_AFTER(state, field, align) ((OK_END(state, field) + (align) - 1) / (align) * (align))\n#endif\n");
     for (int k = 0; k < records.count; k++) {
         const Record *r = record_at(k);
         const char *name = r->type->name;
         if (r->state) {
-            print_state(r);
+            if (r->view) print_view(r);
+            else print_state(r);
             continue;
         }
         printf("/* record %s */\n#ifndef OK_REC_%s\n#define OK_REC_%s 0x%016" PRIx64 "u\ntypedef struct {\n", r->usage,
@@ -5485,7 +5795,10 @@ static bool has_float(const Table *members) { /* also as an element; not in anot
  * hides a different one. */
 static void emit_header(void) {
     uint64_t h = HASH_START;
-    for (int i = 0; i < records.count; i++) h = hash(hash(h, record_at(i)->state ? "state " : ""), record_at(i)->usage);
+    for (int i = 0; i < includes.count; i++) h = hash(hash(h, "include "), text("%.*s;", (int)((Token *)entry(&includes, i))->len, ((Token *)entry(&includes, i))->s));
+    for (int i = 0; i < consts.count; i++)
+        if (const_at(i)->external) h = hash(h, text("extern %.*s = %" PRId64 ";", (int)const_at(i)->name.len, const_at(i)->name.s, const_at(i)->value->ival));
+    for (int i = 0; i < records.count; i++) h = hash(hash(h, record_at(i)->view ? "extern state " : record_at(i)->state ? "state " : ""), record_at(i)->usage);
     for (int i = 0; i < fns.count; i++) {
         const Fn *f = fn_at(i);
         h = hash(hash(hash(h, f->host ? "host " : ""), f->usage), f->ret->name);
@@ -5494,7 +5807,9 @@ static void emit_header(void) {
     puts("/* Generated by OkLang (ok header). Do not edit. */");
     for (int i = 0; i < 2; i++)
         printf("#%s OK_H_%.*s_%016" PRIx64 "\n", i ? "define" : "ifndef", (int)fn->name.len, fn->name.s, h);
-    printf("\n#include <stdbool.h>\n%s#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n", nstates ? "#include <stddef.h>\n" : "");
+    printf("\n#include <stdbool.h>\n%s#include <stdint.h>\n\n", nstates || c_types ? "#include <stddef.h>\n" : "");
+    print_includes();
+    puts("#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     print_records();
     print_host();
     printf("/* Each function returns 0 and stores the result in *ok_out, or returns another\n"
@@ -5568,6 +5883,7 @@ static void print_function(const Fn *f) {
         const Member *p = member(&f->params, i);
         const int len = (int)p->name.len;
         if (is_record(p->type)) printf("    const %sok_v_%.*s = *ok_p_%.*s;\n", p->type->c, len, p->name.s, len, p->name.s);
+        if (is_buffer(p->type) && is_byte(p->type->elem)) printf("    %sconst ok_v_%.*s = %sok_p_%.*s;\n", pointer_type(p->type), len, p->name.s, pointer_cast(p->type), len, p->name.s);
         printf("    (void)ok_%c_%.*s;\n", is_state(p->type) ? 'p' : 'v', len, p->name.s);
         if (is_buffer(p->type)) printf("    (void)ok_n_%.*s;\n", len, p->name.s);
     }
@@ -5678,7 +5994,9 @@ static void print_helper(Helper h) {
  * min(1, len(x) - 1). The function then reads or writes in front of an empty buffer and returns OK_OK. With arithmetic that wraps
  * they do not do that, and the C here has no other use for these options: it never overflows. Who builds the C may not know any of
  * this, so the file says it itself. Never in a header: there it would reach the C that includes it. With -DOK_NO_GCC_WRAPV
- * it is off, for tests. See "GCC 14 to 16" in the guide, and tests/v8/toolchain.py, which shows the error. */
+ * it is off, for tests. See "GCC 14 to 16" in the guide, and tests/v8/toolchain.py, which shows the error.
+ * It stands before the C headers of the program, so that it reaches their inline functions, and GCC can put these into the functions
+ * here, which needs the same options in both; and once more behind them, because a header can switch the options off. */
 static void print_gcc_wrapv(void) {
     puts("#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER) && __GNUC__ >= 14 && __GNUC__ <= 16 && !defined(OK_NO_GCC_WRAPV)\n"
          "#pragma GCC optimize (\"wrapv\", \"wrapv-pointer\") /* GCC PR 126313: these versions can drop a bounds test otherwise */\n"
@@ -5712,8 +6030,12 @@ static void emit_file(void) {
              "#include <errno.h>\n#include <sys/types.h>\n#include <unistd.h>");
     if (used.floats) puts("#include <float.h>");
     if (used.math) puts("#include <math.h>");
-    printf("#include <inttypes.h>\n#include <stdbool.h>\n%s#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n", nstates ? "#include <stddef.h>\n" : "");
+    printf("#include <inttypes.h>\n#include <stdbool.h>\n%s#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n", nstates || c_types ? "#include <stddef.h>\n" : "");
     print_gcc_wrapv();
+    if (includes.count > 0) {
+        print_includes();
+        print_gcc_wrapv();
+    }
     if (used.floats) print_float_guards();
     puts("#define OK_OK 0\n#define OK_OVERFLOW 1\n#define OK_DIV_ZERO 2");
     bool more = false; /* than overflow and division by zero */

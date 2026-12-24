@@ -16,8 +16,12 @@ portable helpers, with -O0, -O1, -O2, -O3, -Os and sanitizers, in four ways:
 Also
   - the same with buffer fields: a function of the wrong shape gets a field whose length in use is 0, because the length that is stored is 0 or
     -1 or the pointer is NULL. Without the block it is wrong exactly in the builds in which plain C is wrong,
-  - the block is in all C exactly once and right behind the includes, it is in no header, and all else is byte for byte what a compiler gives
-    that does not write it, for every .ok file here,
+  - the same in a program with a C header ('include'), where the block stands before the header and behind it: for a function of the header with
+    that shape, which must be inlined, too, and for one of the 99, also if the header ends by switching the options off. A compiler that leaves
+    out the second block gives C that is wrong with such a header, and one that leaves out the first gives C in which the function of the header is.
+    What the block cannot do is here as well: a header that is forced in with -include, in front of everything,
+  - the block is in all C once, right behind the includes, and once more behind the C headers of the program if there are any; it is in no header, and
+    all else is byte for byte what a compiler gives that does not write it, for every .ok file here,
   - toolchain.py fails with that compiler if plain C is wrong, and only then,
   - the flags with which the tests here build C with sanitizers do report a signed overflow in it. (Below the block GCC does not.)
 """
@@ -84,6 +88,63 @@ state S { b: mut U8[] len n, n: I32, t: T[2] }
 fn sink(q: U8[]) { }
 """ + "".join(f"fn callee{c}(x: mut U8[]) {{ {body} }}\nfn field{c}(s: S) {{ callee{c}(s.b); }}\nfn nested{c}(s: S, i: Int, k: Int) {{ callee{c}(s.t[i].w[k]); }}\n" for c, body in enumerate(CALLEES))
 FIELDS_LENGTHS = [(0, 0), (0, -1), (0, 1), (0, 2), (0, 3), (1, 0), (1, 2)]  # whether the pointer is NULL, and the length that is stored
+
+
+# A program with a C header. The header has a function of the wrong shape; what calls it stands behind the emitted C, as there is no other way yet.
+SHAPE = WRONG[0]
+HEADER_PROGRAM = f"""include "shape.h";
+extern state shape_at {{ k: U32 }}
+fn sink(q: U8[]) {{ }}
+fn emitted(x: mut U8[]) -> Int {{ {SHAPE} }}
+fn at(s: shape_at) -> Int {{ return s.k; }}
+"""
+HEADER = """#ifndef SHAPE_H
+#define SHAPE_H
+#include <stdint.h>
+struct shape_at { uint32_t k; };
+static inline int header_shape(uint8_t *x, int64_t n) {
+    if (1 > n) return 3;
+    const int64_t hi = n - 1;
+    const int64_t i = 1 > hi ? hi : 1;
+    if (i < 0 || i >= n) return 3;
+    x[i] = 9;
+    return 0;
+}
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER)
+@END@
+#endif
+#endif
+"""
+ENDINGS = {"nothing": "", "reset_options": "#pragma GCC reset_options", "no-wrapv": '#pragma GCC optimize ("no-wrapv")'}
+HEADER_UNIT = """#include "@C@"
+int call_header(uint8_t *x, int64_t n);
+int call_header(uint8_t *x, int64_t n) { return header_shape(x, n); }
+int call_loop(uint8_t *x, int64_t n, int64_t times);
+int call_loop(uint8_t *x, int64_t n, int64_t times) {
+    int all = 0;
+    for (int64_t k = 0; k < times; k++) all |= header_shape(x, n);
+    return all;
+}
+"""
+HEADER_DRIVER = r"""#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+int call_header(uint8_t *x, int64_t n);
+int call_loop(uint8_t *x, int64_t n, int64_t times);
+int ok_fn_emitted(uint8_t *ok_v_x, int64_t ok_n_x, int64_t *ok_out);
+int main(void) { /* the function, the length, the status, and all memory around the buffer */
+    for (int f = 0; f < 3; f++) for (int64_t n = 0; n < 4; n++) {
+        uint8_t x[32];
+        int64_t out = 0;
+        memset(x, 0x55, sizeof x);
+        const int status = f == 0 ? ok_fn_emitted(x + 16, n, &out) : f == 1 ? call_header(x + 16, n) : call_loop(x + 16, n, 3);
+        printf("%s %d %d ", f == 0 ? "emitted" : "header", (int)n, status);
+        for (size_t k = 0; k < sizeof x; k++) printf("%02x", x[k]);
+        puts("");
+    }
+    return 0;
+}
+"""
 
 
 # ---------------------------------------------------------------- the model: the same text as Python
@@ -235,14 +296,18 @@ class Tests:
     def __init__(self, tmp):
         self.tmp = tmp
         self.pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1)
-        # The compiler as it is, and one that leaves the block out.
-        text, call = (ROOT / "src" / "ok.c").read_text(), "    print_gcc_wrapv();\n"
-        check(text.count(call) == 1, "ok.c writes the block at one place")
+        # The compiler as it is, one that leaves the block out, and two that leave out one of the two in a program with C headers.
+        text, call = (ROOT / "src" / "ok.c").read_text(), "print_gcc_wrapv();"
+        first, second = f"    {call}\n    if (includes.count > 0) {{\n", f"        print_includes();\n        {call}\n"
+        check(text.count(call) == 2 and text.count(first) == 1 and text.count(second) == 1, "ok.c writes the block at two places")
         self.planted = tmp / "ok-planted.c"
-        self.planted.write_text(text.replace(call, ""))
+        self.planted.write_text(text.replace(call, "(void)0;"))
+        (tmp / "ok-no-second.c").write_text(text.replace(second, "        print_includes();\n"))
+        (tmp / "ok-no-first.c").write_text(text.replace(first, f"    if (includes.count == 0) {call}\n    if (includes.count > 0) {{\n"))
         for name, flags in EMITTERS.items():
             compiled(CC, "-std=c11", "-O1", *flags, "-o", tmp / name, ROOT / "src" / "ok.c")
-            compiled(CC, "-std=c11", "-O1", *flags, "-o", tmp / f"{name}-planted", self.planted)
+            for fault in "planted", "no-second", "no-first":
+                compiled(CC, "-std=c11", "-O1", *flags, "-o", tmp / f"{name}-{fault}", tmp / f"ok-{fault}.c")
         lanes = wrapv.takes_flags(CC)
         self.lanes = {name: flags for name, flags in LANES.items() if lanes or not set(wrapv.FLAGS) & set(flags)}
         if not lanes:
@@ -390,6 +455,73 @@ class Tests:
                 print(f"  {body}  wrong in {len(seen[c])} builds{': ' * bool(seen[c])}{', '.join(sorted(seen[c]))}")
             print(f"  and in {inlined} of the builds where it can be inlined")
 
+    def headers(self):
+        """A program with a C header, whose functions the first block is for, and which can end by switching the options off."""
+        before = base.failures
+        (self.tmp / "shape.ok").write_text(HEADER_PROGRAM)
+        (self.tmp / "shape-driver.c").write_text(HEADER_DRIVER)
+        for name, end in ENDINGS.items():
+            (self.tmp / name).mkdir()
+            (self.tmp / name / "shape.h").write_text(HEADER.replace("@END@", end))
+        compilers = {"as it is": "", "without the second block": "-no-second", "without the first block": "-no-first"}
+        for ok, fault in itertools.product(EMITTERS, compilers.values()):
+            status, code, message = self.emit(f"{ok}{fault}", self.tmp / "shape.ok")
+            if status != 0:
+                sys.exit(f"gcc_bounds: {message}")
+            check(code.count(wrapv.BLOCK) == 2 - bool(fault) and bool(wrapv.without_block(code)[1]) == bool(fault), f"the C of {ok}{fault}, and what without_block says to it")
+            (self.tmp / f"{ok}{fault}-shape.c").write_text(code)
+            (self.tmp / f"{ok}{fault}-unit.c").write_text(HEADER_UNIT.replace("@C@", f"{ok}{fault}-shape.c"))
+            (self.tmp / f"{ok}{fault}-shape.h").write_text(self.emit(f"{ok}{fault}", self.tmp / "shape.ok", "header")[1])
+        want = []
+        for f, n in itertools.product(range(3), range(4)):
+            x, status = Buffer([0x55] * n), 0
+            try:
+                python(SHAPE)(x, None, None, None)
+            except Trap as trap:
+                status = trap.args[0]
+            want.append(("emitted" if f == 0 else "header", n, status, (b"\x55" * 16 + bytes(x.values) + b"\x55" * (16 - n)).hex()))
+        check([w[2] for w in want] == [3, 0, 0, 0] * 3, "the model of the functions with a header")
+
+        def one(job):
+            compiler, ok, helpers, mode, end, lane, forced = job
+            at, unit = self.tmp / ("-".join(map(str, ["shape", *job])).replace(" ", "_")), self.tmp / f"{ok}{compilers[compiler]}-unit.c"
+            flags = [*C_FLAGS, *MODES[mode], *helpers, *self.lanes[lane], *(["-include", self.tmp / f"{ok}{compilers[compiler]}-shape.h"] if forced else []), "-I", self.tmp / end, "-DOK_NO_MAIN"]
+            compiled(CC, *flags, "-o", at, self.tmp / "shape-driver.c", unit)
+            r = run(at)
+            got = [(line.split()[0], *map(int, line.split()[1:3]), line.split()[3]) for line in r.stdout.splitlines()]
+            check(r.returncode == 0 and not r.stderr and len(got) == len(want), f"a program with a C header, {job}: {r.returncode}\n{r.stderr[:2000]}")
+            compiled(CC, *flags, "-S", "-o", f"{at}.s", unit)
+            return job, [(w, g) for w, g in zip(want, got) if w != g], "header_shape" in pathlib.Path(f"{at}.s").read_text()
+
+        jobs = [job for job in itertools.product(compilers, EMITTERS, HELPERS, MODES, ENDINGS, self.lanes, (False, True)) if job[0] == "as it is" or job[5] == "the block alone" and not job[6]]
+        seen = collections.Counter()
+        for job, wrong, kept in self.pool.map(one, jobs):
+            compiler, ok, helpers, mode, end, lane, forced = job
+            about = f"a program with a C header that ends with {end}, {ok}{' ' + helpers[0] if helpers else ''} {mode}, {lane}, {compiler}{', forced in with -include' if forced else ''}"
+            tell = "\n  ".join(f"the {w[0]} function, {w[1]} elements: status {g[2]} and not {w[2]}, memory {g[3]}" for w, g in wrong[:4])
+            check(all(w[1] == 0 and g[2] == 0 and g[3] != w[3] for w, g in wrong), f"{about}: wrong in another way\n  {tell}")
+            which, block, off = {w[0] for w, _ in wrong}, wrapv.OFF not in self.lanes[lane], end == "no-wrapv"
+            flags = set(wrapv.FLAGS) <= set(self.lanes[lane])
+            # Which of the two functions are without wrapping arithmetic, by what GCC's manual says of the pragmas and flags.
+            bare = set()
+            if not flags and (not block or forced or compiler == "without the first block"):
+                bare.add("header")
+            if (not block and (not flags or off)) or (compiler == "without the second block" and end != "nothing"):
+                bare.add("emitted")
+            check(which <= bare, f"{about}: wrong is {sorted(which)}\n  {tell}")
+            check(self.plain_wrong[mode] or not which, f"{about}: plain C is right, and wrong is {sorted(which)}\n  {tell}")
+            if mode in ("-O2", "-O3"):
+                if self.plain_wrong[mode]:
+                    check(which == bare, f"{about}: wrong must be {sorted(bare)}, but is {sorted(which)}: this test does not see the error\n  {tell}")
+                if compiler == "as it is" and block and (flags or not forced):
+                    check(not kept, f"{about}: the function of the header is not inlined")
+                for f in which:
+                    seen[compiler if not forced else "forced in", lane, end, f] += 1
+        if base.failures == before:
+            print(f"a program with a C header: {len(want)} calls in each of {len(jobs)} builds. As emitted none is wrong, and with -O2 and -O3 the function of the header is inlined, however the header ends")
+            for (compiler, lane, end, f), n in sorted(seen.items()):
+                print(f"  wrong with -O2 and -O3: {compiler}, {lane}, a header that ends with {end}: the {f} function, in {n} builds")
+
     def text(self):
         """The block is all that is new in the C."""
         before = base.failures
@@ -401,21 +533,24 @@ class Tests:
         files = [p for p in sorted(ROOT.rglob("*.ok")) if "build" not in p.relative_to(ROOT).parts] + sorted(self.tmp.glob("part*.ok"))
 
         def one(path):
-            emitted = 0
+            emitted = twice = 0
             for ok, command in itertools.product(EMITTERS, ("emit", "emit-v1", "header", "check")):
                 now, old = self.emit(ok, path, command), self.emit(f"{ok}-planted", path, command)
                 if command.startswith("emit") and now[0] == 0:
                     code, wrong = wrapv.without_block(now[1])
                     check(not wrong, f"{ok} {command} {path}: {wrong}")
+                    copies = now[1].count(wrapv.BLOCK)
+                    check(copies == 1 + bool(re.search(r"^include\b", path.read_text(), re.M)), f"{ok} {command} {path}: the block is there {copies} times")
                     now = 0, code, now[2]
                     emitted += 1
+                    twice += copies == 2
                 check(now == old, f"{ok} {command} {path}: more is new than the block")
                 check(not any(mark in now[1] + old[1] for mark in wrapv.MARKS), f"{ok} {command} {path}: a part of the block")
-            return emitted
-        n = sum(self.pool.map(one, files))
-        check(n > 250, f"only {n} C files")
+            return emitted, twice
+        n, twice = map(sum, zip(*self.pool.map(one, files)))
+        check(n > 250 and twice >= 4, f"only {n} C files, {twice} with C headers")
         if base.failures == before:
-            print(f"{n} C files of {len(files)} programs have the block once, behind the includes, and nothing else that is new; no header has it")
+            print(f"{n} C files of {len(files)} programs have the block once behind the includes, {twice} of them once more behind the C headers of the program, and nothing else that is new; no header has it")
 
     def planted_fault(self):
         """toolchain.py with a compiler that leaves the block out."""
@@ -458,7 +593,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ok-test-") as folder:
         tests = Tests(pathlib.Path(folder))
         tests.plain()
-        for step in tests.functions, tests.fields, tests.text, tests.planted_fault, tests.overflow:
+        for step in tests.functions, tests.fields, tests.headers, tests.text, tests.planted_fault, tests.overflow:
             step()
     print(f"{base.failures} failed" if base.failures else "ok")
     return base.failures != 0

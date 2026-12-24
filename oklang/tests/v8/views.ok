@@ -1,0 +1,184 @@
+// A small mixer behind a C header, as BreadMix has it: public structs stay in C, and the state of the mixer is defined here. For views.c.
+include "views.h";
+
+extern const MX_TRACKS = 6;
+extern const MX_BUSES = 2;
+extern const MX_OUTPUTS = 3;
+extern const MX_NAME_LEN = 24;
+extern const MX_MAX_TIMED = 8;
+extern const MX_FRAME_NOW = -1;             // all bits of a uint64_t
+extern const MX_NO_GROUP = 0xFFFF;
+extern const MX_PARAM_GAIN = 0;
+extern const MX_PARAM_MUTE = 1;
+extern const MX_PARAM_OUT = 2;
+extern const MX_ERR_INVALID = -2;
+extern const MX_ERR_FULL = -13;
+
+// Duties of C: 'value' and 'data' are unions, so they are not here. The bits of 'value' come as a number of their own.
+extern state mx_msg { frame: U64, type: U16, strip: U16, strip_kind: U8, param: U8, index: U8, aux: U32 }
+extern state mx_config { sample_rate: U32, block_frames: U32 }
+// Behind each pointer that is not NULL are nframes samples.
+extern state mx_io {
+    frame: U64, nframes: U32,
+    track_in: F32[MX_TRACKS][2][] len nframes,
+    out_left: mut F32[] len nframes, out_right: mut F32[] len nframes,
+    bus_out: mut F32[MX_BUSES][MX_OUTPUTS][2][] len nframes
+}
+extern state mx_spectrum { level: U8[2][5], ready: Bool }
+extern state mx_meters { frame: U64, last: U32, track_in: F32[MX_TRACKS][2], clip: U32[MX_TRACKS][2], sum: F64, spectrum: mx_spectrum }
+extern state mx_output { device: Char[MX_NAME_LEN], left: U16, right: U16 }
+// 'extra' is a struct without a name: C code reads it.
+extern state mx_track_model { id: const U32, name: Char[MX_NAME_LEN], gain_db: F32, mute: Bool, outputs: mx_output[MX_OUTPUTS] }
+extern state mx_span { ptr: Void[] len len, len: Size }
+
+state Coef { target: F32, start: F32, step: F32, pos: I32, len: I32 }
+state Track { on: Bool, mute: Bool, out: U16, gain: Coef, peak: F32[2], clip: U32[2] }
+state Timed { frame: U64, strip: U16, bits: U32 }
+state Mixer as mx_mixer {
+    cfg: mx_config,
+    trk: Track[MX_TRACKS],
+    last: mx_msg,
+    pend: Timed[MX_MAX_TIMED], pend_n: U32,
+    dropped: Size,
+    frame: U64,
+    tmp: mut F32[2][] len cfg.block_frames,
+    own: mut Void[] len own_len, own_len: Size,
+    name: Char[MX_NAME_LEN]
+}
+
+fn mx_now(c: Coef) -> F32 { return if c.pos >= c.len then c.target else c.start + c.step * f32(c.pos); }
+
+fn mx_set(c: mut Coef, target: F32, frames: Int) {
+    let now = mx_now(c);
+    c.target = target;
+    c.start = now;
+    c.step = (target - now) / f32(frames);
+    c.pos = 0;
+    c.len = frames;
+}
+
+fn mx_add_ramp(d: mut F32[], s: F32[], start: F32, step: F32, k: Int, n: Int) {
+    for i in 0..n { d[i] = d[i] + s[i] * (start + step * f32(k + i)); }
+}
+
+fn mx_add(d: mut F32[], s: F32[], gain: F32, n: Int) { for i in 0..n { d[i] = d[i] + s[i] * gain; } }
+
+fn mx_level(t: mut Track, side: Int, x: F32[]) {
+    var peak = t.peak[side]; var clip = 0;
+    for i in 0..len(x) { let a = abs(x[i]); peak = max(peak, a); if a > 1.0 { clip = clip + 1; } }
+    t.peak[side] = peak;
+    t.clip[side] = t.clip[side] + clip;
+}
+
+fn mx_start(m: mut Mixer) {
+    for t in 0..MX_TRACKS { clear(m.trk[t]); m.trk[t].on = true; m.trk[t].out = MX_NO_GROUP; m.trk[t].gain.target = 1.0; }
+}
+
+// One message. bits is what is in its value.
+fn mx_message(m: mut Mixer, msg: mx_msg, bits: Int) -> Int {
+    m.last.param = msg.param;
+    if msg.strip >= MX_TRACKS { m.dropped = m.dropped + 1; return MX_ERR_INVALID; }
+    ref t = m.trk[msg.strip];
+    if msg.param == MX_PARAM_MUTE { t.mute = bits != 0; return 0; }
+    if msg.param == MX_PARAM_OUT { t.out = if bits < 0 then MX_NO_GROUP else bits; return 0; }
+    if msg.param != MX_PARAM_GAIN { m.dropped = m.dropped + 1; return MX_ERR_INVALID; }
+    if msg.frame == MX_FRAME_NOW or msg.frame <= m.frame {
+        mx_set(t.gain, f32_from_bits(bits), 16);
+        return 0;
+    }
+    if m.pend_n >= MX_MAX_TIMED { m.dropped = m.dropped + 1; return MX_ERR_FULL; }
+    ref p = m.pend[m.pend_n];
+    p.frame = msg.frame; p.strip = msg.strip; p.bits = bits;
+    m.pend_n = m.pend_n + 1;
+    return 0;
+}
+
+fn mx_due(m: mut Mixer) {
+    var kept = 0;
+    for i in 0..m.pend_n {
+        if m.pend[i].frame > m.frame { m.pend[kept] = m.pend[i]; kept = kept + 1; continue; }
+        mx_set(m.trk[m.pend[i].strip].gain, f32_from_bits(m.pend[i].bits), 16);
+    }
+    m.pend_n = kept;
+}
+
+fn mx_mix(m: mut Mixer, io: mx_io) {
+    let n = io.nframes;
+    mx_due(m);
+    for side in 0..2 { fill(m.tmp[side][0..n], 0.0); }
+    for t in 0..MX_TRACKS {
+        ref track = m.trk[t]; ref g = track.gain;
+        for side in 0..2 {
+            if is_null(io.track_in[t][side]) { continue; }
+            mx_level(track, side, io.track_in[t][side]);
+            if track.mute { continue; }
+            if g.pos < g.len { mx_add_ramp(m.tmp[side], io.track_in[t][side], g.start, g.step, g.pos, n); }
+            else { mx_add(m.tmp[side], io.track_in[t][side], g.target, n); }
+            if track.out < MX_BUSES {
+                for j in 0..MX_OUTPUTS {
+                    if not is_null(io.bus_out[track.out][j][side]) { mx_add(io.bus_out[track.out][j][side], m.tmp[side], 0.5, n); }
+                }
+            }
+        }
+        g.pos = min(g.pos + n, g.len);
+    }
+    if not is_null(io.out_left) { copy(io.out_left, m.tmp[0][0..n]); }
+    if not is_null(io.out_right) { copy(io.out_right, m.tmp[1][0..n]); }
+    m.frame = io.frame + n;
+}
+
+fn mx_collect(m: mut Mixer, out: mut mx_meters) {
+    out.frame = m.frame;
+    out.last = m.last.param;
+    out.sum = 0.0;
+    for t in 0..MX_TRACKS {
+        for side in 0..2 {
+            out.track_in[t][side] = m.trk[t].peak[side];
+            out.clip[t][side] = m.trk[t].clip[side];
+            out.sum = out.sum + f64(m.trk[t].peak[side]);
+        }
+        fill(m.trk[t].peak, 0.0);
+        fill(m.trk[t].clip, 0);
+    }
+    out.spectrum.ready = out.sum > 0.0;
+    for i in 0..5 { out.spectrum.level[1][i] = out.spectrum.level[0][i]; }
+}
+
+fn mx_put_name(to: mut U8[], name: U8[]) {
+    let n = min(len(name), len(to) - 1);
+    fill(to, 0);
+    copy(to[0..n], name[0..n]);
+}
+
+// The first output of a track with this device, or -1. An empty name is no device.
+fn mx_find(t: mx_track_model, device: Text) -> Int {
+    for i in 0..MX_OUTPUTS {
+        if t.outputs[i].device[0] != 0 and text_is(t.outputs[i].device, device) { return i; }
+    }
+    return -1;
+}
+
+fn mx_rename(m: mut Mixer, t: mut mx_track_model, name: Text) -> Int {
+    mx_put_name(t.name, bytes(name));
+    mx_put_name(m.name, t.name);
+    for i in 0..MX_OUTPUTS { mx_put_name(t.outputs[i].device[4..12], bytes(name)); t.outputs[i].left = t.id + i; }
+    t.mute = t.gain_db < -60.0;
+    return text_len(t.name);
+}
+
+fn mx_sum(x: U8[], from: Int) -> Int { var h = from; for i in 0..len(x) { h = wrap_add(wrap_mul(h, 31), x[i]); } return h; }
+
+fn mx_keep(to: mut U8[], from: U8[]) { copy(to, from); }
+
+// Reads two parts of a ring, and keeps what fits.
+fn mx_read(m: mut Mixer, part: mx_span[]) -> Int {
+    var at = 0; var h = 0;
+    for i in 0..len(part) {
+        if is_null(part[i].ptr) { continue; }
+        h = mx_sum(part[i].ptr, h);
+        let n = min(part[i].len, m.own_len - at);
+        mx_keep(m.own[at..at + n], part[i].ptr[0..n]);
+        at = at + n;
+    }
+    return h;
+}

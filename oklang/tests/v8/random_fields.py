@@ -236,7 +236,7 @@ class Program(random_states.Program):
             self.over(depth)
 
 
-def random_file(r, name):
+def random_file(r, name, random_types=random_types, Program=Program):
     states = Program.states = random_states.Program.states = random_types(r, name)
     names = list(states.fields)
     big = names[-1]
@@ -303,14 +303,42 @@ def expected(f, states, types, world, places, numbers):
         return t.args[0], fuzz.UNSET, after
 
 
-def main():
-    p = argparse.ArgumentParser(description="differential fuzzer for buffer fields")
+class Fields:
+    """What main() makes programs of. random_views.py has another one."""
+    name, what = "fields", "buffer fields"
+
+    def random_file(self, r, name):
+        return random_file(r, name)
+
+    def source(self, directory, name, states):
+        """What comes before the functions of a program."""
+        return states.source()
+
+    def c_type(self, states, name):
+        return f"ok_st_{name}"
+
+    def seen(self, text):
+        """How often the C of a program has what this is for."""
+        return {
+            "a buffer field": text.count(" = ok_extent("),
+            "a buffer field in a loop with a fast copy": len(re.findall(r"^ *if \(ok_f\d+(?: && ok_w\d+)?\) \{\n *for .*\n(?:(?! *\}).*\n)*?.*ok_extent\(", text, re.M)),
+            "a buffer behind another one": len(re.findall(r"= ok_t\d+\[.*\]\.f_\w+(?:\[.*\])*;\n.*ok_extent\(", text)),
+            "a ref": len(re.findall(r"\*const ok_v_e\d+ = &", text)),
+            "a ref that is read-only": len(re.findall(r"const ok_st_\w+ \*const ok_v_e\d+ = &", text)),
+            "is_null": text.count(" == NULL;"),
+            "a length in a state inside": len(re.findall(r"ok_extent\(ok_t\d+, .*f_\w+\.f_\w+\)", text)),
+            "a store below a read-only state": len(re.findall(r"^ +(?!const )\w+ \*const ok_t\d+ = \(?\*?ok_p_[RH]\b", text, re.M)),
+        }
+
+
+def main(kind=Fields()):
+    p = argparse.ArgumentParser(description=f"differential fuzzer for {kind.what}")
     p.add_argument("--programs", type=int, default=60)
     p.add_argument("--cases", type=int, default=40)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--ok", default="./ok")
     p.add_argument("--cc", default=os.environ.get("CC", "cc"))
-    p.add_argument("--dir", default="build/fuzz-fields")
+    p.add_argument("--dir", default=f"build/fuzz-{kind.name}")
     a = p.parse_args()
     os.makedirs(a.dir, exist_ok=True)
     path = lambda name: os.path.join(a.dir, name)
@@ -321,11 +349,11 @@ def main():
     r = random.Random(a.seed)
     count, numbers_of = len(PARAMS) + len(WRITABLE), 3
     calls = field_model.Calls(path("cases.bin"), count, numbers_of)
-    seen = dict.fromkeys(("a buffer field", "a buffer field in a loop with a fast copy", "a buffer behind another one", "a ref", "a ref that is read-only", "is_null", "a length in a state inside", "a store below a read-only state"), 0)
+    seen = dict.fromkeys(kind.seen(""), 0)
     traps = 0
     for i in range(a.programs):
-        states, types, programs = random_file(r, f"p{i}")
-        ok = states.source() + "".join(program.ok_source() for program in programs)
+        states, types, programs = kind.random_file(r, f"p{i}")
+        ok = kind.source(a.dir, f"p{i}", states) + "".join(program.ok_source() for program in programs)
         python = "".join(program.py_source() for program in programs)
         for name, text in (f"f{i}.ok", ok), (f"f{i}.py", python):
             pathlib.Path(path(name)).write_text(text)
@@ -333,21 +361,14 @@ def main():
         for level, compiler in compilers.items():
             emitted = subprocess.run([compiler, "emit", path(f"f{i}.ok")], capture_output=True, text=True)
             if emitted.returncode != 0:
-                sys.exit(f"random_fields: {emitted.stderr.strip()}")
+                sys.exit(f"random_{kind.name}: {emitted.stderr.strip()}")
             texts[level] = emitted.stdout
             if guarded.raw_arithmetic(emitted.stdout):
-                sys.exit(f"random_fields: arithmetic with an int32_t as it is, in {path(f'f{i}.ok')}: {guarded.raw_arithmetic(emitted.stdout)[0]}")
-        main_text = texts[2]
-        seen["a buffer field"] += main_text.count(" = ok_extent(")
-        seen["a buffer field in a loop with a fast copy"] += len(re.findall(r"^ *if \(ok_f\d+(?: && ok_w\d+)?\) \{\n *for .*\n(?:(?! *\}).*\n)*?.*ok_extent\(", main_text, re.M))
-        seen["a buffer behind another one"] += len(re.findall(r"= ok_t\d+\[.*\]\.f_\w+(?:\[.*\])*;\n.*ok_extent\(", main_text))
-        seen["a ref"] += len(re.findall(r"\*const ok_v_e\d+ = &", main_text))
-        seen["a ref that is read-only"] += len(re.findall(r"const ok_st_\w+ \*const ok_v_e\d+ = &", main_text))
-        seen["is_null"] += main_text.count(" == NULL;")
-        seen["a length in a state inside"] += len(re.findall(r"ok_extent\(ok_t\d+, .*f_\w+\.f_\w+\)", main_text))
-        seen["a store below a read-only state"] += len(re.findall(r"^ +(?!const )\w+ \*const ok_t\d+ = \(?\*?ok_p_[RH]\b", main_text, re.M))
+                sys.exit(f"random_{kind.name}: arithmetic with an int32_t as it is, in {path(f'f{i}.ok')}: {guarded.raw_arithmetic(emitted.stdout)[0]}")
+        for what, n in kind.seen(texts[2]).items():
+            seen[what] += n
         kinds = [("row", ("" if can else "const ") + state_model.C_TYPES[t]) for t, can, _ in PARAMS.values()]
-        kinds += [("row" if p in "GH" else "state", f"{'' if can else 'const '}ok_st_{types[p]}") for p, can in WRITABLE.items()] + [("number", None)] * numbers_of
+        kinds += [("row" if p in "GH" else "state", f"{'' if can else 'const '}{kind.c_type(states, types[p])}") for p, can in WRITABLE.items()] + [("number", None)] * numbers_of
         for tag, (level, change, _) in VARIANTS.items():
             text = random_buffers.instrument(change(texts[level])) + field_model.call_type(count, numbers_of) + state_model.wrapper(i, f"p{i}", kinds)
             pathlib.Path(path(f"f{i}.{tag}.c")).write_text(text)
@@ -362,9 +383,9 @@ def main():
             traps += status != 0
             calls.add(i, world, places, numbers, status, result, after)
     calls.close()
-    print(f"fields seed {a.seed}: {', '.join(f'{n} times {what}' for what, n in seen.items())}")
+    print(f"{kind.name} seed {a.seed}: {', '.join(f'{n} times {what}' for what, n in seen.items())}")
     if a.programs >= 60 and not all(seen.values()):
-        sys.exit("random_fields: these programs do not have all that they are for")
+        sys.exit(f"random_{kind.name}: these programs do not have all that they are for")
     pathlib.Path(path("driver.c")).write_text(field_model.call_type(count, numbers_of) + field_model.driver(a.programs, count))
 
     failed = False
@@ -380,10 +401,10 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             errors = [e for e in pool.map(build, sources) if e]
         if errors:
-            sys.exit(f"random_fields: {a.cc} {flags}:\n{errors[0]}")
+            sys.exit(f"random_{kind.name}: {a.cc} {flags}:\n{errors[0]}")
         subprocess.run([*shlex.split(a.cc), *flags.split(), *(f"{s}.{tag}.o" for s in sources), "-o", path(tag), "-lm"], check=True)
         run = subprocess.run([path(tag), path("cases.bin")], capture_output=True, text=True, timeout=900)
-        print(f"fields seed {a.seed} {tag}: {run.stdout.strip()}")
+        print(f"{kind.name} seed {a.seed} {tag}: {run.stdout.strip()}")
         if run.returncode != 0:
             failed = True
             print("\n".join(run.stderr.splitlines()[:20]), file=sys.stderr)

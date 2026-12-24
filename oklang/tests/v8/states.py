@@ -74,8 +74,8 @@ class Tests(buffers.Tests):
         self.compile_module("root", ["-O2"])
 
     def not_plain(self):
-        """Condition K3a-1. No state has a handle or a C struct yet, so a build of the compiler takes some by their names for one that has. Buffer fields
-        need no such build: see not_plain in buffer_fields.py."""
+        """Condition K3a-1. No state has a handle yet, so a build of the compiler takes some by their names for one that has. Buffer fields and views
+        need no such build: see not_plain in buffer_fields.py, and protected in views.py."""
         opaque = self.tmp / f"{self.name()}-opaque"
         build(*C_FLAGS, *SANITIZE, *BUILDS[self.name()][0], '-DOKLANG_NOT_PLAIN="Opaque"', "-o", opaque, v8.ROOT / "src" / "ok.c")
         now, self.ok = self.ok, opaque
