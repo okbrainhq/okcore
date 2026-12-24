@@ -540,12 +540,33 @@ They stand next to the other declarations, above their first use, and can be in 
   of an array or a buffer, a place for a `ref`, with paths, [buffer fields](#buffer-fields) and the same checks.
 - **Types** are exactly those of C: a `U32` is a `uint32_t` or what is the same type, and no `int`. An `enum` is a `U32` or an `I32`: the C compiler says which one. A
   struct in the struct has a view of its own, which is declared above and used as the type.
-- **`const` before the type** says that the member is const in C, and has to be there if it is. Such a field can only be read, with all that is in it. Without `mut`, a buffer field
-  fits a pointer to `const` elements and one to others.
+- **`const` before the type** says that the member itself is const in C, and has to be there if it is, and only then. See [below](#const-members).
 - **A constant** is a number of any integer type in C. One of a `uint64_t` from 2^63 on is written as the `Int` with the same 64 bits, as in a [`U64`](#buffers): `UINT64_MAX` is -1.
 - The path of a header has letters, digits, `_`, `-`, `.` and `/`. It is relative, and no part of it starts with a `.`. Which directories are searched is up to the C compiler. A
   header that several files name is included once.
 - A name that starts with `ok_` belongs to the C that `ok` writes, so no struct or constant of C can have one. There is one view of a struct in a program, or one state that defines it.
+
+### Const members
+
+`rate: const U32` views a `const uint32_t rate`. The word stands once, after the `:` and before a `mut`, in an `extern state` and nowhere else.
+
+**It is about the member, never about what a pointer points to.** That is what `mut` says, or its absence:
+
+| In C | In the view | The elements |
+|---|---|---|
+| `const float *p` | `p: F32[] len n` | can only be read |
+| `float *const p` | `p: const mut F32[] len n` | can be changed |
+| `const float *const p` | `p: const F32[] len n` | can only be read |
+
+- A view can ask for less than C allows: `p: F32[]` also fits a `float *p`, and `p: const F32[]` a `float *const p`. The `const` is never optional: it has to be there if the
+  member is const, and must not be if it is not. The C compiler refuses both mistakes, for arrays of every dimension too.
+- **A const field can only be read, with all that is in it**: numbers, arrays, and states with their fields. No assignment, `copy`, `fill`, `clear`, `mut` argument or `ref` gets around
+  that. What is behind a pointer is not in it. No pointer and no length can be assigned, with or without the word; a length does not have to be const in C.
+- **It says nothing about when the number changes.** C code can still change such a member, for example a host function that owns the struct. So a const field is read where the program reads
+  it, each time, like every other one. If one value is to be used throughout, keep it in a `let`.
+- With the [types of C](#size-char-and-void) it means the same: a `const Size` is read with the same test (status 4) and can be a length, a `const Char` is 0 to 255 and cannot. A `const mut Void[]` is a
+  `void *const` to bytes that can be changed, and a `const Void[]` one to bytes that cannot. Passed on as a `U8[]`, a `Void[]` or `Char[]` stays what it is: without `mut`, or
+  as an array in a const field, it is never a `mut U8[]`.
 
 ### Size, Char and Void
 
