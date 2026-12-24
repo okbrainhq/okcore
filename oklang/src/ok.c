@@ -11,7 +11,7 @@
  * C has given (see "what C declares"), which are identifiers, and the path of a header, which has only the characters of one.
  *
  * The words added after v0.2 (var, for, in, step, record, use, host, while, const, state, include, extern, as,
- * break, continue, drop, mut, ref, len, Bytes, Samples, File, Host and the built-in function names)
+ * handle, nullable, break, continue, drop, mut, ref, len, Bytes, Samples, File, Host and the built-in function names)
  * are recognized by position and are not reserved, so every older program keeps its
  * meaning. The types F32, F64, U8, Size, ... and the functions that came with v0.8 are not reserved either: a
  * record or a function of the program with such a name is used instead, where it is visible.
@@ -34,7 +34,8 @@
  *
  * A host function is only declared here; the C program defines it. Nothing is
  * assumed about its result or about the buffers that it was given. Only a
- * function with a Host parameter can call one, or contain a 'while' loop.
+ * function with a Host parameter can call one, or contain a 'while' loop. An 'extern fn' is a function that
+ * C has already, with a signature of its own: see "functions of C". A handle is a pointer that only such functions look behind.
  *
  * The emitted C checks every operation that can fail, except where that is
  * proven unnecessary in one of two ways (see "static ranges" and "loop
@@ -70,8 +71,8 @@
 #ifndef OKLANG_PREFLIGHT
 #define OKLANG_PREFLIGHT 2
 #endif
-/* Also for tests: a state whose name starts with this counts as one that has more than plain data. It stands in for kinds of
- * fields that do not exist yet; one with a buffer field is not plain by itself. */
+/* Also for tests: a state whose name starts with this counts as one that has more than plain data. One with a buffer field, a handle or
+ * a view in it is not plain by itself. */
 #ifndef OKLANG_NOT_PLAIN
 #define OKLANG_NOT_PLAIN ""
 #endif
@@ -458,19 +459,23 @@ typedef enum {
  * which has no 'value', so it is no number, and only a buffer can have it as elements. Inside a function, the
  * pointer of a Char[] or a Void[] is always a uint8_t *; see "views".
  *
+ * TK_HANDLE is a pointer to something of C that the program never looks at. Only C makes one, and it is the address of
+ * something for as long as the function runs, or NULL if the type is 'nullable'. Each has these two types.
+ *
  * TK_NONE is the result of a function without one. A call of it is a statement.
  *
  * TK_FLOAT is F32 and F64, and ty_open for an expression whose float literals can still become
  * both; see "types of float literals". No other part of the compiler sees ty_open. */
-typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE, TK_FLOAT, TK_STATE } TypeKind;
+typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE, TK_FLOAT, TK_STATE, TK_HANDLE } TypeKind;
 
 typedef struct Type {
     TypeKind kind;
     const char *name;
     const char *c;               /* the C type, up to the name that it declares */
-    const struct Record *record; /* TK_RECORD, TK_STATE */
+    const struct Record *record; /* TK_RECORD, TK_STATE, TK_HANDLE */
     const struct Type *elem;     /* TK_BUFFER: the type of its elements in memory: TK_STORED, a state, and in a state also Bool or a buffer */
     bool writable;               /* TK_BUFFER, TK_STATE; an array in a state says nothing about that itself */
+    bool nullable;               /* TK_HANDLE */
     int64_t size;                /* TK_BUFFER: the length of an array or a table, else 0 */
     const struct Type *value;    /* these are for TK_STORED */
     const char *cast;            /* also for TK_FLOAT */
@@ -521,6 +526,7 @@ static bool is_array(const Type *t) { return is_buffer(t) && t->size > 0; }
 static bool is_pointer(const Type *t) { return is_buffer(t) && t->size == 0; }
 static bool is_record(const Type *t) { return t->kind == TK_RECORD; }
 static bool is_state(const Type *t) { return t->kind == TK_STATE; }
+static bool is_handle(const Type *t) { return t->kind == TK_HANDLE; }
 static bool is_float(const Type *t) { return t->kind == TK_FLOAT; }
 static bool is_borrowed(const Type *t) { return is_buffer(t) || t->kind == TK_FILE || t->kind == TK_HOST; }
 static bool is_number(const Type *elem) { return elem->kind == TK_STORED && elem->value && (elem->value == &ty_int || is_float(elem->value)); }
@@ -532,6 +538,8 @@ static bool typed_buffers; /* whether the program has any with a type of v0.8, o
 static bool bit_operators; /* or an operator on bits */
 static int nstates;        /* how many states are declared so far, also in other files */
 static int npointers;      /* and buffer fields in them */
+static int nhandles;       /* and how many handles; and functions of C */
+static int nexternal;
 static bool c_types;       /* whether there is an 'include', an 'extern' or an 'as' so far: the names Size, Char and Void are only known then */
 
 /* What an array has as elements, and those as elements, down to something that is no array. */
@@ -570,6 +578,7 @@ typedef struct {
     const char *path;
     Table uses;         /* of const Module *: those that it names, and no others, are visible in it */
     int nfns, nrecords, nconsts;
+    int nexternal;      /* of its functions: those of C */
     bool loaded;        /* false while it, or a module that it uses, is parsed */
 } Module;
 
@@ -593,6 +602,9 @@ typedef struct {
     const char *c_length; /* and in C: a constant, or f_NAME.f_NAME in the struct with the buffer field */
     const Type *length_type; /* that of the field; NULL for a constant */
     int64_t longest;    /* which it cannot exceed */
+    int64_t least;      /* the rest is for a parameter of a C function. A buffer: how many elements the function needs; 0 if its length is a parameter, */
+    int count;          /* this one */
+    bool counted;       /* it is the length of buffers, so a call does not write it */
 } Member;
 
 static Member *member(const Table *t, int i) { return entry(t, i); }
@@ -602,7 +614,7 @@ static void add_member(Table *t, Token name, const Type *type) {
 }
 
 /* A record is a flat value that never changes. A state is declared in the same way, and the names of both are unique
- * together, so it is one of these too; but its fields have types of memory. It is laid out like the C struct. */
+ * together, so it is one of these too; but its fields have types of memory. It is laid out like the C struct. So is a handle, which has no fields. */
 typedef struct Record {
     Token name;
     Table fields;          /* of Member: Int, Bool, F32 or F64; in a state TK_STORED, Bool, a state, a buffer field, or an array of these */
@@ -610,10 +622,13 @@ typedef struct Record {
     const char *usage;     /* NAME { FIELD: TYPE, ... } */
     uint64_t shape;        /* hash of the usage */
     const Module *module;  /* where it is declared */
+    bool handle;           /* 'extern handle': the name is that of a type in C */
+    const Type *nullable;  /* nullable NAME */
+    bool constant;         /* the pointer is a const NAME * */
     bool state;            /* the rest is for a state */
     const Type *changing;  /* mut NAME */
     bool plain;            /* all in it is numbers, Bool, and arrays and states of these. Only such a state can be copied,
-                            * cleared, or be a 'var'. Not plain are a buffer field and a view, and what is around them. */
+                            * cleared, or be a 'var'. Not plain are a buffer field, a handle and a view, and what is around them. */
     bool cleared;          /* the C has a function that clears it */
     const char *tag;       /* the name of its struct in C, if the program gives it one: then the fields have their own names in C, too. Else NULL */
     bool view;             /* 'extern state': C defines the struct, and it can have more fields */
@@ -802,7 +817,9 @@ typedef struct Fn {
     Token name;
     Table params;       /* of Member */
     const char *usage;  /* NAME(PARAM: TYPE, ...) */
-    const Type *ret;    /* ty_none if it has no result */
+    const char *call;   /* the same with what a call writes; only for an 'extern fn' is it less */
+    int nargs;          /* and how many that are */
+    const Type *ret;    /* ty_none if it has no result; TK_STORED for an 'extern fn', as for its parameters */
     int64_t lo, hi;     /* Int: every result is in lo..hi; set by the checker */
     Stmt *body;
     bool reaches_end;   /* the end of the body returns, which only a function without a result can do */
@@ -810,6 +827,7 @@ typedef struct Fn {
     int64_t arrays;     /* bytes of the arrays and states that it declares */
     size_t code, code_len; /* where the emitter has put the C of the body */
     bool host;          /* defined by the C program: there is no body */
+    bool external;      /* 'extern fn': a function of C with a signature of its own. No body, too */
     Module *module;     /* where it is */
 } Fn;
 
@@ -869,7 +887,7 @@ static const Record *find_record(const Token *name) {
     return r && is_visible(r->module) ? r : NULL;
 }
 
-static const char *record_kind(const Record *r) { return r->state ? "state" : "record"; }
+static const char *record_kind(const Record *r) { return r->state ? "state" : r->handle ? "handle" : "record"; }
 
 /* The constant that a name means in the current module, or NULL. No two that are visible have one name. */
 static const Const *find_const(const Token *name) {
@@ -998,7 +1016,27 @@ static const Type *parse_buffer_type(void) {
     return buffer_type(elem, writable, 0); /* the "]" is the current token */
 }
 
+/* [ "nullable" ] and the name of a handle, which is the current token then. NULL if there is no such type here. */
+static const Type *parse_handle_type(void) {
+    const Token start = tok;
+    const bool nullable = c_types && at_modifier("nullable");
+    if (nullable) next();
+    const Record *r = nhandles > 0 && tok.kind == T_NAME ? find_any_record(&tok) : NULL;
+    if (r && r->handle) {
+        fail_if_hidden("handle", &tok, r->module);
+        if (is_next('[')) fail(start.line, start.col, "there are no buffers and no arrays of handles");
+        return nullable ? r->nullable : r->type;
+    }
+    if (nullable) fail(start.line, start.col, "'nullable' belongs to a handle, which 'extern handle' declares; nothing else has it");
+    return NULL;
+}
+
 static const Type *parse_type(bool param) {
+    const Type *const handle = parse_handle_type();
+    if (handle) {
+        next();
+        return handle;
+    }
     const Type *t = &ty_int, *elem = find_element(&tok);
     const bool buffer = elem && is_next('[');
     if (tok.kind == T_KTEXT) t = &ty_text;
@@ -1090,8 +1128,8 @@ static Expr *conditional(int l, int c, Expr *cond, Expr *a, Expr *b) {
     return e; /* its nesting is bounded by enter() in parse_expr */
 }
 
-/* 'clear' is there in a program with a state. */
-static int known_builtins(void) { return npointers > 0 ? NBUILTINS : nstates > 0 ? B_IS_NULL : B_CLEAR; }
+/* 'clear' is there in a program with a state, and is_null in one with something that can be NULL. */
+static int known_builtins(void) { return npointers > 0 || nhandles > 0 ? NBUILTINS : nstates > 0 ? B_IS_NULL : B_CLEAR; }
 
 static int find_builtin(const Token *name) {
     int f = 0;
@@ -1129,8 +1167,8 @@ static Expr *parse_call(Token name) {
                                 "and functions defined earlier in this file can be called%s (and %s)", len, name.s,
              module->uses.count ? ", or in a module that it uses" : "", new_builtins());
     if (callee) fail_if_hidden("function", &name, callee->module);
-    const int nargs = callee ? callee->params.count : builtins[f].nargs;
-    const char *usage = callee ? callee->usage : builtins[f].usage;
+    const int nargs = callee ? callee->nargs : builtins[f].nargs;
+    const char *usage = callee ? callee->call : builtins[f].usage;
     Expr *e = new_expr(callee ? E_FN_CALL : E_CALL, name.line, name.col);
     e->fn = (Builtin)f;
     e->callee = callee;
@@ -1294,6 +1332,7 @@ static Expr *parse_operand(void) {
         if (tok.kind == T_LBRACE && !v1) {
             const Record *r = find_record(&name);
             if (r && r->state) fail(l, c, "'%.*s' is a state, and there are no literals of states; declare one with 'var' and assign its fields", (int)name.len, name.s);
+            if (r && r->handle) fail(l, c, "'%.*s' is a handle, and only C makes one", (int)name.len, name.s);
             if (r) return parse_literal(name, r);
             const bool literal = at_literal();
             r = find_any_record(&name);
@@ -1734,13 +1773,18 @@ static _Noreturn void fail_duplicate(const char *what, const char *how, const To
          what, (int)name->len, name->s, how, m->name, m->path, old->line, old->col, what);
 }
 
-/* start, then "NAME: TYPE" for each member, then end. */
-static const char *make_usage(const char *start, const Table *members, const char *end) {
+/* start, then "NAME: TYPE" for each member, then end. With 'call', only what a call of the function writes. */
+static const char *make_usage(const char *start, const Table *members, const char *end, bool call) {
     Buf b = { 0 };
+    const char *comma = "";
     add(&b, "%s", start);
     for (int i = 0; i < members->count; i++) {
         const Member *m = member(members, i);
-        add(&b, "%s%.*s: %s%s%s%s", i ? ", " : "", (int)m->name.len, m->name.s, m->constant ? "const " : "", m->type->name, m->length ? " len " : "", m->length ? m->length : "");
+        if (call && m->counted) continue;
+        add(&b, "%s%.*s: %s%.*s", comma, (int)m->name.len, m->name.s, m->constant ? "const " : "", (int)strlen(m->type->name) - (m->least > 0), m->type->name);
+        if (m->least > 0) add(&b, "%" PRId64 "]", m->least);
+        if (m->length && !call) add(&b, " len %s", m->length);
+        comma = ", ";
     }
     add(&b, "%s", end);
     return b.s;
@@ -1776,7 +1820,7 @@ static void name_record(Record *r, Type t) {
     t.name = changing.s;
     t.writable = true;
     if (r->state) r->changing = new_type(t);
-    r->usage = make_usage(start.s, &r->fields, " }");
+    r->usage = make_usage(start.s, &r->fields, " }", false);
     r->shape = hash(HASH_START, r->usage);
 }
 
@@ -1981,7 +2025,7 @@ static void find_length(const Record *r, Member *m) {
     m->longest = t->hi;
 }
 
-/* The type of a field m of a state r: a type of numbers in memory, Bool, a state declared above, or an array of one of these; or a
+/* The type of a field m of a state r: a type of numbers in memory, Bool, a state declared above, or an array of one of these; a handle; or a
  * buffer field, [ "mut" ] T { "[" size "]" } "[" "]" "len" LENGTH. In a view, "const" can come before it: the member is const in C. */
 static const Type *parse_field_type(const Record *r, Member *m) {
     static const char too_large[] = "a state can have at most 2147483647 bytes, and with this field it would be more";
@@ -1993,7 +2037,12 @@ static const Type *parse_field_type(const Record *r, Member *m) {
     const Token start = tok;
     const bool writable = at_mut();
     if (writable) next();
-    const Type *t = tok.kind == T_KBOOL ? &ty_bool : find_element(&tok);
+    const Type *t = tok.kind == T_KBOOL ? &ty_bool : find_element(&tok), *const handle = parse_handle_type();
+    if (handle && writable) fail(start.line, start.col, "'mut' belongs to a buffer field; a handle in a state is set by the C program only");
+    if (handle) {
+        next();
+        return handle;
+    }
     int64_t size[MAX_DIMENSIONS];
     int n = 0;
     bool pointer = false;
@@ -2003,7 +2052,7 @@ static const Type *parse_field_type(const Record *r, Member *m) {
     if (other && other->state) fail_if_hidden("state", &tok, other->module);
     if (!t)
         fail(tok.line, tok.col, "a field of a state must be Bool, F32, F64, U8, I8, U16, I16, U32, I32, U64, I64, %sa state declared above, or an array of one of these, "
-             "but found %s", c_types ? "Size, Char, " : "", describe());
+             "%sbut found %s", c_types ? "Size, Char, " : "", nhandles > 0 ? "or a handle, " : "", describe());
     for (next(); tok.kind == T_LBRACKET; ) {
         pointer = is_next(']');
         if (n == MAX_DIMENSIONS && !pointer) fail(tok.line, tok.col, "an array has at most %d dimensions", MAX_DIMENSIONS);
@@ -2036,6 +2085,11 @@ static const Type *parse_field_type(const Record *r, Member *m) {
 /* n, or the next number after it that is a multiple of align. */
 static int64_t aligned(int64_t n, int align) { return (n + align - 1) / align * align; }
 
+/* A type of C is either something that the program looks into, or a handle, which it does not. */
+static _Noreturn void fail_two_kinds(const Token *name, const char *kind, const Record *old) {
+    fail(name->line, name->col, "'%.*s' of C is the %s '%s' already; a program has one declaration of a type of C", (int)name->len, name->s, kind, old->type->name);
+}
+
 /* The struct that a state is in C. Nothing else in the program can be the same one. */
 static void parse_tag(Record *r, const Token *name) {
     Buf tag = { 0 };
@@ -2045,6 +2099,7 @@ static void parse_tag(Record *r, const Token *name) {
         const Record *old = record_at(i);
         if (old->tag && strcmp(old->tag, tag.s) == 0)
             fail(name->line, name->col, "'struct %s' of C belongs to state '%s' already; there is one state for it in a program", tag.s, old->type->name);
+        if (old->handle && same_name(&old->name, name)) fail_two_kinds(name, "handle", old);
     }
     r->tag = tag.s;
 }
@@ -2091,7 +2146,7 @@ static void parse_state(bool view) {
         const Token start = tok;
         Member m = { .name = name };
         const Type *t = m.type = parse_field_type(r, &m), *const base = innermost(t);
-        r->plain &= !is_pointer(base) && !(is_state(base) && !base->record->plain);
+        r->plain &= !is_pointer(base) && !is_handle(base) && !(is_state(base) && !base->record->plain);
         r->open |= is_state(base) && base->record->open;
         *(Member *)new_entry(&r->fields) = m;
         r->fields.count++;
@@ -2133,19 +2188,139 @@ static void parse_include(void) {
     includes.count++;
 }
 
-/* What C declares: "extern" and a constant or a state */
+/* "handle" [ "const" ] NAME ";", after "extern". In C it is a NAME *, or a const NAME *, wherever it stands. */
+static void parse_handle(void) {
+    if (module->nrecords++ == MAX_RECORDS) fail(tok.line, tok.col, "more than %d records, states and handles", MAX_RECORDS);
+    if (records.count == MAX_ALL_RECORDS) fail(tok.line, tok.col, "more than %d records, states and handles in the program", MAX_ALL_RECORDS);
+    Record *r = new_entry(&records);
+    next();
+    r->constant = is_name(&tok, "const");
+    if (r->constant) next();
+    r->module = module;
+    r->handle = true;
+    r->fields = (Table)TABLE(Member);
+    r->name = expect_name("the name of a type in C");
+    check_c_name(&r->name);
+    const Record *old = find_any_record(&r->name);
+    if (old) fail_duplicate("handle", "declared", &r->name, &old->name, old->module);
+    for (int i = 0; i < records.count; i++) {
+        const size_t len = record_at(i)->tag ? strlen(record_at(i)->tag) : 0;
+        if (len == r->name.len && memcmp(record_at(i)->tag, r->name.s, len) == 0) fail_two_kinds(&r->name, "state", record_at(i));
+    }
+    if (find_borrowed(&r->name)) fail(r->name.line, r->name.col, "'%s' is a built-in type", find_borrowed(&r->name)->name);
+    if (find_const(&r->name)) fail_const_record(&r->name, r);
+    expect(T_SEMI, "';'");
+    Buf name = { 0 }, nullable = { 0 }, c = { 0 }, usage = { 0 };
+    add(&name, "%.*s", (int)r->name.len, r->name.s);
+    add(&nullable, "nullable %s", name.s);
+    add(&c, "%s%s *", r->constant ? "const " : "", name.s);
+    add(&usage, "extern handle %s%s", r->constant ? "const " : "", name.s);
+    Type t = { .kind = TK_HANDLE, .name = name.s, .c = c.s, .record = r, .bytes = 8, .align = 8, .bytes32 = 4, .align32 = 4 };
+    r->type = new_type(t);
+    t.name = nullable.s;
+    t.nullable = true;
+    r->nullable = new_type(t);
+    r->usage = usage.s;
+    records.count++; /* from here on it can be used */
+    nhandles++;
+}
+
+static void parse_function(bool external);
+
+/* What C declares: "extern" and a constant, a state, a handle or a function */
 static void parse_extern(void) {
     next();
     c_types = true;
     if (at_const()) parse_const(true);
     else if (at_state()) parse_state(true);
-    else fail(tok.line, tok.col, "expected 'const' or 'state' after 'extern' but found %s", describe());
+    else if (is_name(&tok, "handle")) parse_handle();
+    else if (tok.kind == T_FN) parse_function(true);
+    else fail(tok.line, tok.col, "expected 'const', 'state', 'handle' or 'fn' after 'extern' but found %s", describe());
+}
+
+/* ---- functions of C
+ *
+ * An 'extern fn' says again what the prototype of a function in a C header is, and the C compiler compares the two: see print_bindings. The types are
+ * those of C, so there is no Int, and a value is tested when it does not surely fit. A pointer to elements always has a length: either
+ * a number of them that the function needs, or another parameter, which the call then does not write, because ok fills it in from
+ * the buffer. Handles, states and buffers are the only pointers. Everything is tested before the call, or there is none; see gen_extern_call.
+ * What the function does with all that is up to whoever writes the 'extern fn': "What a binding promises" in the guide. */
+
+/* The rest of a buffer: "[" "]" "len" NAME, or "[" size "]". The current token is the type of the elements. */
+static const Type *parse_c_buffer(Member *m, const Type *elem, bool writable) {
+    next();
+    next();
+    if (tok.kind == T_RBRACKET) {
+        const Token end = tok;
+        next();
+        if (!is_name(&tok, "len") || is_next(',') || is_next(')'))
+            fail(end.line, end.col, "a buffer does not go to C without its length: %s[] len n, where the parameter n is the number of elements, or %s[16] if the function needs 16", elem->name, elem->name);
+        next();
+        Buf length = { 0 };
+        const Token name = expect_name("the parameter with the number of elements");
+        add(&length, "%.*s", (int)name.len, name.s);
+        m->length = length.s;
+        m->path = (Table)TABLE(Token);
+        *(Token *)new_entry(&m->path) = name; /* for link_lengths */
+        m->path.count++;
+    } else {
+        m->least = parse_dimension(INT64_MAX / elem->bytes, "a buffer cannot have so many elements");
+        if (tok.kind == T_LBRACKET) fail(tok.line, tok.col, "a buffer has only one dimension; a row of an array can be one");
+    }
+    return buffer_type(elem, writable, 0);
+}
+
+/* The type of a parameter m of a C function, or with NULL that of its result. */
+static const Type *parse_c_type(Member *m) {
+    const Token start = tok;
+    const Type *t = tok.kind == T_KTEXT ? &ty_text : tok.kind == T_KBOOL ? &ty_bool : parse_handle_type();
+    if (t) {
+        next();
+        return t;
+    }
+    if (tok.kind == T_KINT) fail(tok.line, tok.col, "C has no Int; write I64 for an int64_t, or the type that the function has, such as I32 or Size");
+    const bool writable = at_mut();
+    if (writable) next();
+    const Record *const r = tok.kind == T_NAME ? find_any_record(&tok) : NULL;
+    if (r) fail_if_hidden(record_kind(r), &tok, r->module);
+    if (r && r->handle) fail(start.line, start.col, "'mut' belongs to a buffer or a state; 'extern handle' says whether a handle is a pointer to const");
+    if (r && !r->state) fail(tok.line, tok.col, "a function of C does not know the record '%s'; pass its fields, or a state", r->type->name);
+    t = find_element(&tok);
+    if (!t)
+        fail(start.line, start.col, "%s of a function of C is a number of type U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, Size or Char, a Bool, a Text%s, but found %s%s",
+             m ? "a parameter" : "the result", m ? ", a handle, a state, or a buffer with its length" : " or a handle", describe(), is_name(&tok, "Bytes") || is_name(&tok, "Samples") ? "; a buffer is like mut U8[] len n" : "");
+    const bool buffer = is_next('[');
+    if (!m && (buffer || is_state(t) || writable))
+        fail(start.line, start.col, "a function of C gives a number, a Bool, a Text or a handle; for more it needs an adapter in C, which stores it in a buffer or a state of the caller");
+    if (buffer) return parse_c_buffer(m, t, writable);
+    if (writable && !is_state(t)) fail(start.line, start.col, "'mut' belongs to a buffer or a state; a number is passed by value");
+    if (t == &ty_void) fail(start.line, start.col, m ? "Void is only the type of what is behind a pointer: Void[] len n" : "a function without a result has no '->'");
+    next();
+    return writable ? t->record->changing : t;
+}
+
+/* Finds the parameters that are the lengths of buffers, once all are known. */
+static void link_lengths(void) {
+    for (int i = 0; i < fn->params.count; i++) {
+        Member *const m = member(&fn->params, i);
+        if (!m->length) continue;
+        const Token *const name = entry(&m->path, 0);
+        int k = 0;
+        while (k < fn->params.count && !same_name(&member(&fn->params, k)->name, name)) k++;
+        if (k == fn->params.count) fail(name->line, name->col, "there is no parameter '%s'; the length of a buffer is a parameter of the same function", m->length);
+        const Type *const t = member(&fn->params, k)->type;
+        if (t->kind != TK_STORED || t->value != &ty_int || t == &ty_char)
+            fail(name->line, name->col, "'%s' is %s; the length of a buffer is a number of type U8, I8, U16, I16, U32, I32, U64, I64 or Size", m->length, t->name);
+        m->count = k;
+        member(&fn->params, k)->counted = true;
+    }
 }
 
 /* NAME "(" [ NAME ":" TYPE { "," NAME ":" TYPE } ] ")" [ "->" TYPE ], after "fn" */
 static void parse_signature(void) {
     fn->module = module;
     fn->name = expect_name("a function name");
+    if (fn->external) check_c_name(&fn->name);
     if (fns.count == 1) check_fn_name(&fn_at(0)->name, fn_at(0)->module);
     if (fns.count > 0) check_fn_name(&fn->name, module);
     const Fn *old = find_fn(&fn->name);
@@ -2157,38 +2332,49 @@ static void parse_signature(void) {
         if (fn->params.count == MAX_PARAMS) fail(tok.line, tok.col, "more than %d parameters", MAX_PARAMS);
         Token name = expect_new_name("a parameter name");
         expect(T_COLON, "':' and a type after the parameter name");
-        add_member(&fn->params, name, parse_type(true));
+        Member m = { .name = name };
+        m.type = fn->external ? parse_c_type(&m) : parse_type(true);
+        *(Member *)new_entry(&fn->params) = m;
+        fn->params.count++;
         if (fn->host && member(&fn->params, 0)->type != &ty_host)
             fail(name.line, name.col, "the first parameter of a host function must be a Host");
     }
     if (fn->host && fn->params.count == 0) fail(tok.line, tok.col, "the first parameter of a host function must be a Host");
     next();
-    if (!v1 && tok.kind == (fn->host ? T_SEMI : T_LBRACE)) {
+    if (!v1 && tok.kind == (fn->host || fn->external ? T_SEMI : T_LBRACE)) {
         fn->ret = &ty_none;
     } else {
         expect(T_ARROW, "'->' and a return type");
+        const Token result = tok;
         if (fn->host && tok.kind == T_KTEXT) fail(tok.line, tok.col, "a host function returns an Int, a Bool or a record, not Text");
-        fn->ret = parse_type(false);
+        fn->ret = fn->external ? parse_c_type(NULL) : parse_type(false);
+        if (is_handle(fn->ret) && !fn->external) fail(result.line, result.col, "only an 'extern fn' gives a handle; it is borrowed from C, and no function here returns one");
     }
+    link_lengths();
     Buf start = { 0 };
     add(&start, "%.*s(", (int)fn->name.len, fn->name.s);
-    fn->usage = make_usage(start.s, &fn->params, ")");
+    fn->usage = fn->call = make_usage(start.s, &fn->params, ")", false);
+    if (fn->external) fn->call = make_usage(start.s, &fn->params, ")", true);
+    for (int i = 0; i < fn->params.count; i++) fn->nargs += !member(&fn->params, i)->counted;
 }
 
-static void parse_function(void) {
+static void parse_function(bool external) {
     if (module->nfns++ == MAX_FNS) fail(tok.line, tok.col, "more than %d functions", MAX_FNS);
     if (fns.count == MAX_ALL_FNS) fail(tok.line, tok.col, "more than %d functions in the program", MAX_ALL_FNS);
     fn = new_entry(&fns);
-    fn->host = at_host();
+    fn->external = external;
+    fn->host = !external && at_host();
     if (fn->host) next();
     expect(T_FN, fn->host ? "'fn' after 'host'" : "'fn'");
     parse_signature();
-    if (!fn->host) {
+    if (!fn->host && !external) {
         fn->body = parse_block();
     } else {
-        if (tok.kind == T_LBRACE) fail(tok.line, tok.col, "a host function has no body: the C program defines it; end it with ';'");
+        if (tok.kind == T_LBRACE) fail(tok.line, tok.col, external ? "an 'extern fn' has no body: C defines it; end it with ';'" : "a host function has no body: the C program defines it; end it with ';'");
         expect(T_SEMI, "';'");
     }
+    module->nexternal += external;
+    nexternal += external;
     fns.count++; /* from here on it can be called */
 }
 
@@ -2335,15 +2521,15 @@ static void parse_file(void) {
         else if (at_const()) parse_const(false);
         else if (at_extern()) parse_extern();
         else if (at_include()) parse_include();
-        else parse_function();
+        else parse_function(false);
         if (v1 && tok.kind == T_FN) fail(tok.line, tok.col, "only one function per file");
     } while (tok.kind == T_FN || at_record() || at_state() || at_const() || at_extern() || at_include() || at_host());
     if (at_use()) fail(tok.line, tok.col, "'use' must come first in the file, before every function and record");
     if (tok.kind != T_EOF)
         fail(tok.line, tok.col, "expected %s but found %s",
              v1 ? "end of file after the function" : "'fn', 'record' or end of file", describe());
-    if (module == module_at(0) && module->nfns == 0)
-        fail(tok.line, tok.col, "expected 'fn' but found end of file; a file needs at least one function");
+    if (module == module_at(0) && module->nfns == module->nexternal)
+        fail(tok.line, tok.col, "expected 'fn' but found end of file; a file needs at least one function%s", module->nexternal ? ", and those of C are not its own; one with only declarations is there for 'use'" : "");
     module->loaded = true;
 }
 
@@ -2928,9 +3114,14 @@ static const Type *check_place(Expr *e) {
     return e->type = e->sym->type;
 }
 
-/* The type that argument i of a call must have. */
+/* The type that argument i of a call must have. For a number of a C function that is the type of its value: whether it fits is tested later. */
 static const Type *parameter(const Expr *call, int i) {
-    return call->callee ? member(&call->callee->params, i)->type : builtins[call->fn].args[i];
+    if (!call->callee) return builtins[call->fn].args[i];
+    const Table *const params = &call->callee->params;
+    int k = 0;
+    while (member(params, k)->counted || i-- > 0) k++;
+    const Type *const t = member(params, k)->type;
+    return t->kind == TK_STORED ? t->value : t;
 }
 
 static bool is_any(const Type *t) { return t == &ty_any_float || t == &ty_any_number; }
@@ -2948,8 +3139,10 @@ static bool holds(const Type *want, const Type *got) {
     return want == got || (is_byte(want) && (is_number(got) || is_byte(got))) || (want == &ty_u8 && is_byte(got));
 }
 
-/* Whether both are buffers with the same elements, or bytes, or the same state. */
+/* Whether both are buffers with the same elements, or bytes, or the same state, or the same handle. If one of the two handles can be NULL and
+ * the other one cannot, the value is tested. */
 static bool is_alike(const Type *want, const Type *got) {
+    if (is_handle(want)) return is_handle(got) && want->record == got->record;
     return is_buffer(want) ? is_buffer(got) && holds(want->elem, got->elem) : is_state(want) && is_state(got) && want->record == got->record;
 }
 
@@ -2997,13 +3190,14 @@ static const Type *check_clear(Expr *e) {
     return e->type = &ty_none;
 }
 
-/* is_null(field) */
+/* is_null(field), also for a handle, from wherever it comes */
 static const Type *check_is_null(Expr *e) {
     Expr *field = e->args[0];
     const Type *t = check_place(field);
     settle(field, NULL);
-    if (!is_buffer_field(field))
-        fail(field->line, field->col, "argument 1 of is_null(field) must be a buffer field of a state but is %s%s", t->name,
+    if (is_handle(t) && !t->nullable) fail(field->line, field->col, "argument 1 of is_null(field) is %s, which is never NULL; one that can be is declared nullable %s", t->name, t->name);
+    if (!is_buffer_field(field) && !is_handle(t))
+        fail(field->line, field->col, "argument 1 of is_null(field) must be a buffer field of a state%s but is %s%s", nhandles > 0 ? " or a nullable handle," : "", t->name,
              is_pointer(t) ? field->kind == E_SLICE ? ", a slice" : ", a parameter" : "");
     return e->type = &ty_bool;
 }
@@ -3013,7 +3207,7 @@ static const Type *check_call(Expr *e) {
     if (e->kind == E_CALL && e->fn == B_CLEAR) return check_clear(e);
     if (e->kind == E_CALL && e->fn == B_IS_NULL) return check_is_null(e);
     const Fn *f = e->callee;
-    const char *const usage = f ? f->usage : builtins[e->fn].usage;
+    const char *const usage = f ? f->call : builtins[e->fn].usage;
     const bool any_buffer = !f && e->fn == B_LEN;
     for (int i = 0; i < e->nargs; i++) {
         Expr *arg = e->args[i];
@@ -3046,6 +3240,11 @@ static const Type *check_call(Expr *e) {
     if (!f && (e->fn == B_F32 || e->fn == B_F64) && e->args[0]->type == &ty_int) mark_lets(e->args[0]); /* see "conversions in a preflight" */
     if (!f) range_call(e);
     else if (OKLANG_OPTIMIZE && f->ret == &ty_int) e->lo = f->lo, e->hi = f->hi;
+    if (result->kind == TK_STORED) { /* of a function of C: the conversion from its type says what the value can be */
+        e->lo = result->lo;
+        e->hi = result->hi;
+        result = result->value;
+    }
     return e->type = result;
 }
 
@@ -3176,6 +3375,7 @@ static const Type *check_open(Expr *e) {
         adapt(e->b, e->c);
         a = e->b->type;
         b = e->c->type;
+        if (is_handle(a) || is_handle(b)) fail(e->line, e->col, "a conditional expression gives no handle; use an 'if' statement with a call in each block");
         if (a != b)
             fail(e->c->line, e->c->col, "both branches of a conditional expression must have the same type, "
                                         "but 'then' gives %s and 'else' gives %s%s", a->name, b->name, match_hint(a, b));
@@ -3201,6 +3401,7 @@ static const Type *check_open(Expr *e) {
         return e->type = is_compare(e->op) ? &ty_bool : a;
     }
     if (e->op == T_EQ || e->op == T_NE) {
+        if (is_handle(a) || is_handle(b)) fail(e->oline, e->ocol, "handles cannot be compared; is_null(...) says whether a nullable one is NULL");
         if (a != b)
             fail(e->oline, e->ocol, "'%s' needs both sides to have the same type, but the left is %s and the right is %s",
                  tok_text[e->op], a->name, b->name);
@@ -3349,6 +3550,7 @@ static void check_assign(Stmt *s) {
     if (is_buffer(want) && !name && is_pointer(innermost(want)))
         fail(to->line, to->col, "'%s' is %s: only the C program sets the pointer and the length; copy(...) and fill(...) change elements", place_name(to), is_pointer(want) ? "a buffer field" : "an array of buffer fields");
     if (is_buffer(want) && !name) fail(to->line, to->col, "'%s' is an array and cannot be assigned as a whole; copy(...) and fill(...) change its elements", place_name(to));
+    if (is_handle(want) && !name) fail(to->line, to->col, "'%s' is a handle, and only the C program sets the handles in a state", place_name(to));
     if (!name && (!owner->writable || (to->member && to->member->fixed))) {
         const Expr *const by = authority(to);
         const char *const note = fixed_note(to);
@@ -3450,12 +3652,13 @@ static Flow check_block(Stmt *s) {
         const Type *t = check_as(s->e, s->kind == S_RETURN ? fn->ret : s->type);
         switch (s->kind) {
         case S_LET: case S_VAR:
-            if (s->type && s->type != t)
+            if (s->type && s->type != t && !(is_handle(t) && is_alike(s->type, t)))
                 fail(s->e->line, s->e->col, "'%.*s' is declared %s but its value is %s%s", (int)s->name.len, s->name.s,
                      s->type->name, t->name, convert_hint(s->type, t));
             if (s->kind == S_VAR && is_record(t))
                 fail(s->e->line, s->e->col, "a 'var' cannot hold a record, but this value is %s; use 'let'", t->name);
-            s->sym = define(&s->name, t, s->kind == S_VAR ? K_VAR : K_LET);
+            if (s->kind == S_VAR && is_handle(t)) fail(s->e->line, s->e->col, "a 'var' cannot hold a handle, but this value is %s; use 'let'", t->name);
+            s->sym = define(&s->name, s->type ? s->type : t, s->kind == S_VAR ? K_VAR : K_LET);
             if (s->kind == S_VAR) break; /* any value: a loop can assign it later */
             s->sym->lo = s->e->lo;
             s->sym->hi = s->e->hi;
@@ -3499,12 +3702,12 @@ static void check_file(void) {
         fn = fn_at(f);
         module = fn->module;
         g_path = module->path;
-        if (fn->module == module_at(0) && (!last || last->host || !fn->host)) last = fn;
+        if (fn->module == module_at(0) && !fn->external && (!last || last->host || !fn->host)) last = fn;
         fn->lo = fn->host ? INT64_MIN : INT64_MAX; /* a host function can give any Int; of others, no 'return' seen yet */
         fn->hi = fn->host ? INT64_MAX : INT64_MIN;
         scope = NULL;
         for (int i = 0; i < fn->params.count; i++) define(&member(&fn->params, i)->name, member(&fn->params, i)->type, K_PARAM);
-        if (!fn->host && check_block(fn->body) != RETURNS) fn->reaches_end = true;
+        if (!fn->host && !fn->external && check_block(fn->body) != RETURNS) fn->reaches_end = true;
         ranges_closer(fn->body);
         if (fn->reaches_end && has_result(fn))
             fail(fn->end_line, fn->end_col, "function '%.*s' can reach its end without a 'return'; every path must return %s",
@@ -3909,6 +4112,9 @@ static const char *use(Helper h) {
 
 /* What a status means in this program. */
 static const char *status_text(int i) {
+    if (i == ST_HOST && (nhandles > 0 || nexternal > 0)) return "a function of the C program failed, or there is a NULL where none can be";
+    if (i == ST_NARROW && nexternal > 0) return "value does not fit its type in C, or is not the bits of an F32";
+    if (i == ST_INDEX && nexternal > 0) return "index or slice out of range, a buffer of another length than it must have, or a text without its 0";
     if (i == ST_NARROW && nstates > 0) return used.helper[H_F32_FROM_BITS] ? "value does not fit the element or field, or is not the bits of an F32" : "value does not fit the element or field";
     if (i == ST_INDEX && (used.helper[H_SLICE] || used.helper[H_COPY] || used.helper[H_TEXT_LEN]))
         return "index or slice out of range, copy of another length, or a text without its 0";
@@ -4879,20 +5085,31 @@ static Where gen_place(const Expr *e, int in) {
 /* The address of a state at a place, which is this in C. */
 static const char *pointer_to(const Expr *e, const char *where) { return state_pointer(e) ? state_pointer(e) : text("&%s", where); }
 
-/* The number or the Bool at a place in memory now, in a temporary. So a later store or call does not change it. */
-static const char *load(const Expr *e, const char *where, int in) {
+/* Stops if a handle is NULL that must not be. */
+static void put_null_test(const char *handle, int in) { put_trap(ST_HOST, in, "%s == NULL", handle); }
+
+/* What C gives, a place in memory or the call of a function, in a temporary. 'stored' is its type there, and 'type' that of the value. */
+static const char *take(const Type *stored, const Type *type, const char *where, int in) {
     const char *t = new_temp();
-    if (e->stored == &ty_char) where = text("(uint8_t)%s", where);
-    if (e->stored == &ty_size) { /* the only number that can be there and is no Int */
+    if (is_handle(stored) || stored == &ty_text) { /* the pointer is const, and not what it points to */
+        put_at(in, "%sconst %s = %s;\n", stored->c, t, where);
+        if (!stored->nullable) put_null_test(t, in);
+        return t;
+    }
+    if (stored == &ty_char) where = text("(uint8_t)%s", where);
+    if (stored == &ty_size) { /* the only number that can be there and is no Int */
         const char *const size = new_temp();
         put_at(in, "const uint64_t %s = %s;\n", size, where);
         put_trap(ST_NARROW, in, "%s > INT64_MAX", size);
         where = text("(int64_t)%s", size);
     }
-    if (is_u64(e->stored)) put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SIGNED), where);
-    else put_at(in, "const %s%s = %s;\n", e->type != &ty_int ? e->type->c : is_wide(e->stored) ? "int64_t " : "int32_t ", t, where);
+    if (is_u64(stored)) put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SIGNED), where);
+    else put_at(in, "const %s%s = %s;\n", type != &ty_int ? type->c : is_wide(stored) ? "int64_t " : "int32_t ", t, where);
     return t;
 }
+
+/* The number, the Bool or the handle at a place in memory now. A later store or call does not change what was read. */
+static const char *load(const Expr *e, const char *where, int in) { return take(e->stored, e->type, where, in); }
 
 /* ---- views
  *
@@ -4942,14 +5159,20 @@ static const char *count_bytes(const Type *buffer, const char *n, int in) {
     return t;
 }
 
+/* An argument for a buffer with this type: the pointer has the type that the parameter has in C, and the length is in its elements. */
+static View gen_buffer(const Expr *e, const Type *type, int in) {
+    const View v = gen_view(e, true, in);
+    if (!is_byte(type->elem)) return v;
+    return (View){ text("%s%s", type->elem == &ty_void ? "" : type->writable ? "(char *)" : "(const char *)", v.p), count_bytes(e->type, v.n, in) }; /* a void * needs no cast */
+}
+
 /* An argument as it stands in the C call. The type is that of the parameter. A record
  * is always in a C variable, and the callee only reads it. */
 static const char *gen_arg(const Expr *e, const Type *type, int in) {
     if (is_state(type)) return pointer_to(e, gen_place(e, in).c);
     if (is_buffer(type)) {
-        const View v = gen_view(e, true, in);
-        if (!is_byte(type->elem)) return text("%s, %s", v.p, v.n);
-        return text("%s%s, %s", type->elem == &ty_void ? "" : type->writable ? "(char *)" : "(const char *)", v.p, count_bytes(e->type, v.n, in)); /* a void * needs no cast */
+        const View v = gen_buffer(e, type, in);
+        return text("%s, %s", v.p, v.n);
     }
     if (is_borrowed(type)) return place(e);
     const char *value = gen_expr(e, in);
@@ -5065,7 +5288,7 @@ static const char *gen_call(const Expr *e, int in) {
     }
     if (e->fn == B_LEN) return gen_view(e->args[0], false, in).n;
     if (e->fn == B_IS_NULL) { /* a pointer can be NULL while its length is not 0 */
-        const char *const field = gen_place(e->args[0], in).c, *const null = new_temp();
+        const char *const field = is_handle(e->args[0]->type) ? gen_expr(e->args[0], in) : gen_place(e->args[0], in).c, *const null = new_temp();
         put_at(in, "const bool %s = %s == NULL;\n", null, field);
         return null;
     }
@@ -5125,14 +5348,107 @@ static const char *gen_call(const Expr *e, int in) {
     return t;
 }
 
+/* Whether e is a handle that can be NULL, where one is needed that cannot. */
+static bool needs_null_test(const Expr *e, const Type *want) { return is_handle(want) && !want->nullable && e->type->nullable; }
+
+/* ---- calls of functions of C
+ *
+ * First all arguments, from left to right, as for every call. Then everything is tested, in the order of the parameters: a number has to fit its type
+ * (4), a handle not to be NULL (8), and a buffer to have the elements that the function needs, or as many as the others with the same
+ * length (3). That length is tested in its own place (4). If all that holds, the function is called, or else it is not. */
+
+/* How many elements the parameter has, if this is known now; else -1. */
+static int64_t known_length(const Expr *e, const Type *type) {
+    int64_t n = is_array(e->type) ? e->type->size : -1;
+    if (e->kind == E_SLICE && is_constant(e->b) && is_constant(e->c) && e->b->lo >= 0 && e->c->lo >= e->b->lo) n = e->c->lo - e->b->lo; /* or the slice stops the function */
+    if (n < 0 || !is_byte(type->elem) || e->type->elem->bytes == 1) return n;
+    return e->type->elem == &ty_size || n > MAX_STATE ? -1 : n * e->type->elem->bytes;
+}
+
+/* The number of elements n of a buffer as an argument of type t. If C gave us the buffer, the number can be anything. */
+static const char *gen_count(const Type *t, const Expr *buffer, const char *n, int64_t known, int in) {
+    const bool negative = buffer->kind == E_VAR && known < 0;
+    if (t == &ty_size) {
+        if (known < 0 || known > UINT16_MAX) put_trap(ST_NARROW, in, "!ok_%s(%s)", use(H_FITS_SIZE), n);
+    } else if (t->hi == INT64_MAX) {
+        if (negative) put_trap(ST_NARROW, in, "%s < 0", n);
+    } else if (known < 0 || known > t->hi) {
+        put_trap(ST_NARROW, in, "%s%s > %" PRId64, negative ? text("%s < 0 || ", n) : "", n, t->hi);
+    }
+    return text("%s%s", t->cast, n);
+}
+
+/* A number as an argument of type t. */
+static const char *gen_number(const Type *t, const Expr *e, const char *value, int in) {
+    put_narrow(t, e, value, in);
+    if (t != &ty_char) return text("%s%s", t->cast, value);
+    const char *const c = new_temp(); /* C does not say what a cast of 128 to a char is */
+    put_at(in, "char %s;\n", c);
+    put_at(in, "*(uint8_t *)&%s = (uint8_t)%s;\n", c, value);
+    return c;
+}
+
+static const char *gen_extern_call(const Expr *e, int in) {
+    const Fn *const f = e->callee;
+    const Expr *arg[MAX_PARAMS] = { NULL }; /* by parameter, as the others here */
+    View v[MAX_PARAMS];
+    int64_t known[MAX_PARAMS];
+    int first[MAX_PARAMS]; /* of a number of elements: the first buffer with it, or -1 */
+    for (int i = 0, k = 0; i < f->params.count; i++) {
+        const Member *const p = member(&f->params, i);
+        first[i] = -1;
+        if (p->counted) continue;
+        arg[i] = e->args[k++];
+        if (!is_buffer(p->type)) {
+            v[i] = (View){ gen_arg(arg[i], p->type, in), NULL };
+            continue;
+        }
+        v[i] = gen_buffer(arg[i], p->type, in);
+        known[i] = known_length(arg[i], p->type);
+        if (known[i] < 0 && arg[i]->kind == E_SLICE) v[i].n = widen(v[i].n, in); /* the end of a slice can be an int32_t */
+        else if (arg[i]->kind == E_SLICE && arg[i]->b->lo > 0) put_at(in, "(void)%s;\n", v[i].n); /* a temporary, and there may be nothing to test */
+    }
+    for (int i = f->params.count - 1; i >= 0; i--)
+        if (member(&f->params, i)->length) first[member(&f->params, i)->count] = i;
+    const char *args = "";
+    for (int i = 0; i < f->params.count; i++) {
+        const Member *const p = member(&f->params, i);
+        const char *c = p->counted ? NULL : v[i].p;
+        if (p->counted) {
+            const int b = first[i];
+            c = gen_count(p->type, arg[b], v[b].n, known[b], in);
+        } else if (p->least > 0) {
+            if (known[i] < p->least) put_trap(ST_INDEX, in, "%s < %s", v[i].n, int_constant(p->least));
+        } else if (is_buffer(p->type)) {
+            const int b = first[p->count];
+            const bool same = strcmp(v[i].n, v[b].n) == 0 || (known[i] >= 0 && known[i] == known[b]);
+            if (!same) put_trap(ST_INDEX, in, "%s != %s", v[i].n, v[b].n);
+        } else if (p->type->kind == TK_STORED) {
+            c = gen_number(p->type, arg[i], c, in);
+        } else if (needs_null_test(arg[i], p->type)) {
+            put_null_test(c, in);
+        }
+        args = text("%s%s%s", args, i ? ", " : "", c);
+    }
+    const char *const call = text("(%.*s)(%s)", (int)f->name.len, f->name.s, args); /* in parentheses it is never a macro */
+    if (has_result(f)) return take(f->ret, e->type, call, in);
+    put_at(in, "%s;\n", call);
+    return NULL;
+}
+
 /* A call of an earlier function, which has the same C interface for everyone.
  * Nothing is assumed about what it does; the operands are constants, names and
  * temporaries, so it cannot change those that are already computed. The status of a host
  * function is not one of ours: whatever it is, if not 0, the caller gives OK_HOST. */
 static const char *gen_fn_call(const Expr *e, int in) {
     const Fn *f = e->callee;
-    const char *args = "", *t = NULL;
-    for (int i = 0; i < e->nargs; i++) args = text("%s%s%s", args, i ? ", " : "", gen_arg(e->args[i], parameter(e, i), in));
+    const char *args = "", *t = NULL, *arg[MAX_PARAMS];
+    if (f->external) return gen_extern_call(e, in);
+    for (int i = 0; i < e->nargs; i++) arg[i] = gen_arg(e->args[i], parameter(e, i), in);
+    for (int i = 0; i < e->nargs; i++) {
+        if (needs_null_test(e->args[i], parameter(e, i))) put_null_test(arg[i], in);
+        args = text("%s%s%s", args, i ? ", " : "", arg[i]);
+    }
     const int len = (int)f->name.len;
     if (has_result(f)) {
         t = new_temp();
@@ -5466,6 +5782,12 @@ static void gen_let(const Stmt *s, int in) {
         return;
     }
     const char *value = gen_expr(s->e, in);
+    if (is_handle(s->e->type)) {
+        if (needs_null_test(s->e, s->sym->type)) put_null_test(value, in);
+        put_at(in, "%sconst %s = %s;\n", s->e->type->c, name, value);
+        put_at(in, "(void)%s;\n", name);
+        return;
+    }
     s->sym->small = s->kind == S_LET && s->e->type == &ty_int && is_small(s->e);
     if (s->sym->small)
         put_at(in, "const int32_t %s = (int32_t)%s;\n", name, value);
@@ -5536,7 +5858,7 @@ static void gen_block(Stmt *s, int in) {
 /* ---------- C file and header ---------- */
 
 static void print_signature(const Fn *f) {
-    printf("%sfn %s%s%s", f->host ? "host " : "", f->usage, has_result(f) ? " -> " : "", f->ret->name);
+    printf("%sfn %s%s%s", f->host ? "host " : f->external ? "extern " : "", f->usage, has_result(f) ? " -> " : "", f->ret->name);
 }
 
 static void print_c_signature(const Fn *f) {
@@ -5577,7 +5899,7 @@ static const char *bare(const char *c) {
 static const char *member_type(const Member *m, bool pointer, bool plain) {
     const Type *const base = innermost(m->type);
     const char *const c = plain && is_pointer(base) ? base->c + strlen("const ") : base->c;
-    const char *t = is_pointer(base) ? text("%s%s", c, m->constant ? "const " : "") : text("%s%s", m->constant ? "const " : "", c);
+    const char *t = is_pointer(base) || is_handle(base) ? text("%s%s", c, m->constant ? "const " : "") : text("%s%s", m->constant ? "const " : "", c);
     if (pointer) t = text("%s%s", t, is_array(m->type) ? "(*)" : "*");
     for (const Type *a = m->type; is_array(a); a = a->elem) t = text("%s[%" PRId64 "]", t, a->size);
     return bare(t);
@@ -5595,7 +5917,7 @@ static void print_view(const Record *r) {
     for (int i = 0; i < r->fields.count; i++) {
         const Member *const m = member(&r->fields, i);
         const Type *const base = innermost(m->type);
-        const char *const field = field_name(r, &m->name), *const type = member_type(m, false, false), *const align = is_pointer(base) ? "void *" : bare(base->c);
+        const char *const field = field_name(r, &m->name), *const type = member_type(m, false, false), *const align = is_pointer(base) || is_handle(base) ? "void *" : bare(base->c);
         const char *is = text("OK_IS(&((struct %s *)0)->%s, %s)", name, field, member_type(m, true, false));
         if (is_pointer(base) && !base->writable) is = text("(%s || OK_IS(&((struct %s *)0)->%s, %s))", is, name, field, member_type(m, true, true));
         printf("OK_LAYOUT(%s && OK_SIZE(struct %s, %s) == sizeof(%s), \"member '%s' of struct %s has another type than in OkLang: %s%s\");\n", is, name, field, type, field, name, m->constant ? "const " : "", m->type->name);
@@ -5714,13 +6036,45 @@ static void print_externals(void) {
     puts("");
 }
 
+/* A handle: that C has a type with this name, and that two files say the same about it. */
+static void print_handle(const Record *r) {
+    const char *const name = r->type->name;
+    printf("/* %s */\n#ifndef OK_HANDLE_%s\n#define OK_HANDLE_%s %d\nOK_LAYOUT(sizeof(%s) == sizeof(void *), \"%s is not a type in C\");\n", r->usage, name, name, r->constant, r->type->c, name);
+    printf("#elif OK_HANDLE_%s != %d\n#error \"another OkLang file says of the handle %s that it is%s a pointer to const\"\n#endif\n\n", name, r->constant, name, r->constant ? " not" : "");
+}
+
+/* The type of a parameter or of the result of a C function, in C. */
+static const char *c_type(const Type *t) {
+    if (t == &ty_none) return "void";
+    return is_state(t) ? text("%s%s*", t->writable ? "" : "const ", t->c) : bare(t->c);
+}
+
+/* What the C compiler compares for each 'extern fn': the type of the function, exactly, which is that of all parameters and of the result. They are not
+ * declared here, because a second declaration can differ from the one of the header in what is no type: 'static', or options of the
+ * compiler. A function without a prototype, int f(), would fit every type, and so also one that nothing else has. The message is cut off where a string
+ * could get longer than C compilers have to take. */
+static void print_bindings(void) {
+    if (nexternal == 0) return;
+    puts("#ifndef OK_IS_FUNCTION /* the types only in C, which has _Generic */\n#ifdef __cplusplus\n#define OK_IS_FUNCTION(name, type, other) true\n#else\nstruct ok_nothing;\n"
+         "#define OK_IS_FUNCTION(name, type, other) (_Generic(&name, type: 1, default: 0) && !_Generic(&name, other: 1, default: 0))\n#endif\n#endif");
+    for (int i = 0; i < fns.count; i++) {
+        const Fn *const f = fn_at(i);
+        if (!f->external) continue;
+        const char *params = f->params.count ? "" : "void";
+        for (int k = 0; k < f->params.count; k++) params = text("%s%s%s", params, k ? ", " : "", c_type(member(&f->params, k)->type));
+        const char *const ret = c_type(f->ret);
+        printf("OK_LAYOUT(OK_IS_FUNCTION(%.*s, %s (*)(%s), %s (*)(struct ok_nothing *)), \"another type in C: extern fn %.2000s%s%s\");\n", (int)f->name.len, f->name.s, ret, params, ret, f->usage, has_result(f) ? " -> " : "", f->ret->name);
+    }
+    puts("");
+}
+
 /* The C types of the records and states. The host can include the headers of several files,
  * and -include one ahead of the emitted C, so each type is defined only once.
  * Two files can declare the same record, but not one name with other fields. */
 static void print_records(void) {
     bool open = false; /* there is a view */
     for (int i = 0; i < records.count; i++) open |= record_at(i)->open;
-    if (nstates > 0 || has_external()) puts("#ifndef OK_LAYOUT /* C and C++ have two names for it */\n#ifdef __cplusplus\n#define OK_LAYOUT static_assert\n"
+    if (nstates > 0 || nhandles > 0 || nexternal > 0 || has_external()) puts("#ifndef OK_LAYOUT /* C and C++ have two names for it */\n#ifdef __cplusplus\n#define OK_LAYOUT static_assert\n"
                           "#else\n#define OK_LAYOUT _Static_assert\n#endif\n#endif\n");
     print_externals();
     if (open)
@@ -5737,6 +6091,10 @@ static void print_records(void) {
             else print_state(r);
             continue;
         }
+        if (r->handle) {
+            print_handle(r);
+            continue;
+        }
         printf("/* record %s */\n#ifndef OK_REC_%s\n#define OK_REC_%s 0x%016" PRIx64 "u\ntypedef struct {\n", r->usage,
                name, name, r->shape);
         for (int i = 0; i < r->fields.count; i++) {
@@ -5746,6 +6104,7 @@ static void print_records(void) {
         printf("} ok_rec_%s;\n#elif OK_REC_%s != 0x%016" PRIx64 "u\n", name, name, r->shape);
         printf("#error \"another OkLang file declares record %s with other fields\"\n#endif\n\n", name);
     }
+    print_bindings();
 }
 
 /* A signature as a comment, and the C declaration. */
@@ -5760,7 +6119,7 @@ static void print_declaration(const Fn *f) {
 /* One more sentence for the comment about ok_out, if the program needs it. */
 static const char *no_result_note(bool host) {
     for (int i = 0; i < fns.count; i++)
-        if (fn_at(i)->host == host && !has_result(fn_at(i))) return "\n * One without a result has no ok_out.";
+        if (fn_at(i)->host == host && !fn_at(i)->external && !has_result(fn_at(i))) return "\n * One without a result has no ok_out.";
     return "";
 }
 
@@ -5801,7 +6160,7 @@ static void emit_header(void) {
     for (int i = 0; i < records.count; i++) h = hash(hash(h, record_at(i)->view ? "extern state " : record_at(i)->state ? "state " : ""), record_at(i)->usage);
     for (int i = 0; i < fns.count; i++) {
         const Fn *f = fn_at(i);
-        h = hash(hash(hash(h, f->host ? "host " : ""), f->usage), f->ret->name);
+        h = hash(hash(hash(h, f->host ? "host " : f->external ? "extern " : ""), f->usage), f->ret->name);
         if (has_float(&f->params) || is_float(f->ret)) h = hash(h, "float"); /* a record can have the name F32 too */
     }
     puts("/* Generated by OkLang (ok header). Do not edit. */");
@@ -5815,13 +6174,21 @@ static void emit_header(void) {
     printf("/* Each function returns 0 and stores the result in *ok_out, or returns another\n"
            " * status and leaves *ok_out untouched. ok_n_ is a length in elements.%s */\n", no_result_note(false));
     for (int i = 0; i < fns.count; i++)
-        if (!fn_at(i)->host) print_declaration(fn_at(i));
+        if (!fn_at(i)->host && !fn_at(i)->external) print_declaration(fn_at(i));
     puts("\n#ifdef __cplusplus\n}\n#endif\n#endif");
 }
 
 static bool has_borrowed(const Fn *f) { /* a Bytes, Samples, File or Host parameter */
     for (int i = 0; i < f->params.count; i++)
         if (is_borrowed(member(&f->params, i)->type)) return true;
+    return false;
+}
+
+static bool has_handle(const Fn *f, bool nullable) { /* a parameter; one that can be NULL only with 'nullable' */
+    for (int i = 0; i < f->params.count; i++) {
+        const Type *t = member(&f->params, i)->type;
+        if (is_handle(t) && (nullable || !t->nullable)) return true;
+    }
     return false;
 }
 
@@ -5886,6 +6253,10 @@ static void print_function(const Fn *f) {
         if (is_buffer(p->type) && is_byte(p->type->elem)) printf("    %sconst ok_v_%.*s = %sok_p_%.*s;\n", pointer_type(p->type), len, p->name.s, pointer_cast(p->type), len, p->name.s);
         printf("    (void)ok_%c_%.*s;\n", is_state(p->type) ? 'p' : 'v', len, p->name.s);
         if (is_buffer(p->type)) printf("    (void)ok_n_%.*s;\n", len, p->name.s);
+    }
+    for (int i = 0; i < f->params.count; i++) { /* as for every handle that comes from C */
+        const Member *p = member(&f->params, i);
+        if (is_handle(p->type) && !p->type->nullable) printf("    if (ok_v_%.*s == NULL) return %s;\n", (int)p->name.len, p->name.s, statuses[ST_HOST].name);
     }
     fwrite(body.s + f->code, 1, f->code_len, stdout);
     puts("}");
@@ -6009,7 +6380,9 @@ static void emit_file(void) {
         if (has_float(&record_at(i)->fields)) used.floats = true;
     for (int i = 0; i < fns.count; i++) {
         Fn *f = fn_at(i);
+        if (f->external) continue;
         if (has_borrowed(f)) borrowed = true;
+        if (!f->host && has_handle(f, false)) used.status[ST_HOST] = true;
         if (has_float(&f->params) || is_float(f->ret)) used.floats = true;
         f->code = body.len;
         gen_block(f->body, 1);
@@ -6061,12 +6434,16 @@ static void emit_file(void) {
                               " * data written before that stay written. ok_n_ is a length in elements."
                             : " * returns OK_OVERFLOW / OK_DIV_ZERO and leaves *ok_out untouched.", no_result_note(false));
     for (int i = 0; i < fns.count; i++) {
-        if (fn_at(i)->host) continue;
+        if (fn_at(i)->host || fn_at(i)->external) continue;
         if (i > 0) puts("");
         print_function(fn_at(i));
     }
     if (has_host())
         puts("\n/* No command-line wrapper: only native code can define the host functions. */");
+    else if (nexternal > 0)
+        puts("\n/* No command-line wrapper: only native code has the C functions that the program calls. */");
+    else if (has_handle(fn, true))
+        puts("\n/* No command-line wrapper: only native code can pass handles. */");
     else if (has_state(fn))
         puts("\n/* No command-line wrapper: only native code can pass states. */");
     else if (has_typed_buffer(fn))
