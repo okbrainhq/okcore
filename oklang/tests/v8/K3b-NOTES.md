@@ -1,8 +1,9 @@
 # K3b: buffer fields, protected lengths, `ref`, and what C owes a call
 
 The rest of item L4 of the proposal, all of L22 that needed it, and L23 as text and as tests, for `ok` and `ok-opt`. The guide describes it ("Buffer
-fields", "Names for a state in a state", "What C owes a running call"). `src/ok.c` went from 5,530 to 5,784 lines.
-The C of the four kernels of G0 is byte for byte that of `0c5997e`, from both compilers, and so are messages, C and headers of all older programs
+fields", "Names for a state in a state", "What C owes a running call"). It was built on K3a (`0c5997e`) and then put on top of K2d
+(`6205def`), see "On top of K2d". `src/ok.c` went from 5,543 to 5,797 lines.
+The C of the four kernels of G0 is byte for byte that of `6205def`, from both compilers, and so are messages, C and headers of all older programs
 but four, which have the start of a buffer field in them ("Expectations that changed").
 
 ## What was added
@@ -175,7 +176,7 @@ pointer that keep the name of its field, and a search for a type in a list where
 Some of the 76 were stopped by a warning or an error of the C compiler, not by a wrong result. Three more were planted for that, so that the C is clean: `is_null` that asks the length in use, no test at all behind
 a buffer field, and a `ref` that is a copy of the state. `buffer_fields.py` finds all three by wrong results or memory errors. Together: 85 planted, 79 found, 6 that change nothing.
 
-One fault of my own came up in a comparison of 1,196 programs of the older tables and 119 files with the compiler of `0c5997e`: a `bytes(t)` where a `mut` buffer is needed ended the compiler, because the
+One fault of my own came up in a comparison of 1,196 programs of the older tables and 119 files with the compiler of `0c5997e` (and again with that of `6205def`, with the same four differences): a `bytes(t)` where a `mut` buffer is needed ended the compiler, because the
 new hint looked for a place in it. The tables of `buffers.py` have that program.
 
 ## Expectations that changed
@@ -201,36 +202,57 @@ temporary at its place in the order, which is what "checked when read" (K3d-1) n
 
 **`PATH += e` (L18):** `put_steps` gives the place once, as text without side effects; the temporaries of a buffer field in it are those of this statement.
 
-## Gate
+## The error of GCC that the first gate found, and K2d
 
-On a clean copy of `330b0bf` (this file is the only change after it), with GCC 16.2.1 20260810 and Clang 23.1.5, each for `ok` and `ok-opt`:
+The first gate of K3b, before K2d, failed with GCC in `make fuzz`: one of 300 programs of `random_fields.py`, seed 1, with `ok` and `-O3`. Program 272 gets an empty buffer and has to stop with status 3 at a slice
+`x[1..len(x)]`; GCC went on, and read and wrote in front of the buffer. The C was right.
 
-| | GCC | Clang |
-|---|---|---|
-| `make test` | passes | passes |
-| `make test-v5 test-v6 test-v7` | pass | pass |
-| `make fuzz` | **fails** in `random_fields.py` with `ok`: one of 300 programs, only with `-O3` | passes |
-| the steps of `make fuzz` after that one, run by hand | `random_fields.py` with `ok-opt`, `buffer_fields.py`: pass | |
-| `make toolchain` | "not affected" (it only looks for the error with floats) | "AFFECTED", as before; does not fail |
+- **It is GCC PR tree-optimization/126313.** The pass `ifcombine` makes one test of two and drops the one for the empty buffer; VRP only supplies the range that it uses wrongly. So `-fno-tree-vrp`, with which I had
+  seen the right result, takes away the range and not the cause. GCC 14.1 to 16.2 have it, 10.5 to 13.4 and trunk do not, nor has Clang. It is older than K3b and K2, and needs no states.
+- **It is repaired by K2d,** in the emitted C: every `.c` has a guarded `#pragma GCC optimize ("wrapv", "wrapv-pointer")` behind its includes, for GCC 14 to 16. See [K2d-NOTES.md](K2d-NOTES.md).
+- **The proof that the failure was this error and nothing else:** the same step of `make fuzz` passes with plain GCC 16.2.1 now ("Gate"). With `CC="gcc -DOK_NO_GCC_WRAPV"`, so without the block, the same step fails again, in the
+  `-O3` build only (here the program crashes); and if only the C of program 272 in that build is compiled with the block, all 29,627 calls are right.
 
-**The failure is an error of GCC, and it is older than K3b.** It removes a test that the C has. Program 272 of seed 1 gets an empty buffer and has to stop with status 3 at a slice `x[1..len(x)]`; with
-`-O3` GCC goes on and reads and writes in front of the buffer. The sanitizers, `-O2`, the five other forms of the test and Clang agree with the model. The same in plain C, where nothing is undefined:
+## On top of K2d
 
-```c
-__attribute__((noinline)) int f(int64_t n) {   /* f(0) is 3. gcc -O2, -O3, -Os: 0 */
-    if (1 > n) return 3;
-    int64_t hi = n - 1;
-    int64_t i = 1 > hi ? hi : 1;
-    if (i < 0 || i >= n) return 3;             /* never taken; GCC drops the first test with it */
-    return 0;
-}
+The three commits of K3b were rebased onto `6205def`. The part of `src/ok.c` that is K3b's did not change (`git range-diff`), so the planted faults were not run again.
+
+- **What collided:** the line of `README.md` about these tests, and the steps of `test` and `fuzz` in the `Makefile`. Both sides are kept; K3b's tests run before `gcc_bounds.py` and `shapes.py`.
+- **Builds of the new tests:** none has flags of its own. `buffer_fields.py` takes `BUILDS` from `records/run.py`, and `random_fields.py` takes `VARIANTS` from `random_buffers.py`, by way of `random_states.py`. So with sanitizers they
+  have `-O1 -DOK_NO_GCC_WRAPV` since the rebase and still report a signed overflow (`gcc_bounds.py` tests these flags), and `-O2` and `-O3` build the C with the block, as it is emitted. No line of them had to change.
+- **Comparisons with an older compiler:** none of the new tests has one. `compare.py` and `tests/records/run.py` go through `wrapv.without_block`.
+- **The table of vectorized loops** above is the same with the block.
+
+**The test that K2d could not have** is `fields` in `gcc_bounds.py` (`make test`). A buffer field, `s.b` or `s.t[i].w[k]`, goes to a function of the wrong shape:
+
+```ok
+fn callee0(x: mut U8[]) { sink(x[1..len(x)]); x[clamp(1, 0, len(x) - 1)] = 9; }
+fn callee1(x: mut U8[]) { sink(x[0..1]); x[clamp(1, 0, len(x) - 1)] = 9; }
 ```
 
-- `-O1`, `-fwrapv` and `-fno-tree-vrp` give the right result; `-O1 -ftree-vrp` the wrong one. With `-fno-tree-vrp` for this one file, or for all of them (`CC="gcc -fno-tree-vrp"`), the failing step passes.
-- States are not needed. With the compiler of K2 (`c2b8628`) and with `0c5997e`, `fn first(x: mut U8[]) { none(x[1..len(x)]); x[clamp(1, 0, len(x) - 1)] = 9; }` (`none` does nothing with it) writes in front of
-  an empty `x` with GCC `-O2`. Seen with two tests that return the same status and an index from `clamp(…, 0, len(x) - 1)`. The older random programs did not meet it.
-- The four kernels of G0 have no `clamp`. What else in BreadMix is hit, in its C too, is not known.
-- **Not decided here:** a flag for GCC (`-fno-tree-vrp` or `-fwrapv`, with new timings), another GCC, or other C from `ok`. Nothing was changed to get around it: not the emitter, not a flag of a test, not
-  `toolchain.py`, which does not know this error yet.
+The stored length is 0 or -1 with a pointer that is not `NULL`, then 1, 2 and 3, and also 0 and 2 with `NULL`. Status and all memory are compared with the model. Both emitters, builtin and portable helpers, all modes of `gcc_bounds.py`.
 
-A first run of the gate had stopped in `make fuzz` with both compilers because the disk quota of `/tmp` was used up. That hid the failure above.
+| GCC 16.2.1, length 0 and -1 | Result |
+|---|---|
+| as emitted, with the flags alone, and with both | status 3, no byte changed, in every build |
+| `-DOK_NO_GCC_WRAPV`, `-O0`, `-O1`, sanitizers (plain C is right) | the same (without the calls with `NULL`) |
+| `-DOK_NO_GCC_WRAPV`, `-O2`, `-O3`, `-Os` (plain C is wrong) | wrong in all 12 builds: status 0, and a byte in front of the buffer is written |
+
+- **Two functions and not one,** because of one build: `callee0`, the one that was asked for, is wrong in 11 of the 12. With `-Os`, `ok-opt` and the builtin helpers GCC happens to build it correctly, and `callee1` wrongly. The test wants
+  that at least one is wrong exactly where plain C is, and `callee0` always with `-O2` and `-O3`.
+- **The function has to stay a function.** If GCC inlines it, it knows from `ok_extent` more about the length, and only 4 of the 12 builds are wrong. So these builds have a declaration with `noinline` in front of the C (`-include`); the C itself is
+  as emitted. The same calls also run without it. In a real program a function that is large or called often is not inlined either.
+- With Clang 23.1.5 plain C is right, and nothing is wrong in any build.
+
+## Gate
+
+On `9588b26`, each target alone in its own clean copy of that commit, with plain GCC 16.2.1 20260810 and Clang 23.1.5, for `ok` and `ok-opt`. The numbers are exit statuses. After it only this file changed.
+
+| Target | GCC 16.2.1 | Clang 23.1.5 |
+|---|---|---|
+| `make test` | 0 | 0 |
+| `make test-v5`, `test-v6`, `test-v7` | 0, 0, 0 | 0, 0, 0 |
+| `make fuzz` | 0, with `random_fields.py --programs 300 --cases 100 --seed 1` for both emitters | 0 |
+| `make toolchain` | 0: AFFECTED (GCC PR 126313), protected | 0: AFFECTED by the error with floats, as before; not by the other one |
+
+The four kernels of G0 give the C, headers and messages of `6205def` byte for byte, from `ok` and `ok-opt`.
