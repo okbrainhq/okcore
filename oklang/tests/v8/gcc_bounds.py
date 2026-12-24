@@ -14,6 +14,8 @@ portable helpers, with -O0, -O1, -O2, -O3, -Os and sanitizers, in four ways:
                         So this test shows on each machine whether it can see the error.
 
 Also
+  - the same with buffer fields: a function of the wrong shape gets a field whose length in use is 0, because the length that is stored is 0 or
+    -1 or the pointer is NULL. Without the block it is wrong exactly in the builds in which plain C is wrong,
   - the block is in all C exactly once and right behind the includes, it is in no header, and all else is byte for byte what a compiler gives
     that does not write it, for every .ok file here,
   - toolchain.py fails with that compiler if plain C is wrong, and only then,
@@ -73,6 +75,15 @@ VOID = {  # of the chat that found it: (x) or (x, i), without a result
     "first": "sink(x[1..len(x)]); x[clamp(1, 0, len(x) - 1)] = 9;", "pick": "sink(x[1..len(x)]); x[clamp(i, 0, len(x) - 1)] = 9;", "bare": "x[0] = 8; x[clamp(i, 0, len(x) - 1)] = 9;"}
 FUNCTIONS = [("", body) for body in WRONG + NEIGHBOURS + OTHERS] + list(VOID.items())
 CHUNK = 100  # functions in a file
+
+# Functions that get a buffer field. Without the block GCC 16.2.1 builds the first one wrongly with -O2, -O3 and -Os, but for -Os with the C
+# of ok-opt and the builtin helpers. There, too, it builds the second one wrongly.
+CALLEES = ["sink(x[1..len(x)]); x[clamp(1, 0, len(x) - 1)] = 9;", "sink(x[0..1]); x[clamp(1, 0, len(x) - 1)] = 9;"]
+FIELDS = """state T { w: mut U8[2][] len m, m: I16 }
+state S { b: mut U8[] len n, n: I32, t: T[2] }
+fn sink(q: U8[]) { }
+""" + "".join(f"fn callee{c}(x: mut U8[]) {{ {body} }}\nfn field{c}(s: S) {{ callee{c}(s.b); }}\nfn nested{c}(s: S, i: Int, k: Int) {{ callee{c}(s.t[i].w[k]); }}\n" for c, body in enumerate(CALLEES))
+FIELDS_LENGTHS = [(0, 0), (0, -1), (0, 1), (0, 2), (0, 3), (1, 0), (1, 2)]  # whether the pointer is NULL, and the length that is stored
 
 
 # ---------------------------------------------------------------- the model: the same text as Python
@@ -187,6 +198,32 @@ int main(int argc, char **argv) {
 }
 """
 
+# Prints for each call: function, path, NULL, the length that is stored, the status, and all memory around the buffer.
+FIELDS_DRIVER = r"""#include "fields.h"
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) { /* with an argument also with NULL, to which wrong C writes */
+    (void)argv;
+    static const int calls[][2] = { @CALLS@ };
+    for (int f = 0; f < @COUNT@; f++) for (int path = 0; path < 2; path++) for (size_t c = 0; c < sizeof calls / sizeof *calls; c++) {
+        uint8_t x[48];
+        ok_st_S s;
+        if (calls[c][0] && argc < 2) continue;
+        memset(x, 0x55, sizeof x);
+        memset(&s, 0, sizeof s);
+        uint8_t *const p = calls[c][0] ? NULL : x + 24;
+        if (path) { s.f_t[1].f_w[1] = p; s.f_t[1].f_m = (int16_t)calls[c][1]; }
+        else { s.f_b = p; s.f_n = calls[c][1]; }
+        int status = -1;
+        switch (2 * f + path) { @SWITCH@ }
+        printf("%d %d %d %d %d ", f, path, calls[c][0], calls[c][1], status);
+        for (size_t k = 0; k < sizeof x; k++) printf("%02x", x[k]);
+        puts("");
+    }
+    return 0;
+}
+"""
+
 
 def compiled(cc, *argv):
     r = subprocess.run([*cc, *map(str, argv)], capture_output=True, text=True)
@@ -292,6 +329,67 @@ class Tests:
             print(f"  {ok}: with neither the block nor the flags wrong: " + "; ".join(f"{mode}{' portable' if portable else ''} {a} of the 99, {b} of all" for (o, portable, mode), (a, b) in count.items() if o == ok and mode in ("-O2", "-O3", "-Os")))
         print(f"  with {', '.join(name for name in self.lanes if name != 'neither')}: none wrong" if not base.failures else "  FAILED")
 
+    def fields(self):
+        """A buffer field with a length in use of 0, passed to a function of the wrong shape. The error needs a function that is compiled for itself:
+        once it is inlined, GCC knows more about the length. So there are builds that keep it one, by a declaration in front of the C."""
+        before = base.failures
+        (self.tmp / "fields.ok").write_text(FIELDS)
+        (self.tmp / "keep.h").write_text("#include <stdint.h>\n" + "".join(f"__attribute__((noinline)) int ok_fn_callee{c}(uint8_t *, int64_t);\n" for c in range(len(CALLEES))))
+        for ok in EMITTERS:
+            for command, name in ("emit", f"{ok}-fields.c"), ("header", "fields.h"):
+                status, text, message = self.emit(ok, self.tmp / "fields.ok", command)
+                if status != 0:
+                    sys.exit(f"gcc_bounds: {message}")
+                (self.tmp / name).write_text(text)
+        switch = " ".join(f"case {2 * c}: status = ok_fn_field{c}(&s); break; case {2 * c + 1}: status = ok_fn_nested{c}(&s, 1, 1); break;" for c in range(len(CALLEES)))
+        (self.tmp / "fields-driver.c").write_text(FIELDS_DRIVER.replace("@CALLS@", ", ".join(f"{{{null}, {n}}}" for null, n in FIELDS_LENGTHS)).replace("@COUNT@", str(len(CALLEES))).replace("@SWITCH@", switch))
+        want = []
+        for (c, body), path, (null, n) in itertools.product(enumerate(CALLEES), range(2), FIELDS_LENGTHS):
+            memory, x, status = bytearray(b"\x55" * 48), Buffer([0x55] * (0 if null else max(n, 0))), 0
+            try:
+                python(body)(x, None, None, None)
+            except Trap as trap:
+                status = trap.args[0]
+            memory[24:24 + len(x.values)] = bytes(x.values)
+            want.append((c, path, null, n, status, memory.hex()))
+        check({w[3] for w in want if w[4] == 3 and not w[2]} == {0, -1} and all(w[4] == 0 for w in want if w[3] > 0 and not w[2]), "the model of the buffer fields")
+
+        def one(job):
+            ok, helpers, mode, lane, keep = job
+            at = self.tmp / "-".join(["fields", ok, str(len(helpers)), mode, lane, str(keep)]).replace(" ", "_")
+            compiled(CC, *C_FLAGS, *MODES[mode], *helpers, *self.lanes[lane], *(["-include", self.tmp / "keep.h"] if keep else []), "-I", self.tmp, "-DOK_NO_MAIN", "-o", at, self.tmp / "fields-driver.c", self.tmp / f"{ok}-fields.c")
+            expected = [w for w in want if not w[2] or lane != "neither"]
+            r = run(at, *["null"] * (lane != "neither"))
+            got = [(*map(int, line.split()[:5]), line.split()[5]) for line in r.stdout.splitlines()]
+            check(r.returncode == 0 and not r.stderr and len(got) == len(expected), f"buffer fields, {job}: {r.returncode}\n{r.stderr[:2000]}")
+            return job, [(w, g) for w, g in zip(expected, got) if w != g]
+
+        jobs, seen, inlined = list(itertools.product(EMITTERS, HELPERS, MODES, self.lanes, (True, False))), collections.defaultdict(set), 0
+        for (ok, helpers, mode, lane, keep), wrong in self.pool.map(one, jobs):
+            about = f"a buffer field, {ok}{' ' + helpers[0] if helpers else ''} {mode}, {lane}, {'the function is kept' if keep else 'the function can be inlined'}"
+            tell = "\n  ".join(f"{CALLEES[w[0]]}  {'nested' if w[1] else 'direct'}, {'NULL, ' if w[2] else ''}length {w[3]}: status {g[4]} and not {w[4]}, memory {g[5]}" for w, g in wrong[:4])
+            if lane != "neither":
+                check(not wrong, f"{about}: {len(wrong)} calls are wrong\n  {tell}")
+                continue
+            check(all(w[4] == 3 and g[4] != 3 for w, g in wrong), f"{about}: wrong in another way\n  {tell}")
+            functions = {w[0] for w, _ in wrong}
+            if not keep:
+                check(self.plain_wrong[mode] or not wrong, f"{about}: plain C is right, and {len(wrong)} calls are wrong\n  {tell}")
+                inlined += bool(wrong)
+                continue
+            # Exactly where plain C is wrong; and then for the stored length 0 and for -1, by both paths, with a write to memory.
+            check(bool(functions) == self.plain_wrong[mode], f"{about}: plain C is {'wrong' if self.plain_wrong[mode] else 'right'}, and wrong here are {sorted(functions)}\n  {tell}")
+            if mode in ("-O2", "-O3") and self.plain_wrong[mode]:
+                check(0 in functions, f"{about}: plain C is wrong, and {CALLEES[0]} is not")
+            for c in functions:
+                check({(w[1], w[3]) for w, g in wrong if w[0] == c and g[5] != w[5]} == set(itertools.product(range(2), (0, -1))), f"{about}: not each empty field is written to\n  {tell}")
+                seen[c].add(f"{ok}{' portable' if helpers else ''} {mode}")
+        if base.failures == before:
+            print(f"buffer fields, empty ones and others: {len(want)} calls in each of {len(jobs)} builds; as emitted none wrong. With neither the block nor the flags")
+            for c, body in enumerate(CALLEES):
+                print(f"  {body}  wrong in {len(seen[c])} builds{': ' * bool(seen[c])}{', '.join(sorted(seen[c]))}")
+            print(f"  and in {inlined} of the builds where it can be inlined")
+
     def text(self):
         """The block is all that is new in the C."""
         before = base.failures
@@ -360,7 +458,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ok-test-") as folder:
         tests = Tests(pathlib.Path(folder))
         tests.plain()
-        for step in tests.functions, tests.text, tests.planted_fault, tests.overflow:
+        for step in tests.functions, tests.fields, tests.text, tests.planted_fault, tests.overflow:
             step()
     print(f"{base.failures} failed" if base.failures else "ok")
     return base.failures != 0
