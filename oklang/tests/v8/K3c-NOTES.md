@@ -274,3 +274,18 @@ The function of the header is called from C that includes the emitted file, sinc
 With the compiler that leaves out the second block in the place of the real one, `headers` fails, with the memory of the emitted function changed in front of the buffer. The 120 faults of the stages before were not planted again: the part of `ok.c` that they are in is the same.
 
 **Expectations that changed in stage two:** `gcc_bounds.py` wants the block twice in the C of a program with `include`, and `ok.c` to write it at two places. Older tests want nothing else than before.
+
+## Gate, stage two
+
+On `3d758c8`, each target on its own in a clean copy of that commit, with plain GCC 16.2.1 and Clang 23.1.5, for `ok` and `ok-opt`. The numbers are exit statuses. After it only this file changed.
+
+| Target | GCC 16.2.1 | Clang 23.1.5 |
+|---|---|---|
+| `make test` | 0 | 0 |
+| `make test-v5`, `test-v6`, `test-v7` | 0, 0, 0 | 0, 0, 0 |
+| `make fuzz` | 0 | 0 |
+| `make toolchain` | 0: AFFECTED (GCC PR 126313), protected | 0: AFFECTED by the error with floats, as before; not by the other one |
+
+The first `make test` with each compiler was stopped by hand before its end, by mistake and without a failure until then. Those in the table are new, whole runs.
+
+**Against `f1d99a8`:** `emit`, `header`, `check`, `emit-v1` and `check-v1` of `ok` and `ok-opt` give the same bytes, messages and status for the four kernels of G0 (`oklang-port`) and for all 120 `.ok` files in `oklang/` that have no `include`.
