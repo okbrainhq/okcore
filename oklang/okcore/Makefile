@@ -15,6 +15,11 @@ OKCORE_SDK ?= ../../build/sdk
 BUILD_DIR  ?= ../build/okcore
 PLATFORM    = ../platform
 
+# GCC 14 to 16 can drop a bounds test (GCC PR 126313, see "GCC 14 to 16" in ../GUIDE.md). The emitted C has a block against
+# that. The C around it has none, so GCC gets both options for all C here, whatever CFLAGS says.
+GCC_WRAPV := $(shell $(CC) -dM -E -x c /dev/null 2>/dev/null | awk '/define __(clang__|INTEL_COMPILER) / { other = 1 } /define __GNUC__ / { v = $$3 } END { if (!other && v >= 14) print "-fwrapv -fwrapv-pointer" }')
+override CFLAGS += $(GCC_WRAPV)
+
 OK_INC      = $(OKCORE_SDK)/include
 OK_LIB      = $(OKCORE_SDK)/lib/libokcore.a
 COMMON_CFL  = $(CFLAGS) -D_POSIX_C_SOURCE=200809L -pthread -I. -I$(PLATFORM) -I$(BUILD_DIR) -I$(OK_INC)

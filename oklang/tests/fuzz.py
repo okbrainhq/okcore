@@ -533,6 +533,10 @@ def instrument(c):
     return "extern long fuzz_loops, fuzz_fast;\n" + c
 
 
+# GCC reports a signed overflow only without the block in the C against an error of GCC (v8/wrapv.py), which -O1 does not have.
+SANITIZE = "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -DOK_NO_GCC_WRAPV"
+
+
 def main():
     p = argparse.ArgumentParser(description="differential fuzzer for the emitted C")
     p.add_argument("--programs", type=int, default=60)
@@ -583,7 +587,7 @@ def main():
     strict = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-DOK_NO_MAIN", "-Wno-unknown-warning-option",
               "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-array-bounds", "-Wno-stringop-overflow",
               "-Wno-stringop-overread", "-Wno-maybe-uninitialized"]
-    for tag, flags in (("san", "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"), ("o3", "-O3")):
+    for tag, flags in (("san", SANITIZE), ("o3", "-O3")):
         def build(source):
             run = subprocess.run([a.cc, *strict, *flags.split(), "-c", source, "-o", f"{source}.{tag}.o"],
                                  capture_output=True, text=True)

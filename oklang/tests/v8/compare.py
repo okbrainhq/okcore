@@ -17,6 +17,9 @@ NEW below says what that is, by the message of v0.7 and what the program has at 
 Such a program can be valid now, or have another error; all builds and commands must agree
 on that. Programs that v0.7 accepts have no exception, nor have check-v1 and emit-v1.
 
+v0.7 did not write the block against an error of GCC (wrapv.py). It must be in the C exactly once, right behind the
+includes, and nowhere else. These bytes, and no others, are taken out of the C before it is compared.
+
 Needs a C compiler ($CC, else cc) whose -fsanitize=address,undefined works. Nothing
 is skipped: what is missing fails.
 
@@ -55,6 +58,7 @@ buffers = load("buffer_fuzz", TESTS / "fuzz.py")
 base, records_fuzz, host_programs = v7.base, v7.fuzz, v7.programs
 import legacy
 import old
+import wrapv
 from malformed import changed
 
 COMMANDS = "check", "header", "emit", "check-v1", "emit-v1"
@@ -65,6 +69,16 @@ ENV = dict(os.environ, LC_ALL="C", ASAN_OPTIONS="detect_leaks=0")  # it never fr
 def output(ok, command, path):
     r = subprocess.run([str(ok), command, str(path)], capture_output=True, timeout=300, env=ENV)
     return r.returncode, r.stdout, r.stderr
+
+
+def output_now(ok, command, path):
+    """The same for a compiler of today, without the block against an error of GCC. A wrong block is no answer to anything."""
+    status, out, err = output(ok, command, path)
+    if status == 0 and command in ("emit", "emit-v1"):
+        out, wrong = wrapv.without_block(out)
+    else:
+        wrong = "a part of the block of GCC PR 126313 outside of C" if any(mark.encode() in out for mark in wrapv.MARKS) else None
+    return (None, b"", wrong.encode()) if wrong else (status, out, err)
 
 
 # ---------------------------------------------------------------- what v0.7 refuses, and a later version need not
@@ -195,7 +209,7 @@ def compare(tmp, path):
             valid |= command == "emit" and want[0] == 0
             new = is_new(command, want)
             for ok in ROOT / binary, tmp / emitter:
-                got = output(ok, command, path)
+                got = output_now(ok, command, path)
                 if new and is_answer(got):
                     answers.append((command, emitter, got))
                 elif not is_same(want, got):
@@ -240,7 +254,7 @@ class Recorded(v7.Tests):
         name = next(n for n in EMITTERS if self.ok == self.tmp / n)
         want = output(self.tmp / f"v7-{name}", command, path)
         for ok in self.ok, ROOT / EMITTERS[name]:
-            got = output(ok, command, path)
+            got = output_now(ok, command, path)
             base.check(is_same(want, got) or is_new(command, want) and is_answer(got),
                        f"{ok} {command} {path}: differs from v0.7\n  v0.7: {want[0]} {want[2][:300]!r}\n  now:  {got[0]} {got[2][:300]!r}")
         files = [path] if path.parent == self.tmp else sorted(path.parent.glob("*.ok"))

@@ -8,7 +8,8 @@ builtin functions of the C compiler.
 
   --old OK_C      also compare the C of the default build with that of an older ok.c,
                   and use the older one as the reference for the optimized build;
-                  ../v8/old.py makes the sources of v0.5 and v0.6
+                  ../v8/old.py makes the sources of v0.5 and v0.6. The block against an
+                  error of GCC (../v8/wrapv.py) is taken out of the new C first
   --rounds N      number of random programs (fuzz.py) that run; 40 if omitted
   --seed N        seed of the first one
 """
@@ -28,10 +29,14 @@ import differ
 import fuzz
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.append(str(HERE.parent / "v8"))
+import wrapv
+
 ROOT = HERE.parent.parent  # oklang/
 CC = shlex.split(os.environ.get("CC", "cc"))
 C_FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Werror"]
-SANITIZE = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+# Below the block against an error of GCC 14 to 16 (../v8/wrapv.py) GCC reports no signed overflow, and with -O1 there is no such error.
+SANITIZE = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", wrapv.OFF]
 MODES = [SANITIZE, ["-O2"], ["-O3"]]
 PORTABLE = ["-DOK_NO_BUILTINS"]
 # Builds of ok.c: its flags, and what the C that it emits is compiled with.
@@ -199,6 +204,14 @@ class Tests:
     def compiler(self, command, path):
         return run(self.ok, command, path, leaks=False)  # it never frees memory
 
+    def as_before(self, command, path):
+        """The status and both texts, for a comparison with an older compiler: the C without the block against an error of GCC. No
+        other byte is taken out, and the block must be there exactly once and in its place."""
+        r = self.compiler(command, path)
+        text, wrong = wrapv.without_block(r.stdout) if command.startswith("emit") and r.returncode == 0 else (r.stdout, None)
+        check(not wrong, f"{command}: {wrong}: {path}")
+        return r.returncode, text, r.stderr
+
     def generate(self, path):
         """Writes the C and the header of a program; returns the path of the C."""
         for command, suffix in ("emit", ".gen.c"), ("header", ".h"):
@@ -291,8 +304,8 @@ class Tests:
         check("int main(" not in (self.tmp / "records.gen.c").read_text(), "main of records.ok")
 
     def v5(self):
-        r = self.compiler("emit", HERE / "v5.ok")
-        check(hashlib.sha256(r.stdout.encode()).hexdigest() == V5_SHA256, "v5.ok: other C than v0.5 gave")
+        _, text, _ = self.as_before("emit", HERE / "v5.ok")
+        check(hashlib.sha256(text.encode()).hexdigest() == V5_SHA256, "v5.ok: other C than v0.5 gave")
         self.generate(HERE / "v5.ok")
         self.compile_module("v5", ["-O2"], "-D_GNU_SOURCE")
         if not self.options.old:
@@ -306,8 +319,8 @@ class Tests:
             programs.append(path)
         for path in programs:
             for command in ("check", "emit", "check-v1", "emit-v1") + ("header",) * records:
-                a, b = run(old, command, path), self.compiler(command, path)
-                check((a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), f"{command} differs from --old: {path}")
+                a = run(old, command, path)
+                check((a.returncode, a.stdout, a.stderr) == self.as_before(command, path), f"{command} differs from --old: {path}")
         print(f"compared {len(programs)} programs with {self.options.old}")
 
     def optimized(self):

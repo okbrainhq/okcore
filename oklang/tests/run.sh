@@ -33,13 +33,16 @@ bad() {
     printf 'FAIL: %s\n' "$*" >&2
 }
 
-# Undefined behaviour in emitted arithmetic must show up as a failure.
+# Undefined behaviour in emitted arithmetic must show up as a failure. The C has a block against an error of GCC 14 to 16
+# (v8/wrapv.py), below which GCC's UBSan reports no signed overflow. So $REPORT, which is for -O0 and -O1 only, switches
+# it off: the error needs -O2.
 SAN="-fsanitize=undefined -fno-sanitize-recover=all"
 printf 'int main(void) { return 0; }\n' > "$T/san.c"
 if ! { $CC -std=c11 $SAN "$T/san.c" -o "$T/san" && "$T/san"; } 2> /dev/null; then
     SAN=
     echo "note: no UBSan with $CC; arithmetic tests run without it"
 fi
+REPORT="$SAN -DOK_NO_GCC_WRAPV"
 
 # by_mode V1 DEFAULT: the text that this mode expects
 by_mode() { if [ -n "$V" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
@@ -234,7 +237,7 @@ fn calc(op: Text, a: Int, b: Int) -> Int {
 }
 EOF
 # shellcheck disable=SC2086
-build calc $SAN
+build calc $REPORT
 
 # calc STATUS RESULT OP A B
 calc() { run "$1" "$2" calc "$3" "$4" "$5"; }
@@ -330,7 +333,7 @@ fn literals(which: Text) -> Int {
 }
 EOF
 # shellcheck disable=SC2086
-build literals $SAN
+build literals $REPORT
 run 0 $MIN literals min
 run 0 $MAX literals max
 run 0 $MIN literals spaced
@@ -374,7 +377,7 @@ fn logic(n: Int, a: Int, b: Int, p: Bool, q: Bool) -> Bool {
 }
 EOF
 # shellcheck disable=SC2086
-build logic $SAN
+build logic $REPORT
 run 0 false logic 0 9 0 false false
 run 0 true logic 0 9 3 false false
 run 0 false logic 0 9 4 false false
@@ -1031,7 +1034,7 @@ fn cond(n: Int, a: Int, b: Int, p: Bool, q: Bool) -> Int {
 EOF
     accept cond 'fn cond(n: Int, a: Int, b: Int, p: Bool, q: Bool) -> Int'
     # shellcheck disable=SC2086
-    build cond $SAN
+    build cond $REPORT
     run 0 $MAX cond 0 $MAX 1 false false
     run 3 "" cond 0 $MAX 1 true false
     said "Int overflow"
@@ -1248,7 +1251,7 @@ fn loops(op: Int, a: Int, b: Int) -> Int {
 EOF
     accept loops 'fn loops(op: Int, a: Int, b: Int) -> Int'
     # shellcheck disable=SC2086
-    build loops $SAN
+    build loops $REPORT
     run 0 10 loops 0 0 5
     run 0 -3 loops 0 -3 3
     run 0 0 loops 0 5 5
@@ -1446,7 +1449,7 @@ fn steps(op: Int, a: Int, b: Int, s: Int) -> Int {
 EOF
     accept steps 'fn steps(op: Int, a: Int, b: Int, s: Int) -> Int'
     # shellcheck disable=SC2086
-    build steps $SAN
+    build steps $REPORT
     run 0 369 steps 0 0 10 3
     run 0 36 steps 0 0 9 3 # the end is not included
     run 0 0 steps 0 0 1 3
@@ -1509,7 +1512,7 @@ fn limits(op: Int, x: Int, y: Int, z: Int) -> Int {
 EOF
     accept limits 'fn limits(op: Int, x: Int, y: Int, z: Int) -> Int'
     # shellcheck disable=SC2086
-    build limits $SAN
+    build limits $REPORT
     run 0 5 limits 0 2 3 -7
     run 0 $MAX limits 0 $MAX 0 -7
     run 0 -7 limits 0 $MAX 1 -7
@@ -1600,7 +1603,7 @@ fn ranges(op: Int, a: Int) -> Int {
 }
 EOF
     # shellcheck disable=SC2086
-    build ranges $SAN
+    build ranges $REPORT
     run 0 2147450880 ranges 0 65535
     run 0 -2147450880 ranges 0 -65535
     run 0 4294901760 ranges 1 65535
@@ -1896,7 +1899,7 @@ EOF
     accept returnsync 'fn returnsync(File: File, Bytes: Bytes) -> Int'
 
     # The host runs plain, optimized as the benchmark does, and with sanitizers.
-    ASAN="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
+    ASAN="-g -fsanitize=address,undefined -fno-sanitize-recover=all -DOK_NO_GCC_WRAPV" # with -O1; see $REPORT
     parts=
     for name in elem order io sort gain shift kinds; do parts="$parts $T/$name.c"; done
     hosted=0
@@ -2113,41 +2116,43 @@ fn calls(op: Int, a: Int, b: Int, s: Text, p: Bool) -> Int {
 }
 EOF
     accept calls 'fn calls(op: Int, a: Int, b: Int, s: Text, p: Bool) -> Int'
-    # shellcheck disable=SC2086
-    build calls -O2 $SAN
-    run 0 -9 calls 0 10 8 x true
-    run 0 1 calls 1 8 0 x true
-    run 0 2 calls 1 7 0 x true
-    run 0 48 calls 2 3 1 x true
-    run 0 12 calls 2 3 2 x true
-    run 3 "" calls 2 3 0 x true
-    said "loop step is not positive"
-    run 3 "" calls 2 $MAX 1 x true
-    said "Int overflow"
-    run 0 1 calls 3 1 0 x true
-    run 0 0 calls 3 $MAX 0 x false
-    run 3 "" calls 3 $MAX 0 x true
-    run 0 1 calls 4 $MAX 0 x true
-    run 3 "" calls 4 $MAX 0 x false
-    run 0 4611686018427387903 calls 5 $MAX 0 x false
-    run 3 "" calls 5 $MAX 0 x true
-    run 3 "" calls 6 0 1 x true
-    said "division by zero"
-    run 3 "" calls 6 1 1 x true
-    said "Int overflow"
-    run 0 4611686018427387953 calls 6 1 0 x true
-    run 3 "" calls 7 $MAX 1 x true
-    said "Int overflow"
-    run 3 "" calls 7 1 1 x true
-    said "division by zero"
-    run 0 10 calls 8 11 1 x true
-    run 3 "" calls 8 11 12 x true
-    said "clamp with lo above hi"
-    run 3 "" calls 9 $MAX 0 x true
-    run 0 9 calls 10 4 14 x true
-    run 0 -4 calls 11 100 2 x true
-    run 0 -1784 calls 11 2 $MAX x true
-    run 0 4611686018427387904 calls 12 $MIN 0 x true
+    for flags in "-O2 $SAN" "-O1 $REPORT"; do
+        # shellcheck disable=SC2086
+        build calls $flags
+        run 0 -9 calls 0 10 8 x true
+        run 0 1 calls 1 8 0 x true
+        run 0 2 calls 1 7 0 x true
+        run 0 48 calls 2 3 1 x true
+        run 0 12 calls 2 3 2 x true
+        run 3 "" calls 2 3 0 x true
+        said "loop step is not positive"
+        run 3 "" calls 2 $MAX 1 x true
+        said "Int overflow"
+        run 0 1 calls 3 1 0 x true
+        run 0 0 calls 3 $MAX 0 x false
+        run 3 "" calls 3 $MAX 0 x true
+        run 0 1 calls 4 $MAX 0 x true
+        run 3 "" calls 4 $MAX 0 x false
+        run 0 4611686018427387903 calls 5 $MAX 0 x false
+        run 3 "" calls 5 $MAX 0 x true
+        run 3 "" calls 6 0 1 x true
+        said "division by zero"
+        run 3 "" calls 6 1 1 x true
+        said "Int overflow"
+        run 0 4611686018427387953 calls 6 1 0 x true
+        run 3 "" calls 7 $MAX 1 x true
+        said "Int overflow"
+        run 3 "" calls 7 1 1 x true
+        said "division by zero"
+        run 0 10 calls 8 11 1 x true
+        run 3 "" calls 8 11 12 x true
+        said "clamp with lo above hi"
+        run 3 "" calls 9 $MAX 0 x true
+        run 0 9 calls 10 4 14 x true
+        run 0 -4 calls 11 100 2 x true
+        run 0 -1784 calls 11 2 $MAX x true
+        run 0 4611686018427387904 calls 12 $MIN 0 x true
+    done
 
     # The command line is that of the last function, whatever comes before it.
     src lasttext << 'EOF'
