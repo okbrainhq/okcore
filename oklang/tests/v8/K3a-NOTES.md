@@ -172,3 +172,8 @@ Protected lengths: a mark on the `Member`, asked in `check_assign`, `check_clear
 **Units (K4a):** the structs are guarded and can be in several files; `ok_clear_S` is `static` and only in the C that uses it. `MAX_RECORDS` and `MAX_ALL_RECORDS` count both kinds, as L12 has it. The guard of a header has a hash of all states.
 
 **`PATH += e` (L18):** `gen_path_assign` has the parts: `put_steps`, then `load`, the value, `put_narrow`, the store.
+
+## Gate
+
+`make test test-v5 test-v6 test-v7 fuzz` with GCC 16.2.1 and with Clang 23.1.5, each for `ok` and `ok-opt`: all pass. Another 1,920 random programs with states (four more seeds, both emitters, both C compilers): no difference, no warning.
+682 programs of the older tables, valid and not: output, messages and status of `check`, `emit` and `header` are those of `9601f06`, for both emitters.
