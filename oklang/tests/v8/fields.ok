@@ -1,0 +1,59 @@
+// Buffer fields, and what C owes a running call. fields.c calls these functions, and its host function does what it may and what it must not.
+state Config { frames: U32, rate: U32 }
+state Store { cfg: Config, mem: mut F32[] len size, size: I64, view: F32[] len cfg.frames }
+state Item { data: mut F32[] len n, n: I32 }
+state List { items: mut Item[] len count, count: I32, spare: Item }
+
+host fn fd_c(ctx: Host, what: Int, s: mut Store) -> Int;
+host fn fd_c_list(ctx: Host, what: Int, l: mut List) -> Int;
+
+// It has a view of some memory, and also the state that the memory belongs to.
+fn fd_work(ctx: Host, d: mut F32[], s: mut Store, what: Int) -> Int {
+    d[0] = 1.0;
+    let r = fd_c(ctx, what, s);
+    d[len(d) - 1] = 2.0;
+    return r * 1000 + len(d);
+}
+
+// The first counterexample of L23: a and b can be the same store. Legal, and up to fd_c not to move the memory.
+fn fd_outer(ctx: Host, a: mut Store, b: mut Store, n: Int, what: Int) -> Int {
+    return fd_work(ctx, a.mem[0..n], b, what);
+}
+
+fn fd_fill(ctx: Host, d: mut F32[], l: mut List, what: Int) -> Int {
+    let r = fd_c_list(ctx, what, l);
+    fill(d, 3.0);
+    return r;
+}
+
+// The second one: two indexes that are equal when it runs, or two items that share memory.
+fn fd_items(ctx: Host, a: mut List, b: mut List, i: Int, what: Int) -> Int {
+    return fd_fill(ctx, a.items[i].data, b, what);
+}
+
+// No view is kept over the call: the field is read again after it.
+fn fd_again(ctx: Host, s: mut Store, i: Int, what: Int) -> Int {
+    s.mem[i] = 4.0;
+    let r = fd_c(ctx, what, s);
+    if is_null(s.mem) { return -1; }
+    if len(s.mem) == 0 { return -2; }
+    s.mem[i] = s.mem[i] + 1.0;
+    return r * 1000 + len(s.mem);
+}
+
+// What C writes to elements and fields is seen in the order of the program, also through a name for it.
+fn fd_order(ctx: Host, s: mut Store) -> Int {
+    ref c = s.cfg;
+    let rate = c.rate; let first = s.mem[1];
+    s.mem[1] = 10.0;
+    let r = fd_c(ctx, 1, s);
+    return rate * 1000000 + trunc(first) * 10000 + trunc(s.mem[1]) * 100 + c.rate + r;
+}
+
+// Stops after a store, with C in between.
+fn fd_trap(ctx: Host, s: mut Store, what: Int) -> Int {
+    s.mem[0] = 6.0;
+    let r = fd_c(ctx, what, s);
+    s.mem[len(s.mem)] = 7.0;
+    return r;
+}

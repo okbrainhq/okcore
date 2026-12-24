@@ -64,7 +64,9 @@ host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" [ "->"
 record := "record" NAME "{" NAME ":" FTYPE { "," NAME ":" FTYPE } "}"
 FTYPE  := "Int" | "Bool" | "F32" | "F64"
 state  := "state" NAME "{" NAME ":" STYPE { "," NAME ":" STYPE } "}"
-STYPE  := ( ETYPE | "Bool" ) [ "[" expr "]" [ "[" expr "]" [ "[" expr "]" ] ] ]     ETYPE can be a state above
+STYPE  := ( ETYPE | "Bool" ) DIMS                 ETYPE can be a state above
+        | [ "mut" ] ETYPE DIMS "[" "]" "len" ( expr | NAME { "." NAME } )     a buffer field
+DIMS   := [ "[" expr "]" [ "[" expr "]" [ "[" expr "]" ] ] ]
 fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYPE ] block
 TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record
 PTYPE  := TYPE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host" | [ "mut" ] NAME     a state
@@ -75,6 +77,7 @@ stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
         | "var" NAME ":" ETYPE "[" expr "]" ";"   an array
         | "var" NAME ":" NAME ";"                 a state
         | PLACE "=" expr ";"
+        | "ref" NAME "=" PLACE ";"                a name for a state in a state
         | "if" expr block [ "else" ( block | if-stmt ) ]
         | "for" NAME "in" expr ".." expr [ "step" expr ] block
         | "while" expr block                      only with a Host parameter
@@ -97,7 +100,7 @@ PLACE  := NAME { "[" expr "]" | "." NAME }        more than one step only in a s
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step break continue drop record state const use host mut Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
+- `var for while in step break continue drop record state const use host mut ref Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
   U32 I32 U64 I64` and the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
@@ -335,10 +338,11 @@ fn mix(m: mut Mixer, n: Int) {
 ```
 
 - **Fields** have the types of elements, `U8` to `I64`, `F32` and `F64`, or are a `Bool` or a state that is declared above. Each can be an array with
-  a fixed size and up to 3 dimensions: `send: Ramp[8][2]` has 8 rows of 2, as in C. There is no `Int`: write `I64`. A `Text`, a record, a
-  buffer without a size, and the state itself cannot be fields.
+  a fixed size and up to 3 dimensions: `send: Ramp[8][2]` has 8 rows of 2, as in C. There is no `Int`: write `I64`. A `Text`, a record
+  and the state itself cannot be fields. Memory that is not in the state is reached through a [buffer field](#buffer-fields).
 - **A parameter `r: Ramp` is read-only, `r: mut Ramp` can be changed.** Both stand for the memory of the caller, and nothing is copied. The first name
-  decides for all that is behind it: nothing in a read-only state can be stored to, or passed on as `mut`.
+  decides for all that is in the state: nothing in a read-only one can be stored to, or passed on as `mut`. Only what is behind a
+  [buffer field](#buffer-fields) has a rule of its own.
 - **A path** such as `m.trk[t].send[k][0].target` names a place in a state, with up to 16 fields and indexes. A number or a `Bool`
   there is read and stored like an element of a buffer: an `Int` that does not fit stops the function.
 - **States and arrays on a path can be arguments**: `now(m.trk[t].gain)`, `add(m.mix, …)`, `m.trk[t].send[k]` for a `Ramp[]`. Buffers of
@@ -358,9 +362,67 @@ fn mix(m: mut Mixer, n: Int) {
 
 - **`to = from;` changes what is in `to`.** If `to` is a parameter, the memory of the caller has the new contents; the name does not
   stand for something else.
-- These need a state of numbers, `Bool`, arrays and other such states. So far, every state is one.
+- **These need a plain state:** one of numbers, `Bool`, arrays, and other plain states. A state with a buffer field is not plain, and nor is one that
+  such a state is in, because a copy would have the same pointers, and only the C program sets those.
 - Local arrays and states share the [64 KiB](#arrays) of a function. Large states belong to the C program. Declare one before a loop and not in it,
   unless the zeros are needed again.
+
+### Buffer fields
+
+A state can have buffers that the C program allocates: a pointer in the state, and its length.
+
+```
+// mixer.ok: the buffers of a mixer, and what the sound card gives for one block
+state Gain { target: F32, start: F32, step: F32, pos: I32, len: I32 }
+state Track { buf: mut F32[2][] len room, room: U32, gain: Gain }
+state Mixer { trk: Track[64], sum: mut F32[2][] len room, room: U32 }
+state Block { frames: U32, in: F32[64][2][] len frames, out: mut F32[2][] len frames }
+
+fn add_ramp(d: mut F32[], s: F32[], start: F32, step: F32, k: Int, n: Int) {
+    for i in 0..n { d[i] = d[i] + s[i] * (start + step * f32(k + i)); }
+}
+
+fn mix(m: mut Mixer, io: Block) {
+    let n = io.frames;
+    for side in 0..2 { fill(m.sum[side][0..n], 0.0); }
+    for t in 0..64 {
+        ref track = m.trk[t]; ref g = track.gain;           // names for two states in m: see below
+        for side in 0..2 {
+            if is_null(io.in[t][side]) { continue; }        // not connected
+            copy(track.buf[side][0..n], io.in[t][side]);
+            add_ramp(m.sum[side], track.buf[side], g.start, g.step, g.pos, n);
+        }
+        g.pos = min(g.pos + n, g.len);
+    }
+    for side in 0..2 {
+        if not is_null(io.out[side]) { copy(io.out[side], m.sum[side][0..n]); }     // io is read-only, its buffer is not
+    }
+}
+```
+
+- **`NAME: T[] len LENGTH`** is a buffer of `T`, a number in memory or a state. `mut` says that its elements can be changed. `F32[64][2][]` is
+  an array of 64 by 2 buffers, which all have the length `LENGTH`. Several fields can have the same one.
+- **The length** is an `Int` constant, a field of this state, or a field of a state in it (`len cfg.frames`), of a type up to `I64` but not `U64`.
+- **Use it like any other buffer:** `track.buf[side][i]`, `len(io.out[0])`, a slice, `copy`, `fill`, and as an argument. An array of buffers is no argument.
+- **`is_null(field)`** says whether the pointer is `NULL`. Then the buffer has no elements, whatever the length says, and nor has it if the length is below
+  0. So `len` can be 0 where the field with the length is not.
+- **Only the C program sets the pointer and the length.** There is no assignment to a buffer field. The field with the length can only be read, in
+  every variable of that state, and so can a state in which it is: with `len cfg.frames`, all of `cfg` is read-only there.
+- **The `mut` of a buffer field decides alone about its elements.** They can be changed also if the state is a read-only parameter, as `io.out` above, and without `mut` they
+  cannot, also if the state can be changed.
+- **Pass a buffer field to a function that has the loop**, as `add_ramp` above. There it is a parameter, and the loop is as fast as with every other
+  buffer. In a loop that uses the field itself, `m.sum[side][i]`, each pass reads the pointer and the length again and tests the index, once for
+  each time the field is there: a store, a call, or the C program could have changed what is around it. Some C compilers can still
+  vectorize a simple loop of that kind, and others cannot; do not count on it.
+
+### Names for a state in a state
+
+**`ref g = m.trk[t].gain;`** gives a name to a state inside another one, until the end of the block. It is used like a parameter: `g.pos`, `now(g)`, and `g.pos = 0;` if
+the state it is in can be changed.
+
+- The indexes are computed and tested once, here. If `t` changes later, `g` stays where it is.
+- The path goes through fields and arrays of a state only, not through a buffer: write a function with a parameter for `m.items[i]`.
+- The name cannot get another place. `g = other;` copies `other` into the state, as for a parameter.
 
 ### The order of things
 
@@ -384,7 +446,8 @@ fn same_memory(a: mut Count, b: mut Count) -> Int {
 
 - **A number is read when the program comes to it, and that value stays.** What a later call or store does to the field does not change it.
 - An assignment computes the indexes on the left side, then the value; then the indexes are checked, from left to right, then whether the value fits. So a
-  function called on the right side has run, also if an index is wrong.
+  function called on the right side has run, also if an index is wrong. The pointer and the length of a buffer field are read when its index is
+  checked, each time.
 - **Two names can stand for the same state, or for one inside the other.** Reads and stores happen where the program has them. C passes a
   state only as what it is: the same memory must not be two unrelated states, or a state and a buffer, except for an array in it.
 - **Before a loop, copy the numbers that it needs into a `let`**, as `add` above does. A field can change at any time, so a loop reads
@@ -989,7 +1052,7 @@ fn grade(score: Int) -> Text {
 `Host`; a `var` with a record; `Bool` constants and computed float constants; changing, comparing or nesting records, field defaults,
 updating a copy in one step, methods; built-in functions besides those of
 [Int](#int-functions), [floats](#floats), [files](#files) and [buffers](#buffers); `clamp` and `%` for floats; buffers of `Bool`, `Text` or records,
-arrays with more than one dimension or an initial value; keeping or returning a buffer or a slice; recursion, calls
+arrays with more than one dimension or an initial value; keeping or returning a buffer or a slice, or setting a buffer field; recursion, calls
 of a function defined further down, function values; paths, renaming or private names in
 modules; `?:`; unsigned or narrow integers outside of buffers; allocation; opening or closing files; Text concatenation
 or ordering (`<`), and a Text made of bytes; numbers in a Text; single quotes; `/* */`; brace-free bodies in
@@ -1041,7 +1104,7 @@ On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
 Source at most 1 MiB; ASCII only outside Text literals and comments; at most 256
 functions in a file and 32 parameters in a function; at most 256 records and states, records with 64 fields and states with 256; at most
-64 files, 1024 functions and 1024 records and states in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
+64 files, 1024 functions and 1024 records and states in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, not counting what is behind its buffer fields, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
 expressions at most 100 deep (each `else if` or nested conditional expression
 adds a level), and at most 100 chained operators in one expression. Loops, `[ ]`
 and calls count as nesting. File offsets and buffer lengths are 64-bit; Linux
@@ -1054,7 +1117,7 @@ program is a valid v0.8 program with the same results and runtime errors, and gi
 the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
 bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
 result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, constants, `F32` and `F64` with their literals and
-functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states and `clear`; v0.7 added `use`,
+functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states, `clear`, buffer fields, `is_null` and `ref`; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -1155,8 +1218,10 @@ int ok_fn_mix(ok_st_Mixer *m, int64_t n);
 
 - The header and the C check the size of each state and the place of each field when they are compiled. A C compiler that is told to lay out structs in
   another way, for example with `-fpack-struct`, stops with an error.
-- The C program allocates a state, and sets it to 0 or to something else before the first call. A `Bool` in it must be 0 or 1. The memory has to stay where it is
-  until the function returns, and no other thread may change it.
+- A [buffer field](#buffer-fields) is a pointer: `out: mut F32[2][] len frames` is `float *f_out[2];`, and `in: F32[] len frames` is `const float *f_in;`. The length
+  is the field that it names, in elements, or is only known to OkLang if it is a constant.
+- The C program allocates a state, and sets it to 0 or to something else before the first call. A `Bool` in it must be 0 or 1. What has to stay
+  as it is while the function runs is in [What C owes a running call](#what-c-owes-a-running-call).
 - The bytes between the fields have no meaning: `clear` leaves them alone, and a copy may change them. So compare states field by field.
 - Two files can declare the same state, as they can the same record.
 
@@ -1224,11 +1289,11 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 - A runtime error does not undo anything: elements and file data written before
   it stay written.
 - The caller opens and closes files, and passes the true length of each buffer:
-  the checks trust it. An empty buffer may be `NULL` with length 0.
+  the checks trust it. An empty buffer may be `NULL` with length 0. The memory stays there [until the call has returned](#what-c-owes-a-running-call).
 - `Bytes` and `Samples` are always passed as writable pointers, even
   if the function only reads them. A `T[]` has a pointer to `const`.
 - Buffers with the same type of elements can overlap, or be the same: the function reads and writes them in the order of the
-  program. **Memory must not be passed as elements of two different types**, for example as `F32[]` and as `I32[]`; that is undefined in C.
+  program, also if one of them is behind a buffer field. **Memory must not be passed as elements of two different types**, for example as `F32[]` and as `I32[]`; that is undefined in C.
   A `Text` and the constant tables never change, so nothing that is passed as writable can be part of them.
 - Every rule above is always checked; there is no option to turn that off. Where
   the compiler can prove that a check cannot fail, the C does not repeat it. A
@@ -1263,6 +1328,58 @@ Every function returns a status. Only 0 stores a result; any other status leaves
   is never allocated.
 - File functions need a POSIX system with a 64-bit `off_t`. With glibc they link
   to `pread64`, `pwrite64` and `fsync`.
+
+### What C owes a running call
+
+OkLang cannot free, move or resize memory, so only the C program can take away what a function is using. One rule keeps every buffer valid:
+
+> **What C hands to a call stays put until that call returns.**
+
+1. **What is handed over** is everything that the call can reach: states, the states and arrays in them, the memory behind their buffer fields, the pointers and lengths
+   in those fields, buffers and texts.
+2. **It stays put** until the function that C called has returned: no C code frees, moves, shrinks or unmaps any of it, sets one of the pointers, or changes a length. It does not
+   matter how that code got there: as a host function with the state as an argument or with the `Host`, with a pointer that it has kept, in another thread, or in a second call of an OkLang function.
+   This holds after a runtime error too, until the outermost call is back.
+3. **A call inside a call** (a host function that calls OkLang) has the same promise for what it gets. When it returns, that ends for what only it
+   had. What the outer call has stays put all the time, also if both have it.
+4. **Contents can change.** A host function can write to elements and fields that it gets as `mut`, and the caller sees that in the order of the program. What it writes
+   has to be valid, also if it fails: a `Bool` is 0 or 1, and behind each buffer there are as many elements as its length says, each at an address that is right for its type.
+5. **C keeps no pointer** from the arguments of a host function after that has returned.
+6. **While a call runs, no other thread writes** what the call can reach, or reads what the call can write. Numbers that threads share are atomics, and belong behind host functions.
+7. **No writable alias of a pointer or a length:** a buffer or a `mut` state must not contain a buffer field or the length of one, of another state that is passed; nor a
+   `Text`, a table of constants, or `ok_out`. All other data can be the same memory, or overlap, if it has the same type.
+8. Memory that OkLang has no view of is the business of C alone. A host function can grow a buffer of its own that no state and no argument shows.
+
+**The compiler checks nothing of this**, as it trusts the length of a buffer. These programs are all valid, and it is up to C that nothing moves:
+
+```
+// owed.ok: what the C program must not break
+state Store { mem: mut F32[] len size, size: I64 }
+state List { items: Store[8] }
+
+host fn more(ctx: Host, s: mut Store);
+
+fn work(ctx: Host, part: mut F32[], s: mut Store) {
+    more(ctx, s);
+    part[0] = 1.0;                              // if more() moved the memory of s, and part is in it: a store to memory that is free
+}
+
+fn outer(ctx: Host, a: mut Store, b: mut Store, n: Int) {
+    work(ctx, a.mem[0..n], b);                  // a and b can be the same
+}
+
+fn item(ctx: Host, a: mut List, b: mut Store, i: Int) {
+    work(ctx, a.items[i].mem, b);               // b can be one of the items, or have the same memory
+}
+```
+
+- `more` must not move the memory here, whoever calls it, and it does not help to compare `a` with `b`: two states can share memory. **So buffers grow between
+  calls.** Work that needs more memory in the middle becomes two calls.
+- **What helps to keep the rule:** give the C functions that free, move or resize such memory a name by which they are found, and never make one a host function. In a
+  debug build, count the running calls of an object in the C function around each call, and let whoever moves its memory require that this is 0; `tests/v8/fields.c` does it.
+- **If C breaks it,** less happens with a buffer field than with an argument. The pointer and the length of a field are read again for each element and
+  each argument, so after a host function a shorter length or a `NULL` is seen, and the index is tested with that. A buffer that a function
+  got as an argument keeps its pointer and its length until it returns, and only a tool such as AddressSanitizer sees that the memory is gone.
 
 ## Faster C (optional)
 

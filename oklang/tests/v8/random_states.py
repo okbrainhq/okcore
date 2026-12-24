@@ -73,6 +73,10 @@ class Program(random_buffers.Program):
             self.roots[p] = self.types[p], WRITABLE[p], "len" if p in "GH" else None
         super().__init__(r, name, helpers, helper)
 
+    def plain_states(self):
+        """Those that can be copied, cleared, or be a 'var'."""
+        return list(self.states.fields)
+
     # ---------- paths
 
     def path(self, wanted, writable=False):
@@ -273,7 +277,7 @@ class Program(random_buffers.Program):
                 if v:
                     self.line(depth, f"fill({part[0]}, {v[0]});", f"fill({part[1]}, {v[1]})")
             return
-        name = r.choice(list(self.states.fields))
+        name = r.choice(self.plain_states())
         to = self.path(lambda t: t == (name, ()), True)
         if x < 0.65 and to:
             self.line(depth, f"clear({to[0]});", f"clear({to[1]})")
@@ -300,7 +304,7 @@ class Program(random_buffers.Program):
     def declare(self, depth):
         if self.r.random() < 0.4:
             return super().declare(depth)
-        state = self.r.choice(list(self.states.fields))
+        state = self.r.choice(self.plain_states())
         n = self.r.choice([None, None, 1, 3, 4])
         if self.states.size((state, ())) * (n or 1) > 4000:
             return None

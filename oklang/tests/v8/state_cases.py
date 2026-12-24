@@ -33,8 +33,8 @@ ERRORS = [
     (state("x: Later"), "2:14", FIELD + "'Later'"),
     (state("x: S"), "2:14", "a state cannot contain itself"),
     (state("x: S[2]"), "2:14", "a state cannot contain itself"),
-    (state("x: mut F32[]"), "2:14", FIELD + "'mut'"),
-    (state("x: mut A"), "2:14", FIELD + "'mut'"),
+    (state("x: mut F32[]"), "2:22", "an array in a state has a size, as in F32[8]; and a buffer field"),  # these two are in field_cases.py, too
+    (state("x: mut A"), "2:14", "'mut' belongs to a buffer field, such as mut F32[] len 64"),
     (state("x: F32[]"), "2:18", "an array in a state has a size, as in F32[8]"),
     (state("x: A[2][]"), "2:19", "an array in a state has a size, as in A[8]"),
     (state("n: U8, x: F32[n]"), "2:25", "a size is an Int constant, and there is no constant 'n' above"),
@@ -209,7 +209,8 @@ ERRORS = [
     ({"root": "state S { x: F32[16384], y: U8 }\nfn f() { var s: S; }"}, "2:17", "the arrays and states of a function can have 65536 bytes, and with this one it would be more"),
 ]
 
-# With OKLANG_NOT_PLAIN these states count as having a handle, a buffer or a C struct, which K3b to K3d add: condition K3a-1.
+# With OKLANG_NOT_PLAIN these states count as having a handle or a C struct, which K3c and K3d add: condition K3a-1. The third kind of field, a
+# buffer, exists: field_cases.py has these programs with it.
 NOT_PLAIN_HEAD = """state OpaqueHandle { n: I32 }
 state Outer { a: U8, o: OpaqueHandle } state Row { o: OpaqueHandle[2][2], n: I32 } state Deep { q: Row[2] } state Fine { n: I32 }
 fn f(o: mut OpaqueHandle, p: OpaqueHandle, x: mut Outer, y: Outer, r: mut Row, d: mut Deep, bs: mut OpaqueHandle[], bo: mut Outer[], bd: mut Deep[], fine: mut Fine[], fr: Fine[]) {
