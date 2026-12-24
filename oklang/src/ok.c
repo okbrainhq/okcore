@@ -10,13 +10,14 @@
  * literals are re-printed from their value and Text literals are re-escaped.
  *
  * The words added after v0.2 (var, for, in, step, record, use, host, while, const, state,
- * break, continue, drop, mut, Bytes, Samples, File, Host and the built-in function names)
+ * break, continue, drop, mut, ref, len, Bytes, Samples, File, Host and the built-in function names)
  * are recognized by position and are not reserved, so every older program keeps its
  * meaning. The types F32, F64, U8, ... and the functions that came with v0.8 are not reserved either: a
  * record or a function of the program with such a name is used instead, where it is visible.
  *
  * A record is a value; a state is memory that belongs to somebody else, or to a 'var' of a function, and its
- * fields can be assigned. What a program does with it is always about a place in it: see "paths" below.
+ * fields can be assigned. What a program does with it is always about a place in it: see "paths" below. A state can also
+ * have pointers to buffers that the C program owns ("buffer fields"), with their lengths next to them.
  *
  * A function can call the ones before it in the file, and nothing else besides
  * the built-in functions. So a call is resolved while it is parsed, there is no
@@ -67,7 +68,8 @@
 #ifndef OKLANG_PREFLIGHT
 #define OKLANG_PREFLIGHT 2
 #endif
-/* Also for tests: a state whose name starts with this counts as one that has more than plain data. */
+/* Also for tests: a state whose name starts with this counts as one that has more than plain data. It stands in for kinds of
+ * fields that do not exist yet; one with a buffer field is not plain by itself. */
 #ifndef OKLANG_NOT_PLAIN
 #define OKLANG_NOT_PLAIN ""
 #endif
@@ -426,7 +428,7 @@ typedef enum {
     H_TO_INT, H_ROUND_EVEN, H_ROUND_SAT, H_F32_BITS, H_F32_FROM_BITS,
     H_GET_I8, H_GET_U16, H_GET_U32, H_GET_I32, H_GET_U64, H_GET_I64, H_GET_F32, H_GET_F64,
     H_PUT_I8, H_PUT_U16, H_PUT_U32, H_PUT_I32, H_PUT_U64, H_PUT_I64, H_PUT_F32, H_PUT_F64,
-    H_SLICE, H_COPY, H_TEXT_LEN, H_TEXT_IS, H_COUNTER, H_LEAST, H_END,
+    H_SLICE, H_COPY, H_TEXT_LEN, H_TEXT_IS, H_COUNTER, H_LEAST, H_END, H_EXTENT,
     NHELPERS
 } Helper;
 
@@ -438,6 +440,9 @@ typedef enum {
  *
  * A TK_BUFFER with a size is an array that a function declares, one in a state, or a table of constants. It is used
  * like a buffer parameter, and its length is known here. Only one in a state can have arrays as elements.
+ *
+ * As a field of a state, a TK_BUFFER without a size is a pointer, whose length is in the Member. It has the same type as a
+ * buffer parameter, and an array in a state can have such pointers as elements.
  *
  * TK_STATE is a struct in memory. Each state has two types, a read-only one, which also stands for the state as a
  * field and as an element, and one that can be changed ("mut").
@@ -457,23 +462,24 @@ typedef struct Type {
     const char *name;
     const char *c;               /* the C type, up to the name that it declares */
     const struct Record *record; /* TK_RECORD, TK_STATE */
-    const struct Type *elem;     /* TK_BUFFER: the type of its elements in memory: TK_STORED, a state, and in a state also Bool or an array */
-    bool writable;               /* TK_BUFFER, TK_STATE */
+    const struct Type *elem;     /* TK_BUFFER: the type of its elements in memory: TK_STORED, a state, and in a state also Bool or a buffer */
+    bool writable;               /* TK_BUFFER, TK_STATE; an array in a state says nothing about that itself */
     int64_t size;                /* TK_BUFFER: the length of an array or a table, else 0 */
     const struct Type *value;    /* these are for TK_STORED */
     const char *cast;            /* also for TK_FLOAT */
     int64_t lo, hi;
     Helper get, put;             /* checked access to an element */
     int bytes, align;            /* of everything that can be in memory: also for ty_bool, a TK_STATE, and a TK_BUFFER with a size */
+    int bytes32, align32;        /* the same where a pointer has 4 bytes; it has 8 for the two above */
     struct Type *next;           /* TK_BUFFER: see buffer_type */
 } Type;
 
 static const Type ty_int = { .kind = TK_INT, .name = "Int", .c = "int64_t " };
 static const Type ty_text = { .kind = TK_TEXT, .name = "Text", .c = "const char *" };
-static const Type ty_bool = { .kind = TK_BOOL, .name = "Bool", .c = "bool ", .bytes = 1, .align = 1 };
+static const Type ty_bool = { .kind = TK_BOOL, .name = "Bool", .c = "bool ", .bytes = 1, .align = 1, .bytes32 = 1, .align32 = 1 };
 #define STORED(type, ctype, value_type, low, high, helper, n) \
     { .kind = TK_STORED, .name = #type, .c = #ctype " ", .value = &(value_type), .cast = "(" #ctype ")", .lo = (low), .hi = (high), \
-      .get = H_GET_##helper, .put = H_PUT_##helper, .bytes = (n), .align = (n) }
+      .get = H_GET_##helper, .put = H_PUT_##helper, .bytes = (n), .align = (n), .bytes32 = (n), .align32 = (n) }
 static const Type ty_f32 = { .kind = TK_FLOAT, .name = "F32", .c = "float ", .cast = "(float)" };
 static const Type ty_f64 = { .kind = TK_FLOAT, .name = "F64", .c = "double ", .cast = "(double)" };
 static const Type ty_u8 = STORED(U8, uint8_t, ty_int, 0, UINT8_MAX, U8, 1);
@@ -486,7 +492,7 @@ static const Type stored_types[] = { /* those of v0.8 */
 };
 static const Type ty_bytes = { .kind = TK_BUFFER, .name = "Bytes", .c = "uint8_t *", .elem = &ty_u8, .writable = true };
 static const Type ty_samples = { .kind = TK_BUFFER, .name = "Samples", .c = "int16_t *", .elem = &ty_i16, .writable = true };
-static const Type ty_octets = { .kind = TK_BUFFER, .name = "U8[]", .c = "const uint8_t *", .elem = &ty_u8 };
+static const Type ty_octets = { .kind = TK_BUFFER, .name = "U8[]", .c = "const uint8_t *", .elem = &ty_u8, .bytes = 8, .align = 8, .bytes32 = 4, .align32 = 4 };
 static const Type ty_file = { .kind = TK_FILE, .name = "File", .c = "int " };
 static const Type ty_host = { .kind = TK_HOST, .name = "Host", .c = "ok_host *" };
 static const Type ty_none = { .kind = TK_NONE, .name = "" };
@@ -499,6 +505,8 @@ static const Type ty_any_number = { .kind = TK_FLOAT, .name = "Int, F32 or F64" 
 static Table types = TABLE(Type);
 
 static bool is_buffer(const Type *t) { return t->kind == TK_BUFFER; }
+static bool is_array(const Type *t) { return is_buffer(t) && t->size > 0; }
+static bool is_pointer(const Type *t) { return is_buffer(t) && t->size == 0; }
 static bool is_record(const Type *t) { return t->kind == TK_RECORD; }
 static bool is_state(const Type *t) { return t->kind == TK_STATE; }
 static bool is_float(const Type *t) { return t->kind == TK_FLOAT; }
@@ -510,6 +518,13 @@ static bool is_u64(const Type *stored) { return stored->get == H_GET_U64; }
 static bool typed_buffers; /* whether the program has any with a type of v0.8, or a state */
 static bool bit_operators; /* or an operator on bits */
 static int nstates;        /* how many states are declared so far, also in other files */
+static int npointers;      /* and buffer fields in them */
+
+/* What an array has as elements, and those as elements, down to something that is no array. */
+static const Type *innermost(const Type *t) {
+    while (is_array(t)) t = t->elem;
+    return t;
+}
 
 /* The type T[] or mut T[], or T[size] of an array or a table. */
 static const Type *buffer_type(const Type *elem, bool writable, int64_t size) {
@@ -520,15 +535,17 @@ static const Type *buffer_type(const Type *elem, bool writable, int64_t size) {
     for (const Type *t = *list; t; t = t->next)
         if (t->elem == elem && t->writable == writable && t->size == size) return t;
     Buf name = { 0 }, c = { 0 };
-    const Type *base = elem;
-    while (is_buffer(base)) base = base->elem;
-    if (size > 0) add(&name, "%s[%" PRId64 "]", base->name, size);
+    const Type *base = innermost(elem), *const pointer = is_pointer(base) ? base : NULL;
+    if (pointer) base = pointer->elem;
+    if (size > 0) add(&name, "%s%s[%" PRId64 "]", pointer && pointer->writable ? "mut " : "", base->name, size);
     else add(&name, "%s%s[]", writable ? "mut " : "", elem->name);
-    for (const Type *t = elem; is_buffer(t); t = t->elem) add(&name, "[%" PRId64 "]", t->size);
+    for (const Type *t = elem; is_array(t); t = t->elem) add(&name, "[%" PRId64 "]", t->size);
+    if (pointer) add(&name, "[]");
     add(&c, "%s%s*", writable ? "" : "const ", elem->c);
     Type *t = new_entry(&types);
     *t = (Type){ .kind = TK_BUFFER, .name = name.s, .c = c.s, .elem = elem, .writable = writable, .size = size,
-                 .bytes = (int)(size * elem->bytes), .align = elem->align, .next = *list };
+                 .bytes = size > 0 ? (int)(size * elem->bytes) : 8, .align = size > 0 ? elem->align : 8,
+                 .bytes32 = size > 0 ? (int)(size * elem->bytes32) : 4, .align32 = size > 0 ? elem->align32 : 4, .next = *list };
     types.count++;
     return *list = t;
 }
@@ -555,11 +572,16 @@ static bool is_visible(const Module *m) {
 typedef struct {
     Token name;
     const Type *type;
+    bool fixed;         /* in a state: it is the length of a buffer field, or a state with that in it. Only the C program changes it */
+    Table path;         /* the rest is for a buffer field, or an array of them. Of Token: the field that is the length, if it is one */
+    const char *length; /* the length as it is in the source; a constant as a number */
+    const char *c_length; /* and in C: a constant, or f_NAME.f_NAME in the struct with the buffer field */
+    int64_t longest;    /* which it cannot exceed */
 } Member;
 
 static Member *member(const Table *t, int i) { return entry(t, i); }
 static void add_member(Table *t, Token name, const Type *type) {
-    *(Member *)new_entry(t) = (Member){ name, type };
+    *(Member *)new_entry(t) = (Member){ .name = name, .type = type };
     t->count++;
 }
 
@@ -567,7 +589,7 @@ static void add_member(Table *t, Token name, const Type *type) {
  * together, so it is one of these too; but its fields have types of memory. It is laid out like the C struct. */
 typedef struct Record {
     Token name;
-    Table fields;          /* of Member: Int, Bool, F32 or F64; in a state TK_STORED, Bool, a state, or an array with a size */
+    Table fields;          /* of Member: Int, Bool, F32 or F64; in a state TK_STORED, Bool, a state, a buffer field, or an array of these */
     const Type *type;
     const char *usage;     /* NAME { FIELD: TYPE, ... } */
     uint64_t shape;        /* hash of the usage */
@@ -575,7 +597,7 @@ typedef struct Record {
     bool state;            /* the rest is for a state */
     const Type *changing;  /* mut NAME */
     bool plain;            /* all in it is numbers, Bool, and arrays and states of these. Only such a state can be copied,
-                            * cleared, or be a 'var'. So far there is nothing else that a field can be. */
+                            * cleared, or be a 'var'. The one other thing that a field can be is a buffer field. */
     bool cleared;          /* the C has a function that clears it */
     int number;            /* its place in 'records' */
 } Record;
@@ -590,7 +612,7 @@ typedef enum {
     B_F32, B_F64, B_TRUNC, B_ROUND_EVEN, B_ROUND_SAT, B_F32_BITS, B_F32_FROM_BITS, B_IS_NAN, B_IS_FINITE,
     B_SQRT, B_FLOOR, B_CEIL, B_ROUND, B_SIN, B_COS, B_TAN, B_EXP, B_EXP2, B_EXPM1, B_LOG, B_LOG1P, B_LOG2, B_LOG10, B_TANH,
     B_POW, B_COPYSIGN, /* B_SQRT..B_COPYSIGN have the name of their C function */
-    B_BYTES, B_TEXT_LEN, B_TEXT_IS, B_COPY, B_FILL, B_CLEAR,
+    B_BYTES, B_TEXT_LEN, B_TEXT_IS, B_COPY, B_FILL, B_CLEAR, B_IS_NULL,
     NBUILTINS
 } Builtin;
 #define B_NEW B_WRAP_ADD
@@ -599,7 +621,7 @@ static const struct {
     const char *name, *usage;
     const Type *result;
     int nargs;
-    const Type *args[MAX_ARGS]; /* len takes any buffer; copy, fill and clear have rules of their own */
+    const Type *args[MAX_ARGS]; /* len takes any buffer; copy, fill, clear and is_null have rules of their own */
 } builtins[NBUILTINS] = {
     { "len", "len(buffer)", &ty_int, 1, { &ty_bytes } },
     { "read_at", "read_at(file, bytes, offset, count)", &ty_int, 4, { &ty_file, &ty_bytes, &ty_int, &ty_int } },
@@ -631,6 +653,7 @@ static const struct {
     { "copy", "copy(to, from)", &ty_none, 2, { NULL } },
     { "fill", "fill(buffer, value)", &ty_none, 2, { NULL } },
     { "clear", "clear(state)", &ty_none, 1, { NULL } },
+    { "is_null", "is_null(field)", &ty_bool, 1, { NULL } },
 };
 
 /* What a loop preflight knows about an Int; see "loop preflight". */
@@ -644,7 +667,7 @@ typedef struct {
 } Range;
 
 /* A name in a function. It is never moved and never used again for another name. */
-typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX, K_TABLE } SymKind; /* K_VAR: also a declared array or state */
+typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX, K_TABLE, K_REF } SymKind; /* K_VAR: also a declared array or state */
 
 typedef struct Sym {
     Token name;
@@ -662,6 +685,7 @@ typedef struct Sym {
     const char *counter; /* and the int32_t with its value, while that copy is written; else NULL */
     const char *c;      /* K_TABLE: its name in C */
     bool used;          /* K_TABLE: whether the C mentions it */
+    const struct Expr *place; /* K_REF: the state that it names */
 } Sym;
 
 /* E_CALL calls a built-in function, E_FN_CALL a function of the file. E_RECORD is a
@@ -691,6 +715,7 @@ typedef struct Expr {
     Token name;         /* E_VAR; E_FIELD: that of the field */
     Sym *sym;           /* E_VAR: what the name means, set by the checker */
     const Type *stored; /* E_INDEX and a field of a state: the type in memory; 'type' is what it is read as */
+    const Member *member; /* a field of a state, and an element of an array in one: that field */
     struct Expr *a, *b, *c; /* E_IF: condition, then, else; E_INDEX: a[b]; E_FIELD: a.name; E_SLICE: a[b..c] */
     Builtin fn;         /* E_CALL */
     const struct Fn *callee; /* E_FN_CALL */
@@ -718,6 +743,9 @@ static const Expr *root(const Expr *place) {
     return place;
 }
 
+/* Whether a place is a buffer field, or one of an array of them: a pointer in a state. */
+static bool is_buffer_field(const Expr *place) { return place->member && is_pointer(place->type); }
+
 /* A place as it is called in messages: its names, and [] for each index. */
 static const char *place_name(const Expr *e) {
     static Buf b;
@@ -729,16 +757,16 @@ static const char *place_name(const Expr *e) {
 }
 
 /* S_CALL calls a function without a result, S_DROP one with a result that nobody wants. */
-typedef enum { S_LET, S_IF, S_RETURN, S_VAR, S_ASSIGN, S_FOR, S_WHILE, S_BREAK, S_CONTINUE, S_CALL, S_DROP } SKind;
+typedef enum { S_LET, S_IF, S_RETURN, S_VAR, S_ASSIGN, S_FOR, S_WHILE, S_BREAK, S_CONTINUE, S_CALL, S_DROP, S_REF } SKind;
 
 typedef struct Stmt {
     SKind kind;
     int line, col;
-    Token name;         /* S_LET, S_VAR, S_FOR: the defined name */
+    Token name;         /* S_LET, S_VAR, S_FOR, S_REF: the defined name */
     Sym *sym;           /* and what the checker makes of it */
     const Type *type;   /* S_LET, S_VAR: the annotation, or NULL; without a value, the type of an array */
     Expr *target;       /* S_ASSIGN: a place */
-    Expr *e;            /* value, condition, result or call; S_FOR start; NULL in 'return;', 'break;' and 'continue;' */
+    Expr *e;            /* value, condition, result or call; S_FOR start; S_REF: a place; NULL in 'return;', 'break;' and 'continue;' */
     Expr *e2;           /* S_FOR end */
     Expr *e3;           /* S_FOR step, or NULL */
     int64_t lo, hi;     /* S_FOR: range of the loop index */
@@ -1034,9 +1062,11 @@ static Expr *conditional(int l, int c, Expr *cond, Expr *a, Expr *b) {
 }
 
 /* 'clear' is there in a program with a state. */
+static int known_builtins(void) { return npointers > 0 ? NBUILTINS : nstates > 0 ? B_IS_NULL : B_CLEAR; }
+
 static int find_builtin(const Token *name) {
     int f = 0;
-    const int n = nstates > 0 ? NBUILTINS : B_CLEAR;
+    const int n = known_builtins();
     while (f < n && !is_name(name, builtins[f].name)) f++;
     return f < n ? f : NBUILTINS;
 }
@@ -1051,7 +1081,7 @@ static const Fn *find_fn(const Token *name) {
 /* The names of the built-in functions that came with v0.8. */
 static const char *new_builtins(void) {
     Buf b = { 0 };
-    for (int f = B_NEW; f < (nstates ? NBUILTINS : B_CLEAR); f++) add(&b, "%s%s", f > B_NEW ? ", " : "", builtins[f].name);
+    for (int f = B_NEW; f < known_builtins(); f++) add(&b, "%s%s", f > B_NEW ? ", " : "", builtins[f].name);
     return b.s;
 }
 
@@ -1555,7 +1585,7 @@ static Stmt *parse_call_stmt(Stmt *s, Token name) {
     return s;
 }
 
-/* Statements that start with a name: var, for, while, break, continue, drop, calls and both kinds of assignment. */
+/* Statements that start with a name: var, for, while, break, continue, drop, ref, calls and both kinds of assignment. */
 static Stmt *parse_name_stmt(void) {
     Token name = tok;
     Stmt *s;
@@ -1575,6 +1605,14 @@ static Stmt *parse_name_stmt(void) {
         const Token called = tok;
         next();
         return parse_call_stmt(stmt_at(S_DROP, name), called);
+    }
+    if (is_name(&name, "ref") && tok.kind == T_NAME && nstates > 0 && is_next('=') && src[skip_space(pos) + 1] != '=') { /* not == */
+        s = stmt_at(S_REF, name);
+        s->name = expect_new_name("a name after 'ref'");
+        next();
+        s->e = parse_expr();
+        expect(T_SEMI, "';'");
+        return s;
     }
     if (tok.kind == T_SEMI && (is_name(&name, "break") || is_name(&name, "continue"))) {
         if (loops == 0) fail(name.line, name.col, "'%.*s' is not in a loop", (int)name.len, name.s);
@@ -1671,7 +1709,7 @@ static const char *make_usage(const char *start, const Table *members, const cha
     add(&b, "%s", start);
     for (int i = 0; i < members->count; i++) {
         const Member *m = member(members, i);
-        add(&b, "%s%.*s: %s", i ? ", " : "", (int)m->name.len, m->name.s, m->type->name);
+        add(&b, "%s%.*s: %s%s%s", i ? ", " : "", (int)m->name.len, m->name.s, m->type->name, m->length ? " len " : "", m->length ? m->length : "");
     }
     add(&b, "%s", end);
     return b.s;
@@ -1692,14 +1730,17 @@ static const Type *new_type(Type type) {
     return t;
 }
 
-/* Names the record or the state and its type, once the fields are known. The bytes are for a state. */
-static void name_record(Record *r, int bytes, int align) {
+/* Names the record or the state and its type t, once the fields are known. For a state, t has its size already. */
+static void name_record(Record *r, Type t) {
     Buf name = { 0 }, c = { 0 }, start = { 0 }, changing = { 0 };
     add(&name, "%.*s", (int)r->name.len, r->name.s);
     add(&c, r->state ? "ok_st_%s " : "ok_rec_%s ", name.s);
     add(&start, "%s { ", name.s);
     add(&changing, "mut %s", name.s);
-    Type t = { .kind = r->state ? TK_STATE : TK_RECORD, .name = name.s, .c = c.s, .record = r, .bytes = bytes, .align = align };
+    t.kind = r->state ? TK_STATE : TK_RECORD;
+    t.name = name.s;
+    t.c = c.s;
+    t.record = r;
     r->type = new_type(t);
     t.name = changing.s;
     t.writable = true;
@@ -1809,17 +1850,86 @@ static void parse_record(void) {
         next();
     }
     next();
-    name_record(r, 0, 0);
+    name_record(r, (Type){ .kind = TK_RECORD });
     records.count++; /* from here on it can be used */
 }
 
-/* The type of a field of a state r: a type of numbers in memory, Bool, a state declared above, or an array of one of these. */
-static const Type *parse_field_type(const Record *r) {
+/* The length of a buffer field with these elements, after "len": an Int constant, or a field of the state, which can be in a state
+ * in it. That field may be declared further down, so find_length looks for it later. */
+static void parse_length(Member *m, const Type *elem) {
+    Buf source = { 0 }, c = { 0 };
+    const Token first = tok;
+    const bool constant = tok.kind != T_NAME || (find_const(&tok) && !is_next('.')) || is_next('('), alone = is_next(',') || is_next('}');
+    m->path = (Table)TABLE(Token);
+    if (tok.kind == T_COMMA || tok.kind == T_RBRACE)
+        fail(tok.line, tok.col, "expected the length of the buffer field, which is an Int constant or a field of this state, but found %s", describe());
+    if (constant) {
+        m->longest = check_size(parse_expr());
+        if (m->longest < 1) fail(first.line, first.col, "the length of a buffer field must be 1 or more, but this one is %" PRId64, m->longest);
+        if (m->longest > INT64_MAX / elem->bytes) fail(first.line, first.col, "a buffer cannot have %" PRId64 " elements of type %s", m->longest, elem->name);
+        add(&source, "%" PRId64, m->longest);
+        add(&c, "INT64_C(%" PRId64 ")", m->longest);
+        m->length = source.s;
+        m->c_length = c.s;
+        if (first.kind != T_NAME || !alone) return;
+        *(Token *)new_entry(&m->path) = first; /* for find_length */
+        m->path.count++;
+        return;
+    }
+    for (bool more = true; more; ) {
+        if (m->path.count == MAX_STEPS) fail(tok.line, tok.col, "a path has at most %d steps", MAX_STEPS);
+        *(Token *)new_entry(&m->path) = expect_name("a field name");
+        m->path.count++;
+        more = tok.kind == T_DOT;
+        if (more) next();
+    }
+}
+
+/* Finds the field that is the length of the buffer field m, once r has all its fields, and protects it. The one in r is enough:
+ * what is in a field that only the C program can change cannot be changed either. */
+static void find_length(const Record *r, Member *m) {
+    Buf source = { 0 }, c = { 0 };
+    const Record *in = r;
+    const Token *name = NULL;
+    const Type *t = NULL;
+    if (m->length) { /* a constant */
+        name = m->path.count ? entry(&m->path, 0) : NULL;
+        if (name && find_field(r, name) < r->fields.count)
+            fail(name->line, name->col, "'%.*s' is a constant and a field of this state; the length of a buffer field cannot be both", (int)name->len, name->s);
+        return;
+    }
+    for (int i = 0; i < m->path.count; i++) {
+        if (i > 0 && !is_state(t)) fail(name->line, name->col, "'%s' is %s; the length of a buffer field is a field of this state, or of a state in it", source.s, t->name);
+        if (i > 0) in = t->record;
+        name = entry(&m->path, i);
+        const int k = find_field(in, name);
+        if (k == in->fields.count)
+            fail(name->line, name->col, "there is no field '%.*s' in state %.*s, and no such constant above; the length of a buffer field is one of these", (int)name->len, name->s,
+                 (int)in->name.len, in->name.s);
+        Member *const field = member(&in->fields, k);
+        if (i == 0) field->fixed = true;
+        t = field->type;
+        add(&source, "%s%.*s", i ? "." : "", (int)name->len, name->s);
+        add(&c, "%sf_%.*s", i ? "." : "", (int)name->len, name->s);
+    }
+    if (t->kind != TK_STORED || t->value != &ty_int || is_u64(t))
+        fail(name->line, name->col, "'%s' is %s; the length of a buffer field is a number of type U8, I8, U16, I16, U32, I32 or I64", source.s, t->name);
+    m->length = source.s;
+    m->c_length = c.s;
+    m->longest = t->hi;
+}
+
+/* The type of a field m of a state r: a type of numbers in memory, Bool, a state declared above, or an array of one of these; or a
+ * buffer field, [ "mut" ] T { "[" size "]" } "[" "]" "len" LENGTH. */
+static const Type *parse_field_type(const Record *r, Member *m) {
     static const char too_large[] = "a state can have at most 2147483647 bytes, and with this field it would be more";
     const Token start = tok;
+    const bool writable = at_mut();
+    if (writable) next();
     const Type *t = tok.kind == T_KBOOL ? &ty_bool : find_element(&tok);
     int64_t size[MAX_DIMENSIONS];
     int n = 0;
+    bool pointer = false;
     if (tok.kind == T_KINT) fail(tok.line, tok.col, "a field of a state has the type of a number in memory: I64 for every Int, or a smaller one such as U8 or I32");
     if (!t && same_name(&tok, &r->name) && tok.kind == T_NAME) fail(tok.line, tok.col, "a state cannot contain itself");
     const Record *other = tok.kind == T_NAME && !t ? find_any_record(&tok) : NULL;
@@ -1827,11 +1937,25 @@ static const Type *parse_field_type(const Record *r) {
     if (!t)
         fail(tok.line, tok.col, "a field of a state must be Bool, F32, F64, U8, I8, U16, I16, U32, I32, U64, I64, a state declared above, or an array of one of these, "
              "but found %s", describe());
-    for (next(); tok.kind == T_LBRACKET; n++) {
-        if (n == MAX_DIMENSIONS) fail(tok.line, tok.col, "an array has at most %d dimensions", MAX_DIMENSIONS);
+    for (next(); tok.kind == T_LBRACKET; ) {
+        pointer = is_next(']');
+        if (n == MAX_DIMENSIONS && !pointer) fail(tok.line, tok.col, "an array has at most %d dimensions", MAX_DIMENSIONS);
         next();
-        if (tok.kind == T_RBRACKET) fail(tok.line, tok.col, "an array in a state has a size, as in %s[8]", t->name);
-        size[n] = parse_dimension(MAX_STATE, too_large);
+        if (!pointer) size[n++] = parse_dimension(MAX_STATE, too_large); /* else the "]" ends the loop */
+    }
+    if (pointer) {
+        const Token end = tok; /* the "]" */
+        next();
+        if (!is_name(&tok, "len"))
+            fail(end.line, end.col, "an array in a state has a size, as in %s[8]; and a buffer field, which comes from the C program, has [] at the end and then says its length: "
+                 "%s[] len 64, or len and the name of a field", t->name, t->name);
+        if (t == &ty_bool) fail(start.line, start.col, "a buffer has numbers or states as elements, and no Bool");
+        next();
+        parse_length(m, t);
+        t = buffer_type(t, writable, 0);
+        npointers++;
+    } else if (writable) {
+        fail(start.line, start.col, "'mut' belongs to a buffer field, such as mut F32[] len 64; everything else in a state can be changed where the state can");
     }
     while (n-- > 0) { /* the last one is the innermost */
         if (size[n] > MAX_STATE / t->bytes) fail(start.line, start.col, "%s", too_large);
@@ -1848,8 +1972,8 @@ static void parse_state(void) {
     if (module->nrecords++ == MAX_RECORDS) fail(tok.line, tok.col, "more than %d records and states", MAX_RECORDS);
     if (records.count == MAX_ALL_RECORDS) fail(tok.line, tok.col, "more than %d records and states in the program", MAX_ALL_RECORDS);
     Record *r = new_entry(&records);
-    int64_t bytes = 0;
-    int align = 1;
+    int64_t bytes = 0, bytes32 = 0;
+    int align = 1, align32 = 1;
     next();
     typed_buffers = true;
     fn = NULL; /* a size is not in a function */
@@ -1872,16 +1996,21 @@ static void parse_state(void) {
             fail(name.line, name.col, "field '%.*s' is already declared", (int)name.len, name.s);
         expect(T_COLON, "':' and a type after the field name");
         const Token start = tok;
-        const Type *t = parse_field_type(r), *base = t;
-        while (is_buffer(base)) base = base->elem;
-        if (is_state(base)) r->plain &= base->record->plain;
-        add_member(&r->fields, name, t);
+        Member m = { .name = name };
+        const Type *t = m.type = parse_field_type(r, &m), *const base = innermost(t);
+        r->plain &= !is_pointer(base) && !(is_state(base) && !base->record->plain);
+        *(Member *)new_entry(&r->fields) = m;
+        r->fields.count++;
         bytes = aligned(bytes, t->align) + t->bytes;
+        bytes32 = aligned(bytes32, t->align32) + t->bytes32;
         if (t->align > align) align = t->align;
+        if (t->align32 > align32) align32 = t->align32;
         if (aligned(bytes, align) > MAX_STATE) fail(start.line, start.col, "a state can have at most %d bytes, and with this field it would be more", MAX_STATE);
     }
     next();
-    name_record(r, (int)aligned(bytes, align), align);
+    for (int i = 0; i < r->fields.count; i++)
+        if (is_pointer(innermost(member(&r->fields, i)->type))) find_length(r, member(&r->fields, i));
+    name_record(r, (Type){ .bytes = (int)aligned(bytes, align), .align = align, .bytes32 = (int)aligned(bytes32, align32), .align32 = align32 });
     records.count++; /* from here on it can be used */
     nstates++;
 }
@@ -2214,6 +2343,7 @@ static void range_call(Expr *e) {
         e->lo = e->hi = x[0]->type->size;
     } else if ((e->fn == B_LEN && x[0]->kind != E_VAR) || e->fn == B_TEXT_LEN) { /* what C passes as a length can be anything */
         e->lo = 0;
+        if (e->fn == B_LEN && is_buffer_field(x[0])) e->hi = x[0]->member->longest;
     } else if (e->fn == B_MIN) {
         e->lo = min64(x[0]->lo, x[1]->lo);
         e->hi = min64(x[0]->hi, x[1]->hi);
@@ -2594,18 +2724,52 @@ static const Type *check_field(Expr *e);
 /* ---- paths
  *
  * A place in a state is a path: a name, then fields and indexes, such as m.track[i].send[k][0].target. Its root is a
- * parameter that is a state or a buffer of states, or a 'var', and says whether what is behind it can be changed. The path
- * goes through states and arrays with a fixed size, all of them in the memory of the root; there is no pointer in it.
+ * parameter that is a state or a buffer of states, a 'var', or a 'ref', and says whether what is behind it can be changed. The
+ * path goes through states and arrays with a fixed size, all of them in the memory of the root, and through buffer fields.
  *
- * The type of each step is the one it can be used as: a number that is read, or a state or an array as an argument, with
+ * The type of each step is the one it can be used as: a number that is read, or a state, an array or a buffer as an argument, with
  * the authority of the root. Expr.stored is the type in memory. Nothing is known about a field but that: any store,
- * and any function that is called, can change it, because two names can stand for the same memory. */
+ * and any function that is called, can change it, because two names can stand for the same memory.
+ *
+ * ---- buffer fields
+ *
+ * A buffer field is a pointer to memory of the C program, and its length is a constant or another field. The C program sets both,
+ * and promises that neither changes while a call runs. So there are two kinds of authority, which have nothing to do with each other:
+ *   - The elements. Whether they can be changed says the 'mut' of the field, and nothing before it in the path: a state that can only be
+ *     read has buffers that can be written to, and one that can be changed has some that cannot.
+ *   - The pointer and the length. No program can change them, whatever the root is. There is no assignment for a pointer. The field with the
+ *     length, or the one of the state in which it is, is 'fixed': it is read-only, with all that is in it. All ways to change
+ *     something ask for the authority in the type of the place, and check_field takes it away there; an assignment to the length itself, whose
+ *     type is Int, asks for the mark. And a state with a buffer field is not plain, nor is one around it, so none is ever copied over.
+ *
+ * Still, nothing is remembered about a pointer or a length: each access and each argument reads them again, tests the index
+ * against what it has just read, and no preflight says anything about such an index. A function that gets the buffer as an argument has a
+ * pointer and a length of its own, and fast copies of its loops like for every parameter. */
 
 /* What a field or an element with this type in memory is used as. */
 static const Type *type_in(const Type *stored, bool writable) {
     if (stored->kind == TK_STORED) return stored->value;
     if (is_state(stored)) return writable ? stored->record->changing : stored;
-    return is_buffer(stored) ? buffer_type(stored->elem, writable, stored->size) : stored; /* Bool */
+    return is_array(stored) ? buffer_type(stored->elem, writable, stored->size) : stored; /* Bool, and a buffer field, which has its own 'mut' */
+}
+
+/* The part of a place that decides whether it can be changed: the last buffer field in it that is not the end, or else the root. */
+static const Expr *authority(const Expr *place) {
+    while (place->kind != E_VAR && !(place->kind != E_FIELD && is_buffer_field(place->a))) place = place->a;
+    return place->kind == E_VAR ? place : place->a;
+}
+
+/* For a message, after "cannot be changed": the field that says so if it is the length of a buffer field, or has it in it. */
+static const char *fixed_note(const Expr *place) {
+    if (place->kind != E_VAR && place->kind != E_FIELD && place->kind != E_INDEX && place->kind != E_SLICE) return ""; /* bytes(t) */
+    if (is_buffer_field(place)) return ""; /* only its own 'mut' matters */
+    Buf b = { 0 };
+    const Expr *const end = authority(place), *found = NULL;
+    for (const Expr *e = place; e != end; e = e->a)
+        if (e->kind == E_FIELD && e->member && e->member->fixed) found = e;
+    if (!found && end->kind == E_VAR && end->sym && end->sym->kind == K_REF && !is_buffer(end->type)) return fixed_note(end->sym->place);
+    if (found) add(&b, ": '%s' is the length of a buffer field, or has it in it, and only the C program changes that", place_name(found));
+    return found ? b.s : "";
 }
 
 /* e is a step to something with this type in memory. */
@@ -2669,7 +2833,7 @@ static const Type *check_move(Expr *e) {
     if (e->fn == B_COPY && is_buffer(t) && is_state(t->elem)) need_plain(t->elem, to->line, to->col, "copied");
     else if (!is_buffer(t) || !is_number(t->elem))
         fail(to->line, to->col, "argument 1 of %s must be a buffer of numbers but is %s", usage, t->name);
-    if (!t->writable) fail(to->line, to->col, "argument 1 of %s is %s, which cannot be changed", usage, t->name);
+    if (!t->writable) fail(to->line, to->col, "argument 1 of %s is %s, which cannot be changed%s", usage, t->name, fixed_note(to));
     if (e->fn == B_COPY) {
         const Type *got = check_place(from);
         settle(from, NULL);
@@ -2691,15 +2855,27 @@ static const Type *check_clear(Expr *e) {
     settle(to, NULL);
     if (!is_state(t))
         fail(to->line, to->col, "argument 1 of clear(state) must be a state but is %s%s", t->name,
-             !is_buffer(t) ? "" : is_state(t->elem) || is_buffer(t->elem) ? "; clear its states one by one" : "; fill(...) stores a number in all elements");
-    if (!t->writable) fail(to->line, to->col, "argument 1 of clear(state) is %s, which cannot be changed", t->name);
+             !is_buffer(t) || is_pointer(t->elem) ? "" : is_state(t->elem) || is_buffer(t->elem) ? "; clear its states one by one" : "; fill(...) stores a number in all elements");
+    if (!t->writable) fail(to->line, to->col, "argument 1 of clear(state) is %s, which cannot be changed%s", t->name, fixed_note(to));
     need_plain(t, to->line, to->col, "cleared");
     return e->type = &ty_none;
+}
+
+/* is_null(field) */
+static const Type *check_is_null(Expr *e) {
+    Expr *field = e->args[0];
+    const Type *t = check_place(field);
+    settle(field, NULL);
+    if (!is_buffer_field(field))
+        fail(field->line, field->col, "argument 1 of is_null(field) must be a buffer field of a state but is %s%s", t->name,
+             is_pointer(t) ? field->kind == E_SLICE ? ", a slice" : ", a parameter" : "");
+    return e->type = &ty_bool;
 }
 
 static const Type *check_call(Expr *e) {
     if (e->kind == E_CALL && (e->fn == B_COPY || e->fn == B_FILL)) return check_move(e);
     if (e->kind == E_CALL && e->fn == B_CLEAR) return check_clear(e);
+    if (e->kind == E_CALL && e->fn == B_IS_NULL) return check_is_null(e);
     const Fn *f = e->callee;
     const char *const usage = f ? f->usage : builtins[e->fn].usage;
     const bool any_buffer = !f && e->fn == B_LEN;
@@ -2716,9 +2892,9 @@ static const Type *check_call(Expr *e) {
         settle(arg, want);
         got = arg->type;
         if (any_buffer ? !is_buffer(got) : !accepts(want, got))
-            fail(arg->line, arg->col, "argument %d of %s must be %s but is %s%s", i + 1, usage,
+            fail(arg->line, arg->col, "argument %d of %s must be %s but is %s%s%s", i + 1, usage,
                  any_buffer ? "a Bytes or Samples parameter" : want == &ty_any_number && e->fn == B_MIN ? "Int" : want->name, got->name,
-                 any_buffer ? "; other buffers, such as F32[], have a length too" : view_hint(want, got));
+                 any_buffer ? "; other buffers, such as F32[], have a length too" : view_hint(want, got), !any_buffer && is_alike(want, got) ? fixed_note(arg) : "");
     }
     const Type *result = f ? f->ret : builtins[e->fn].result;
     const bool open = e->nargs > 0 && e->args[0]->type == &ty_open;
@@ -2746,8 +2922,10 @@ static const Type *check_field(Expr *e) {
     const int i = find_field(r, &e->name);
     if (i == r->fields.count)
         fail(e->name.line, e->name.col, "there is no field '%.*s' in %s", (int)e->name.len, e->name.s, r->usage);
-    const Type *type = member(&r->fields, i)->type;
-    return is_state(t) ? check_step(e, type, t->writable) : (e->type = type);
+    const Member *m = member(&r->fields, i);
+    if (is_record(t)) return e->type = m->type;
+    e->member = m;
+    return check_step(e, m->type, t->writable && !m->fixed);
 }
 
 static const Type *check_literal(Expr *e) {
@@ -2778,13 +2956,14 @@ static const Type *check_element(Expr *e) {
     if (index != &ty_int) fail(e->b->line, e->b->col, "an index must be Int but is %s", index->name);
     mark_lets(e->b);
     e->safe = e->b->lo >= 0 && e->b->hi < t->size;
+    if (is_array(t)) e->member = e->a->member;
     return check_step(e, t->elem, t->writable);
 }
 
 /* PLACE[from..to] */
 static const Type *check_slice(Expr *e) {
     const Type *t = check_buffer(e);
-    if (is_buffer(t->elem)) fail(e->line, e->col, "'%s' has arrays as elements, and there is no slice of those; a view stays in one of them", place_name(e->a));
+    if (is_buffer(t->elem)) fail(e->line, e->col, "'%s' has %s as elements, and there is no slice of those; a view stays in one of them", place_name(e->a), is_pointer(t->elem) ? "buffers" : "arrays");
     for (int i = 0; i < 2; i++) {
         Expr *end = i ? e->c : e->b;
         const Type *got = check_expr(end);
@@ -2826,7 +3005,7 @@ static const Type *check_open(Expr *e) {
     case E_INDEX: case E_FIELD:
         a = check_place(e);
         if (is_state(a)) fail(e->line, e->col, STATE_VALUE, place_name(e));
-        if (is_buffer(a)) fail(e->line, e->col, "'%s' is an array; use an element of it, its len, or pass it to a function", place_name(e));
+        if (is_buffer(a)) fail(e->line, e->col, "'%s' is %s; use an element of it, its len, or pass it to a function", place_name(e), is_pointer(a) ? "a buffer" : "an array");
         return a;
     case E_SLICE: fail(e->line, e->col, "a slice can only be passed to a function, for a buffer");
     case E_CALL: case E_FN_CALL:
@@ -3007,7 +3186,7 @@ static void check_target(Expr *e) {
     check_place(e);
 }
 
-/* The name of a state that is a parameter or a 'var'. */
+/* The name of a state that is a parameter, a 'var' or a 'ref'. */
 static bool is_state_name(const Expr *e) {
     const Sym *sym = e->kind == E_VAR ? lookup(&e->name) : NULL;
     return sym && is_state(sym->type);
@@ -3030,12 +3209,19 @@ static void check_assign(Stmt *s) {
     if (to->kind == E_FIELD && is_record(to->a->type))
         fail(to->line, to->col, "a record never changes, so its fields cannot be assigned; make a new one with 'let'");
     const Type *want = to->type, *owner = name || to->kind == E_VAR ? want : to->a->type; /* which says whether it can be changed */
+    if (is_buffer(want) && !name && is_pointer(innermost(want)))
+        fail(to->line, to->col, "'%s' is %s: only the C program sets the pointer and the length; copy(...) and fill(...) change elements", place_name(to), is_pointer(want) ? "a buffer field" : "an array of buffer fields");
     if (is_buffer(want) && !name) fail(to->line, to->col, "'%s' is an array and cannot be assigned as a whole; copy(...) and fill(...) change its elements", place_name(to));
-    if (!name && !owner->writable && !is_state(root(to)->type))
-        fail(to->line, to->col, "'%s' is %s, which cannot be changed; the type of a buffer that can be is mut %s[]", place_name(root(to)),
-             root(to)->type->name, root(to)->type->elem->name);
-    if (!name && !owner->writable)
-        fail(to->line, to->col, "'%s' is %s, which cannot be changed; the type of a state that can be is mut %s", place_name(root(to)), root(to)->type->name, root(to)->type->name);
+    if (!name && (!owner->writable || (to->member && to->member->fixed))) {
+        const Expr *const by = authority(to);
+        const char *const note = fixed_note(to);
+        if (*note) fail(to->line, to->col, "'%s' cannot be changed%s", place_name(to), note);
+        if (is_buffer(by->type))
+            fail(to->line, to->col, "'%s' is %s, which cannot be changed; the type of a buffer that can be is mut %s[]", place_name(by), by->type->name, by->type->elem->name);
+        if (by->sym->kind == K_REF)
+            fail(to->line, to->col, "'%s' names a %s that cannot be changed: the 'ref' goes through something that can only be read", place_name(by), by->type->name);
+        fail(to->line, to->col, "'%s' is %s, which cannot be changed; the type of a state that can be is mut %s", place_name(by), by->type->name, by->type->name);
+    }
     if (is_state(want)) {
         check_state_copy(s, want);
         return;
@@ -3061,6 +3247,20 @@ static void check_for(Stmt *s, const Type *start) {
     s->sym->hi = s->hi;
     check_block(s->then_body); /* it may run zero times, so its returns do not count */
     scope = old;
+}
+
+/* "ref" NAME "=" PLACE: a state in a state gets a name until the end of the block. The place is found once, now, and stays the same one:
+ * it is in the memory of the root, because no buffer field is on the way, and nothing can give the name another place. */
+static void check_ref(Stmt *s) {
+    Expr *const e = s->e;
+    const Type *t = e->kind == E_INDEX || e->kind == E_FIELD || e->kind == E_VAR || e->kind == E_SLICE ? check_place(e) : check_expr(e);
+    if (e->kind == E_VAR && is_state(t)) fail(e->line, e->col, "'%s' has a name already; a 'ref' names a state inside another one, such as m.trk[i]", place_name(e));
+    if (!is_state(t)) fail(e->line, e->col, "a 'ref' names a state inside another one, such as m.trk[i], but this is %s", t->name);
+    for (const Expr *x = e; x->kind != E_VAR; x = x->a)
+        if (x->kind == E_INDEX && is_pointer(x->a->type))
+            fail(e->line, e->col, "a 'ref' goes through the fields and arrays of a state, but '%s' is a buffer", place_name(x->a));
+    s->sym = define(&s->name, t, K_REF);
+    s->sym->place = e;
 }
 
 /* A call as a statement: of a function without a result, or of one with a result after "drop". */
@@ -3096,6 +3296,9 @@ static Flow check_block(Stmt *s) {
         case S_CALL: case S_DROP:
             check_call_stmt(s->e, s->kind == S_DROP);
             continue;
+        case S_REF:
+            check_ref(s);
+            continue;
         default:
             break;
         }
@@ -3123,7 +3326,7 @@ static Flow check_block(Stmt *s) {
             s->prev = last_let;
             last_let = s;
             break;
-        case S_ASSIGN: case S_BREAK: case S_CONTINUE: case S_CALL: case S_DROP: /* done above */
+        case S_ASSIGN: case S_BREAK: case S_CONTINUE: case S_CALL: case S_DROP: case S_REF: /* done above */
             break;
         case S_FOR:
             check_for(s, t);
@@ -3514,6 +3717,9 @@ static const struct { const char *name, *code; } helpers[NHELPERS] = {
         "    if ((hi > 0) != (v < n)) return hi > 0 ? INT64_MIN : b;\n"
         "    return v < b ? v : b;\n"
         "}\n" },
+    [H_EXTENT] = { "extent",
+        "/* How many elements a buffer in a state has: none if its pointer is NULL or its length is negative. */\n"
+        "static int64_t ok_extent(const void *p, int64_t n) { return p && n > 0 ? n : 0; }\n" },
 };
 
 typedef struct {
@@ -3690,7 +3896,7 @@ static bool is_path(const Expr *e) {
     return e->kind == E_INDEX && (e->a->kind != E_VAR || e->stored->kind != TK_STORED);
 }
 
-/* The length of the buffer that is at a place. */
+/* The length of the buffer that is at a place and is not a buffer field: for these see "paths in C". */
 static const char *length(const Expr *e) {
     if (e->type->size > 0) return int_constant(e->type->size);
     return text("ok_n_%.*s", (int)e->name.len, e->name.s);
@@ -4130,6 +4336,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         if (is_path(e)) preflight_expr(e->a, false, in);
         a = preflight_expr(e->b, true, in);
         if (e->safe) pre.valid++;
+        else if (is_buffer_field(e->a)) pre.open++; /* its length is read again each time; see "buffer fields" */
         else prove_index(e, &a, in);
         if (e->safe || e->proven == pre.id) group_element(e);
         return e->type == &ty_int ? known_range(e) : no_range();
@@ -4287,7 +4494,7 @@ static void preflight_block(Stmt *s, int in) {
             preflight_expr(s->e, false, in);
             preflight_block(s->then_body, in);
             break;
-        case S_RETURN: case S_CALL: case S_DROP:
+        case S_RETURN: case S_CALL: case S_DROP: case S_REF:
             if (s->e) preflight_expr(s->e, false, in);
             break;
         case S_BREAK: case S_CONTINUE: /* the ranges cover all passes, also those that do not run */
@@ -4436,8 +4643,22 @@ static const char *widen(const char *operand, int in) {
  *
  * A path is one C member access: ok_p_m->f_track[ok_v_i].f_gain. Before it, all indexes in it are computed, from left to
  * right, and then tested, again from left to right. (Between the two there may be more to compute: the value of
- * an assignment, the ends of a slice.) So neither a value nor an address is formed with an index that is not valid. */
+ * an assignment, the ends of a slice.) So neither a value nor an address is formed with an index that is not valid.
+ *
+ * At an index of a buffer field, the pointer and the length go to temporaries, once all that is before them has been tested. The index is
+ * tested against that length, and the path goes on from that pointer:
+ *     float *const ok_t1 = ok_p_m->f_out[ok_v_b];
+ *     const int64_t ok_t2 = ok_extent(ok_t1, ok_p_m->f_frames);
+ *     if (ok_v_i < 0 || ok_v_i >= ok_t2) return OK_INDEX;
+ *     const float ok_t3 = ok_t1[ok_v_i];
+ * These temporaries are for this one access or argument, and are never used again. */
 typedef struct { const char *index[MAX_STEPS]; int n; } Steps;
+
+/* The C of a place, and of the struct in which the last field of it is, up to the name of a field: "ok_p_m->" */
+typedef struct { const char *c, *owner; } Where;
+
+/* What an argument for a buffer is; see "views". */
+typedef struct { const char *p, *n; } View;
 
 static void gen_steps(const Expr *e, Steps *s, int in) {
     if (e->kind == E_VAR) return;
@@ -4445,36 +4666,44 @@ static void gen_steps(const Expr *e, Steps *s, int in) {
     if (e->kind == E_INDEX) s->index[s->n++] = gen_expr(e->b, in);
 }
 
-/* Tests the indexes in e. Returns how many there are. */
-static int put_steps(const Expr *e, const Steps *s, int in) {
-    if (e->kind == E_VAR) return 0;
-    const int n = put_steps(e->a, s, in);
-    if (e->kind != E_INDEX) return n;
-    if (!is_valid_index(e)) put_trap(ST_INDEX, in, "%s < 0 || %s >= %s", s->index[n], s->index[n], length(e->a));
-    return n + 1;
+/* The C name of a pointer to a state, if e is the name of a parameter or a 'ref'; else NULL. */
+static const char *state_pointer(const Expr *e) {
+    if (e->kind != E_VAR || !is_state(e->type) || (e->sym->kind != K_PARAM && e->sym->kind != K_REF)) return NULL;
+    return text(e->sym->kind == K_REF ? "ok_v_%.*s" : "ok_p_%.*s", (int)e->name.len, e->name.s);
 }
 
-/* The place in C. n is the number of its indexes. */
-static const char *step_text(const Expr *e, const Steps *s, int n) {
-    if (e->kind == E_INDEX) return text("%s[%s]", step_text(e->a, s, n - 1), s->index[n - 1]);
-    const bool behind = e->kind == E_FIELD && e->a->kind == E_VAR && e->a->sym->kind == K_PARAM; /* a pointer */
-    if (behind) return text("ok_p_%.*s->f_%.*s", (int)e->a->name.len, e->a->name.s, (int)e->name.len, e->name.s);
-    if (e->kind == E_FIELD) return text("%s.f_%.*s", step_text(e->a, s, n), (int)e->name.len, e->name.s);
-    return is_state(e->type) && e->sym->kind == K_PARAM ? text("(*ok_p_%.*s)", (int)e->name.len, e->name.s) : place(e);
+/* The pointer and the length that are in a buffer field now. */
+static View load_buffer(const Expr *field, const Where *at, int in) {
+    const char *const p = new_temp(), *const n = new_temp(), *const c = field->member->c_length;
+    put_at(in, "%sconst %s = %s;\n", field->type->c, p, at->c);
+    put_at(in, "const int64_t %s = ok_%s(%s, %s%s);\n", n, use(H_EXTENT), p, *c == 'f' ? at->owner : "", c);
+    return (View){ p, n };
+}
+
+/* Tests the indexes in e, from the root on, and gives the place in C. *n counts the indexes. */
+static Where put_steps(const Expr *e, const Steps *s, int *n, int in) {
+    if (e->kind == E_VAR) return (Where){ state_pointer(e) ? text("(*%s)", state_pointer(e)) : place(e), NULL };
+    const Where a = put_steps(e->a, s, n, in);
+    if (e->kind == E_FIELD) {
+        const char *const owner = state_pointer(e->a) ? text("%s->", state_pointer(e->a)) : text("%s.", a.c);
+        return (Where){ text("%sf_%.*s", owner, (int)e->name.len, e->name.s), owner };
+    }
+    const char *const index = s->index[(*n)++];
+    const View v = is_buffer_field(e->a) ? load_buffer(e->a, &a, in) : (View){ a.c, length(e->a) };
+    if (!is_valid_index(e)) put_trap(ST_INDEX, in, "%s < 0 || %s >= %s", index, index, v.n);
+    return (Where){ text("%s[%s]", v.p, index), a.owner };
 }
 
 /* All of it, for a place that is read, or that is an argument. */
-static const char *gen_place(const Expr *e, int in) {
+static Where gen_place(const Expr *e, int in) {
     Steps s = { .n = 0 };
+    int n = 0;
     gen_steps(e, &s, in);
-    return step_text(e, &s, put_steps(e, &s, in));
+    return put_steps(e, &s, &n, in);
 }
 
 /* The address of a state at a place, which is this in C. */
-static const char *pointer_to(const Expr *e, const char *where) {
-    if (e->kind == E_VAR && e->sym->kind == K_PARAM) return text("ok_p_%.*s", (int)e->name.len, e->name.s);
-    return text("&%s", where);
-}
+static const char *pointer_to(const Expr *e, const char *where) { return state_pointer(e) ? state_pointer(e) : text("&%s", where); }
 
 /* The number or the Bool at a place in memory now, in a temporary. So a later store or call does not change it. */
 static const char *load(const Expr *e, const char *where, int in) {
@@ -4490,9 +4719,8 @@ static const char *load(const Expr *e, const char *where, int in) {
  * computed and checked before the next argument, and the pointer comes after the check.
  * An empty buffer can be NULL, and C has no NULL + 0; but then a valid slice of it starts at 0.
  * Without 'pointer', for len, there is only the length, and it is an int64_t: the checker knows no range of it, so nobody
- * who compares it expects the int32_t that the end of a slice can be. */
-typedef struct { const char *p, *n; } View;
-
+ * who compares it expects the int32_t that the end of a slice can be. (That of a buffer field is an int64_t too. It has a range, that of the
+ * field with the length; an int64_t is never too narrow.) */
 static View gen_view(const Expr *e, bool pointer, int in) {
     if (e->kind == E_CALL) { /* bytes(t) */
         const char *t = gen_expr(e->args[0], in), *n = new_temp();
@@ -4503,11 +4731,13 @@ static View gen_view(const Expr *e, bool pointer, int in) {
     Steps s = { .n = 0 };
     gen_steps(whole, &s, in);
     const char *from = whole == e ? NULL : gen_expr(e->b, in), *to = whole == e ? NULL : gen_expr(e->c, in);
-    const int n_steps = put_steps(whole, &s, in);
-    const char *const p = pointer ? step_text(whole, &s, n_steps) : NULL;
+    int n_steps = 0;
+    const Where at = pointer || whole->kind != E_VAR ? put_steps(whole, &s, &n_steps, in) : (Where){ NULL, NULL };
+    const View all = is_buffer_field(whole) ? load_buffer(whole, &at, in) : (View){ pointer ? at.c : NULL, length(whole) };
+    const char *const p = all.p;
     for (int i = 0; i < n_steps && !pointer; i++) put_at(in, "(void)%s;\n", s.index[i]); /* nobody needs one that is not tested */
-    if (whole == e) return (View){ p, length(e) };
-    put_checked(in, "ok_%s(%s, %s, %s)", use(H_SLICE), length(e->a), from, to);
+    if (whole == e) return all;
+    put_checked(in, "ok_%s(%s, %s, %s)", use(H_SLICE), all.n, from, to);
     /* An operand must not look like an int32_t, nor like a constant that does not fit one: see the comparisons in gen_expr. */
     if (is_constant(e->b) && e->b->lo == 0) return (View){ p, pointer || (e->c->kind == E_INT) == is_small(e->c) ? to : widen(to, in) };
     const char *start = new_temp(), *n = new_temp();
@@ -4521,7 +4751,7 @@ static View gen_view(const Expr *e, bool pointer, int in) {
 /* An argument as it stands in the C call. The type is that of the parameter. A record
  * is always in a C variable, and the callee only reads it. */
 static const char *gen_arg(const Expr *e, const Type *type, int in) {
-    if (is_state(type)) return pointer_to(e, gen_place(e, in));
+    if (is_state(type)) return pointer_to(e, gen_place(e, in).c);
     if (is_buffer(type)) {
         const View v = gen_view(e, true, in);
         return text("%s, %s", v.p, v.n);
@@ -4635,6 +4865,11 @@ static const char *gen_call(const Expr *e, int in) {
         return NULL;
     }
     if (e->fn == B_LEN) return gen_view(e->args[0], false, in).n;
+    if (e->fn == B_IS_NULL) { /* a pointer can be NULL while its length is not 0 */
+        const char *const field = gen_place(e->args[0], in).c, *const null = new_temp();
+        put_at(in, "const bool %s = %s == NULL;\n", null, field);
+        return null;
+    }
     if (e->fn == B_COPY || e->fn == B_FILL) {
         gen_move(e, in);
         return NULL;
@@ -4810,7 +5045,7 @@ static const char *gen_expr(const Expr *e, int in) {
     case E_INT: return int_constant(e->ival);
     case E_BOOL: return e->ival ? "true" : "false";
     case E_VAR: return place(e);
-    case E_FIELD: return is_path(e) ? load(e, gen_place(e, in), in) : place(e);
+    case E_FIELD: return is_path(e) ? load(e, gen_place(e, in).c, in) : place(e);
     case E_CALL: return gen_call(e, in);
     case E_FN_CALL: return gen_fn_call(e, in);
     case E_RECORD: return gen_literal(e, in);
@@ -4847,7 +5082,7 @@ static const char *gen_expr(const Expr *e, int in) {
         put_at(in, "}\n");
         return t;
     case E_INDEX:
-        if (is_path(e)) return load(e, gen_place(e, in), in);
+        if (is_path(e)) return load(e, gen_place(e, in).c, in);
         b = gen_index(e, in);
         if (is_valid_index(e)) return load(e, element(e, b, in), in);
         t = new_temp();
@@ -4977,20 +5212,21 @@ static void gen_while(Stmt *s, int in) {
  * reason for a warning. Two places of one type are the same or do not overlap, so C can copy them. */
 static void gen_path_assign(const Expr *to, const Expr *e, int in) {
     Steps s = { .n = 0 };
+    int n = 0;
     gen_steps(to, &s, in);
     const char *value;
     if (is_state(to->type)) {
-        const char *const p = pointer_to(e, gen_place(e, in));
+        const char *const p = pointer_to(e, gen_place(e, in).c);
         value = new_temp();
-        const int n = put_steps(to, &s, in);
+        const Where target = put_steps(to, &s, &n, in);
         put_at(in, "const %s*const %s = %s;\n", to->type->c, value, p);
-        put_at(in, "%s = *%s;\n", step_text(to, &s, n), value);
+        put_at(in, "%s = *%s;\n", target.c, value);
         return;
     }
     value = gen_expr(e, in);
-    const int n = put_steps(to, &s, in);
+    const Where target = put_steps(to, &s, &n, in);
     put_narrow(to->stored, e, value, in);
-    put_at(in, "%s = %s%s;\n", step_text(to, &s, n), to->stored->cast ? to->stored->cast : "", value);
+    put_at(in, "%s = %s%s;\n", target.c, to->stored->cast ? to->stored->cast : "", value);
 }
 
 /* The index of the target, then the value, then the check of both, then the store. */
@@ -5039,6 +5275,13 @@ static void gen_let(const Stmt *s, int in) {
     put_at(in, "(void)%s;\n", name);
 }
 
+/* A pointer to the state, which the indexes in the path have reached once. */
+static void gen_ref(const Stmt *s, int in) {
+    const char *const name = variable(&s->name), *const p = pointer_to(s->e, gen_place(s->e, in).c);
+    put_at(in, "%s%s*const %s = %s;\n", s->e->type->writable ? "" : "const ", s->e->type->c, name, p);
+    put_at(in, "(void)%s;\n", name);
+}
+
 static void gen_block(Stmt *s, int in) {
     for (; s; s = s->next) {
         Operand *const mark = operands;
@@ -5046,6 +5289,9 @@ static void gen_block(Stmt *s, int in) {
         switch (s->kind) {
         case S_LET: case S_VAR:
             gen_let(s, in);
+            break;
+        case S_REF:
+            gen_ref(s, in);
             break;
         case S_RETURN:
             value = s->e ? gen_expr(s->e, in) : NULL;
@@ -5110,26 +5356,34 @@ static void print_c_signature(const Fn *f) {
 
 /* A field of a C struct. */
 static void print_field(const Member *m) {
-    const Type *t = m->type;
-    while (is_buffer(t)) t = t->elem;
-    printf("    %sf_%.*s", t->c, (int)m->name.len, m->name.s);
-    for (t = m->type; is_buffer(t); t = t->elem) printf("[%" PRId64 "]", t->size);
+    printf("    %sf_%.*s", innermost(m->type)->c, (int)m->name.len, m->name.s);
+    for (const Type *t = m->type; is_array(t); t = t->elem) printf("[%" PRId64 "]", t->size);
     puts(";");
+}
+
+/* A number of bytes, where a pointer has 8 of them and where it has 4. */
+static void print_bytes(int64_t n, int64_t n32) {
+    if (n == n32) printf("%" PRId64, n);
+    else printf("(sizeof(void *) == 8 ? %" PRId64 " : %" PRId64 ")", n, n32);
 }
 
 /* The C type of a state. ok relies on its size, and C code on both sides on all of it, so the C compiler has to agree with
  * parse_state about the layout. */
 static void print_state(const Record *r) {
     const char *name = r->type->name;
-    int64_t at = 0;
+    int64_t at = 0, at32 = 0;
     printf("/* state %s */\n#ifndef OK_ST_%s\n#define OK_ST_%s 0x%016" PRIx64 "u\ntypedef struct ok_st_%s {\n", r->usage, name, name, r->shape, name);
     for (int i = 0; i < r->fields.count; i++) print_field(member(&r->fields, i));
-    printf("} ok_st_%s;\nOK_LAYOUT(sizeof(ok_st_%s) == %d", name, name, r->type->bytes);
+    printf("} ok_st_%s;\nOK_LAYOUT(sizeof(ok_st_%s) == ", name, name);
+    print_bytes(r->type->bytes, r->type->bytes32);
     for (int i = 0; i < r->fields.count; i++) {
         const Member *m = member(&r->fields, i);
         at = aligned(at, m->type->align);
-        printf("\n    && offsetof(ok_st_%s, f_%.*s) == %" PRId64, name, (int)m->name.len, m->name.s, at);
+        at32 = aligned(at32, m->type->align32);
+        printf("\n    && offsetof(ok_st_%s, f_%.*s) == ", name, (int)m->name.len, m->name.s);
+        print_bytes(at, at32);
         at += m->type->bytes;
+        at32 += m->type->bytes32;
     }
     printf(", \"OkLang needs another layout of state %s\");\n#elif OK_ST_%s != 0x%016" PRIx64 "u\n", name, name, r->shape);
     printf("#error \"another OkLang file declares state %s with other fields\"\n#endif\n\n", name);

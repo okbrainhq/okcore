@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of states (L4 without buffer fields and ref), with src/ok.c: python3 tests/v8/states.py
+"""Tests of states (L4; buffer fields and ref are in buffer_fields.py), with src/ok.c: python3 tests/v8/states.py
 
   - programs that must be refused, for every rule of L4, and those that must not (state_cases.py),
   - states that count as not plain: no way to copy, clear or declare them (condition K3a-1),
@@ -74,7 +74,8 @@ class Tests(buffers.Tests):
         self.compile_module("root", ["-O2"])
 
     def not_plain(self):
-        """Condition K3a-1. No state has a handle, a buffer or a C struct yet, so a build of the compiler takes some by their names for one that has."""
+        """Condition K3a-1. No state has a handle or a C struct yet, so a build of the compiler takes some by their names for one that has. Buffer fields
+        need no such build: see not_plain in buffer_fields.py."""
         opaque = self.tmp / f"{self.name()}-opaque"
         build(*C_FLAGS, *SANITIZE, *BUILDS[self.name()][0], '-DOKLANG_NOT_PLAIN="Opaque"', "-o", opaque, v8.ROOT / "src" / "ok.c")
         now, self.ok = self.ok, opaque
