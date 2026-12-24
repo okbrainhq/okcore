@@ -525,7 +525,7 @@ fn run(d: mut Deck, b: deck_block) {
 
 | Declaration | Meaning |
 |---|---|
-| `include "deck/deck.h";` | the C of this program, and its header, have an `#include` with this path |
+| `include "deck/deck.h";` | the C of this program, and its header, have an `#include` with this path. The header must leave the compiler's options as it found them, see [GCC 14 to 16](#gcc-14-to-16) |
 | `extern const NAME = VALUE;` | an `Int` constant that C has too, as a macro or in an `enum`. Used like every other [constant](#constants), also as a size |
 | `extern state NAME { ... }` | **a view** of `struct NAME`, which C defines: some of its members, in any order |
 | `state NAME as TAG { ... }` | an ordinary [state](#states) that is `struct TAG` in C, which no header defines. Its fields have their own names there, without `f_` |
@@ -1072,13 +1072,19 @@ All releases of GCC from 14.1 to 16.2 have an error (GCC PR tree-optimization/12
 OkLang terms: after `x[1..len(x)]`, `x[0..1]` or an unused `x[0]`, an index such as `min(1, len(x) - 1)` was read or written in front of
 an empty buffer, and the function returned 0 and not 3. It is an error of plain C, so other C can have it too.
 
-- **The emitted C protects itself.** For these versions of GCC it has a `#pragma GCC optimize` with `wrapv` and `wrapv-pointer` behind its includes, and
+- **The emitted C protects itself.** For these versions of GCC it has a `#pragma GCC optimize` with `wrapv` and `wrapv-pointer` behind its own includes, and
   with them GCC does not make this error. They change no result: the C never relies on a signed overflow. Other compilers skip these lines.
-- **Build the emitted `.c` as a file of its own** and do not `#include` it in other C: then the options reach nothing else, in particular
-  no host function. For the same reason the header does not have them.
+- **It also reaches the `static inline` functions of the C headers that the program names with [`include`](#what-c-declares),** in this one file. The block stands before these headers and
+  once more behind them. So such a function is protected here, and GCC can inline it into the emitted functions. In other C that includes the same header it is not protected.
+- **A header must leave GCC's options as it found them:** put `#pragma GCC push_options` before a change and `pop_options` behind it. If a header ends with `#pragma GCC reset_options`
+  or `#pragma GCC optimize ("no-wrapv")`, the second block still protects the emitted functions, but not functions in headers that come after that one, and those may not be inlined.
+- **A header that is forced in is not covered.** With `gcc -include file.h`, where `file.h` is the one of `ok header`, the C headers of the program are read before the block, and their guards skip them later.
+  Such a build needs both options on the command line.
+- **Build the emitted `.c` as a file of its own** and do not `#include` it in other C: then the options reach no other C file, in particular
+  no host function that is defined in one. For the same reason the header of `ok header` does not have them. Define host functions in a `.c` file, and not `static inline` in a header that the program includes: GCC then warns that
+  the options of the two declarations are not the same.
 - **All other C needs `-fwrapv -fwrapv-pointer`** with these versions: host functions, the C that calls OkLang, and C that an `ok` without this block has emitted.
-  GCC's manual calls such a pragma a means for debugging. And with the pragma alone, GCC does not inline a `static inline` function of a header that is included before it into the emitted functions; with
-  both options on the command line it does. So give both to the emitted C as well, where you control the build:
+  GCC's manual calls such a pragma a means for debugging. So give both to the emitted C as well, where you control the build:
 
 ```
 gcc -std=c11 -O3 -ffp-contract=off -fwrapv -fwrapv-pointer -DOK_NO_MAIN -c file.c
