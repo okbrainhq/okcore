@@ -10,7 +10,7 @@ All that name K3c, or L10, in the five files of the task; first the list, so tha
 
 | Condition | Where it is met |
 |---|---|
-| **Proposal, row K3c:** every negative test of L10, on both compilers and for macOS types | `VIEWS` and `CONSTANTS` in `view_cases.py`: 132, of which 109 are wrong. `views` compiles the C and the header with `$CC` (GCC and Clang) and the header as C++; `targets` compiles all of them for arm64 and x86-64 macOS and for a target with 32 bits |
+| **Proposal, row K3c:** every negative test of L10, on both compilers and for macOS types | `VIEWS` and `CONSTANTS` in `view_cases.py`: 151, of which 127 are wrong. `views` compiles the C and the header with `$CC` (GCC and Clang) and the header as C++; `targets` compiles all of them for arm64 and x86-64 macOS and for a target with 32 bits |
 | L10, tests: wrong width, wrong dimension, `const`, `_Atomic`, `volatile`, bit-field, union members, `size_t` as `U64`, forged includes | the same; `size_t` as `U64` is in `TARGETS`: Linux accepts it, macOS and 32 bits do not. Includes: 33 refused ones in `DECLARATIONS` |
 | **Astra v2, K3c:** address, size, base and offset alignment | `print_view`: `OK_IS` on the address, `OK_SIZE`, two alignments. Cases: packed structs with one member at 0, `packed, aligned(2)`, `#pragma pack` |
 | singleton flexible member | `float a[]` alone in a view, with one and two dimensions: "incomplete type" from both compilers. The `sizeof` for each field does it; without it Clang accepts one |
@@ -30,6 +30,37 @@ All that name K3c, or L10, in the five files of the task; first the list, so tha
 | one view, and an explicit mapping of constants | a struct has one state in a program: `parse_tag` (also `as`); two headers with different views of one struct stop the C compiler (`OK_VIEW_`). Over several units: `ok graph`, K4a |
 | **Astra G0-K2c, K3c:** "unchanged", the same list | above |
 | **Fable G0:** no condition names K3c. P7-G0-1 and K3d-G0 are about kernels behind states | `same_loops`: the three kernels called with a view's buffer fields are the same C as with buffers, and vectorized |
+
+### The conditions on `const` (reviews of 2026-12-24, both for `rate: const U32`)
+
+`src/ok.c` did not have to change for any of them. The entry in the proposal is `proposals/v0.8/ADDENDA.md`, A1.
+
+| Condition | Where it is met |
+|---|---|
+| **Astra 1, Fable 3:** only in an `extern state`, once, after `:` and before the `mut` of a buffer field | `parse_field_type`, the only place that knows the word there. 61 more refused programs in `DECLARATIONS` and `FUNCTIONS`: `mut const`, twice, `mut` on seven types that are no buffer (each with and without `const`), `const` at every other place in a field; in a `state`, a `state … as`, a record, a constant, a table, a parameter, a result, a `let`, a `var`, a `host fn` |
+| **Astra 1:** the exact type of the address, all dimensions, both directions of a mismatch; no volatile, atomic or bit-field | `member_types`: 3,016 members, 256 of them right. 14 types with 0 to 3 dimensions and 6 qualifiers, against a view with and without `const`; other dimensions with `const` on both sides or on none; pointers to 6 types with 3 qualifiers behind the pointer and 6 of the pointer, against the 4 ways to write the field. The C compiler has to name exactly the wrong ones, in the C and in the header. `VIEWS` has const bit-fields, flexible members and unions, and a const that comes from a typedef |
+| **Astra 1:** `fixed` protects inline storage, nested fields and arrays too, against a `ref`, slices, `copy` and `fill`, `mut` arguments | `routes`: up to 102 statements on each of 17 ways to a view (a parameter, a state, an array, behind a pointer, a `ref`, two of them, a view in a view), with the word on the member and on a whole view inside another: 1,678 refused programs, each with "is const in C". Without the word, `ok check` takes all of them, so nothing else refuses them |
+| **Astra 1:** a protected length need not be const in C | `length` in `PROTECTED`, `VIEW_C` |
+| **Fable 2:** no right to keep a value | "Two reads" below; `hosts` and `const_is_no_promise` |
+| **Fable 1, Astra 2:** the three lines side by side; `Size`, `Char` and `Void[]` | guide, "Const members" |
+| **Fable 4:** a sentence for L10 | `ADDENDA.md`, A1 |
+
+**Two reads.** `let a = d.rate; drop vh_tick(h); return a * 1000 + d.rate;` with `rate: const U32`, from both emitters:
+
+```c
+    const int64_t ok_t1 = ok_p_d->rate;
+    int64_t const ok_v_a = ok_t1;
+    (void)ok_v_a;
+    int64_t ok_t2 = 0;
+    if (ok_host_vh_tick(ok_v_h, &ok_t2) != 0) return OK_HOST;
+    (void)ok_t2;
+    const int64_t ok_t3 = (int64_t)ok_v_a * (int64_t)INT64_C(1000);
+    const int64_t ok_t4 = ok_p_d->rate;
+```
+
+`view_host.c` changes the const members in `vh_tick`: a number, a `Bool`, an array, a const struct, an index and a `Size`, read before and after, in a `ref` and in loops. An index is tested with the new number (status 3), and so is a `Size` (4).
+The struct is from `malloc`, where C allows this: only an object that is *defined* with a const type must not change. `const_is_no_promise` compares the C of 42 programs with the C without the word: the
+functions are the same bytes, but for `const` in the type of a `ref` to a const member.
 
 **What K3b handed over:** `Size` as a length (`ok_size_extent`), `Void[]` and `Char[]` as elements, the C name of a field (`field_name`, the only place that knows `f_`), and `Member.fixed` for const members.
 
@@ -69,7 +100,7 @@ OK_LAYOUT(OK_APART(struct t, p, b)
 ## Where the text was open, and what I chose
 
 1. **How a view says that a member is const.** L10 only says that such a member "matches only `const T *` and is then read-only in the view", and `ok` cannot see it. So the view says it: `rate: const U32`. A const member without the word is refused by the C compiler, and the word without a const member too. This is the one bit of syntax that the proposal does not have. The other reading, to accept both and to leave it to
-   the C compiler whether a store compiles, loses a check: a pointer to a const member that is passed as `mut` is only a warning in C.
+   the C compiler whether a store compiles, loses a check: a pointer to a const member that is passed as `mut` is only a warning in C. **Approved by both reviewers on 2026-12-24**, see above.
 2. **`const` on a buffer field** is about the pointer (`float *const p`), since `mut` is about the elements.
 3. **A name for `Size`, `Char` and `Void`** is only there below the first `include`, `extern` or `as` of a program, as `clear` is below a state. Records of these names come first (L24.2). So no older program has another message.
 4. **Where these types can be:** fields of all states (the structs of all are shared with C) and elements of buffer parameters. Not in `var` arrays, tables, records and values.
@@ -84,7 +115,7 @@ OK_LAYOUT(OK_APART(struct t, p, b)
 13. **One state for one struct** in a program, whether `extern` or `as`. The same path in two `include` lines is no error.
 14. **`struct NAME` needs the tag:** a `typedef struct { … } NAME;` cannot be viewed. BreadMix's public structs all have one.
 15. **A header without a function:** views and constants can be a module of their own, without a function, as records can.
-16. **The place of the `#include` lines** is after the ones that `ok` writes. K2d puts its block after them, too, and has to come after both.
+16. **The place of the `#include` lines** is after the ones that `ok` writes. K2d puts its block after them, too. Both reviewers have decided on 2026-12-24 that the block comes before the lines of the program and again behind them: stage two.
 
 Nothing in L10 was found to be contradictory.
 
@@ -101,15 +132,20 @@ Nothing in L10 was found to be contradictory.
 
 `make test` and `make fuzz` run them for both emitters, with sanitizers, `-O2` and `-O3`, with the builtin and the portable helpers.
 
-- **`views.py`** with `view_cases.py`: 136 refused declarations, 53 arguments, and 73 statements that would change a length or a const member by some route, or copy a view; the views and constants above; the layout of 85 structs; 54 functions written twice; `Size` and `Char` at their ends and beyond; what is in the C; warnings; limits, each with one more; the example of the guide; changed programs.
+- **`views.py`** with `view_cases.py`: 197 refused declarations, 53 arguments, and 73 statements that would change a length or a const member by some route, or copy a view; the views and constants above; the layout of 85 structs; 54 functions written twice; `Size` and `Char` at their ends and beyond; what is in the C; warnings; limits, each with one more; the example of the guide; changed programs.
 - **`view_model.py`** is the reference. It extends `field_model.py`: `States.fields` has all members of a C struct in the order of C, `States.view` what the program sees. Hidden members have random contents and are compared like everything else, so a store that hits one is found.
 - **`random_views.py`:** the programs of `random_fields.py`, whose states are now views with up to four hidden members, in another order, some const, some as `as`, next to ordinary ones; a C header for each program. `Char` and `Void` buffers go to functions with a `U8[]`, and numbers of all integer types to ones with a `Char[]` or a `Void[]`.
 - **`views.ok` with `views.h` and `views.c`:** a mixer as BreadMix will write it, against the same in C, all bytes equal in 300 blocks: messages with unions, a block with up to 14 outputs that share buffers or are `NULL`, meters with an `enum`, names, spans of a ring; `struct mx_mixer` is only declared in the header and defined by the program.
+- **`view_host.ok` with `view_host.h` and `view_host.c`:** const members that C changes during a call, and a host function with a view as `mut` and as read-only, a `Char[]`, `mut Char[]`, `Void[]`, `mut Void[]`,
+  `Size[]` and `mut Size[]`: every pointer and length that C gets, slices, a `NULL`, a length that is no `Int`, what C stores, and a failure of the host.
 - **`small`:** a program without a C library that runs with a 32-bit `size_t` (`-m32`). If such programs do not run on a machine, the test says so.
 
 **Planted faults:** 96 in the new parts of `ok.c`, one at a time, against `views.py` and, if that found nothing, `random_views.py`, with Clang. The first run found 89, one of them only with a random program: a length in a state inside whose fields have other names in C than those around it. The other 7 were gaps, and there are tests for them now: a store to a `Size` that is known not to be negative, on 32 bits (two); the lower end of the range of a `Size`, which decides whether a division by it is tested;
 a state that is not plain only because of the view in it; the pointer for two neighbours in a `Char[]`; and constants and headers in the guard of a header (two). So 96 are found, and none changes nothing.
 Many are stopped by the C compiler and not by a wrong result, since an assertion or a type is what they break.
+
+**Stage 1.5:** 24 more, all about `const` and the host function, one at a time against `views.py` with Clang: 24 are found. Three of them only by the tests of this stage: `const` lost for an array with three dimensions, a const value that is read
+again where the program has read it already, and one that is kept over a call.
 
 One fault of my own came up in `views.py`: `fill(m.name, 200)` for an array of `Char` had a cast without parentheses, `(uint8_t *)p->name[k] = …`, which no C compiler takes. The random programs had no `fill` or `copy` of `Char` and `Size`; they do now.
 
@@ -149,5 +185,16 @@ The numbers are exit statuses. `tests/fuzz.py` takes `CC` as the name of one pro
 
 With plain GCC, only the new tests ran: `views.py`, and `random_views.py` with 300 programs for each emitter, seed 1: exit status 0. That says nothing about the known failure in `random_fields.py`.
 
-**Stage two:** `git rebase --onto oklang-v08 df1308c` once K2d and K3b are merged, then all targets with plain GCC and with Clang. To add there: a host function with a view, a `Char[]`, a `mut Void[]` and a `mut Size[]`, which I ran by hand with both compilers and sanitizers.
+**Stage two:** `git rebase --onto oklang-v08 df1308c` once K2d and K3b are merged, then all targets with plain GCC and with Clang. The rest of its work is in the reviews of the block of K2d.
 
+## Stage 1.5
+
+Only tests, the guide and `ADDENDA.md`; `src/ok.c` is that of `cb928b5`, so the C of every program is, too, and what the gate above says about older programs stays true. The full gate is part of stage two.
+
+The tests that were touched ran in clean copies of `db2a898` (this file is the only change after it), with Clang 23.1.5 and with plain GCC 16.2.1, without extra flags. Exit statuses:
+
+| | Clang | GCC |
+|---|---|---|
+| `views.py`, as in `make test` | 0 | 0 |
+| `views.py --rounds 600 --seed 1`, as in `make fuzz` | 0 | 0 |
+| `random_views.py`, for `ok` and for `ok-opt` (not touched) | 0, 0 | 0, 0 |
