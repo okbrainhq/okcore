@@ -8,7 +8,8 @@ EXTRA = [b"0", b"1", b"-", b"(", b")", b"{", b"}", b"[", b"]", b".", b"..", b","
          b"|", b"^", b"~", b"<<", b">>", b"0x1F", b"break;", b"continue;", b"drop ", b"const ", b"const X = 1;\n", b"wrap_add", b"min(1, 2);", b"return;",
          b"1.5", b"0.0", b"1e-10", b"2e3", b"1e400", b"e5", b"F32", b"F64", b"f32(", b"f64", b"trunc", b"round_sat", b"max", b"abs", b"sqrt(2.0)", b"is_nan", b"* 0.5",
          b"[]", b"[0..2]", b"[i..n]", b"[4]", b"mut ", b"U8", b"I32[]", b"mut F32[]", b"U64[]", b"var q: U32[4];", b"const T: I8[2] = [1, -2];\n", b"copy(b, b);", b"fill(", b"text_len", b"text_is", b"bytes(\"a\")",
-         b"state S { x: U8, y: F32[2] }\n", b"state", b"S", b".x", b".x[1]", b"mut S", b"S[]", b"var s: S;", b"clear(s);", b"[2][3]"]
+         b"state S { x: U8, y: F32[2] }\n", b"state", b"S", b".x", b".x[1]", b"mut S", b"S[]", b"var s: S;", b"clear(s);", b"[2][3]",
+         b"state B { p: mut F32[] len n, n: I32, q: U8[2][] len 4 }\n", b"[] len 4", b"len n", b"len", b"ref t = s.y;", b"ref", b"is_null(s.p)", b".p[0]"]
 
 
 def changed(source, rnd):
