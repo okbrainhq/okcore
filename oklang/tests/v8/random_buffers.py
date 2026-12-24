@@ -643,8 +643,8 @@ SANITIZE = "-O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitiz
 VARIANTS = {  # which build of the compiler, how its C is changed, and the flags
     "san": (2, lambda c: guarded.counting(guarded.guarded(c)[0]), SANITIZE),
     "o3": (2, lambda c: c, "-O3 -ffp-contract=off"),
-    "checked": (2, guarded.without_fast, SANITIZE),
-    "wide": (2, guarded.not_narrow, SANITIZE),
+    "checked": (2, lambda c: guarded.counting(guarded.without_fast(c)), SANITIZE),
+    "wide": (2, lambda c: guarded.counting(guarded.not_narrow(c)), SANITIZE),
     "near": (1, lambda c: guarded.counting(guarded.guarded(c)[0]), SANITIZE),
     "plain": (0, lambda c: c, SANITIZE),
 }

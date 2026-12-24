@@ -24,6 +24,7 @@ import tempfile
 
 sys.dont_write_bytecode = True  # no __pycache__ in the source tree
 import buffers  # it makes the other directories importable
+import cases
 v8, base = buffers.v8, buffers.base
 from run import BUILDS, C_FLAGS, SANITIZE, build, check, run
 import guarded
@@ -157,6 +158,22 @@ fn loop(b: U8[], u: mut U32[], z: I32[], m: Int) -> Int { let n = z[0]; for i in
 """
         self.table(source, [("probe", (), 0, False, []), ("below", (b"abc", [3]), 0, True, []), ("below", (b"abc", [4]), 3, None, []), ("below", (b"abc", [MIN32]), 3, None, []), ("store", (b"abc", [9, 9], [2]), 0, None, [[2, 2]]),
                             ("bits", (b"abc", [0]), 0, 0.0, []), ("loop", (b"abc", [7] * 9, [3], 2), 0, 2, [[3] * 9]), ("loop", (b"abc", [7] * 9, [4], 2), 3, None, [])], "the length of a slice")
+        # A length that does not fit in 32 bits next to an int32_t, and a loop from something to itself, whose test goes before the loop around. All of that is
+        # right, and would be a warning of both C compilers.
+        source = """fn test(z: I32[], b: U8[]) -> Bool { let x = z[0]; return x < len(b[0..2147483648]); }
+fn rev(z: I32[], b: U8[]) -> Bool { let x = z[0]; return len(b[0..4294967296]) <= x; }
+fn self(x: mut I32[], a: Int) { for i in 0..2 { for j in a..a { x[i * i + j] = 12; } } }
+fn lengths(x: mut I32[]) { for i in 0..2 { for j in len(x)..len(x) { x[i * i + j] = 12; } } }
+fn same32(x: mut I32[], z: I32[]) { let a = z[0]; for i in 0..2 { for j in a..a { x[i * i + j] = 12; } } }
+fn stores(u: mut U32[], b: U8[]) { u[0] = len(b[0..5000000000]); fill(u, len(b[0..2147483648])); }
+fn more(z: I32[], b: U8[]) -> Bool { return min(z[0], 4) == len(b[0..2147483648]) or 5 < len(b[0..2147483648]) or len(b[0..2147483648]) == len(b[0..7]) or is_nan(f32_from_bits(len(b[0..5000000000]))); }
+fn fits(z: I32[], b: U8[]) -> Bool { let x = z[0]; return x < len(b[0..2]) and len(b[0..2]) < 2147483648 and len(b[0..x]) < 4294967296; }
+fn past(x: mut I32[], n: Int, k: Int) { for i in 0..n { x[i] = 1; if i == k { x[len(x)] = 1; } } }
+"""
+        one = [7], b"a"
+        self.table(source, [("test", ([5], b"a"), 3, None, []), ("rev", ([MIN32], b"a"), 3, None, []), ("self", ([7], 0), 0, None, [[7]]), ("self", ([7], MIN), 0, None, [[7]]), ("lengths", ([7],), 0, None, [[7]]), ("lengths", (cases.NULL,), 0, None, []),
+                            ("same32", ([7], [MIN32]), 0, None, [[7]]), ("same32", ([7], [MAX32]), 0, None, [[7]]), ("stores", one, 3, None, [[7]]), ("more", one, 3, None, []), ("fits", ([1], b"abc"), 0, True, []), ("fits", ([2], b"abc"), 0, False, []), ("fits", ([1], b"a"), 3, None, []),
+                            ("past", ([7] * 3, 3, 9), 0, None, [[1] * 3]), ("past", ([7] * 3, 3, 1), 3, None, [[1, 1, 7]])], "numbers of 64 bits next to an int32_t, and x < x")
         print(f"{self.name()}: {count} calls of programs with a loop in a loop")
         # Where the tests are
         text = self.emitted("fn f(x: mut I32[]) { for i in 0..2 { for j in 0..12 { x[i * i + j] = 12; } } }")
@@ -169,6 +186,14 @@ fn loop(b: U8[], u: mut U32[], z: I32[], m: Int) -> Int { let n = z[0]; for i in
         check(re.search(r"^    bool ok_g(\d+) = ok_v_a < ok_v_b;.*\n    const int64_t ok_h\1 = ok_g\1 \? ok_v_b - 1 : 0;", text, re.M), f"the end of a loop that is an int64_t\n{text}")
         text = self.emitted("fn f(x: mut I32[], a: Int, z: I64[]) { let stop = z[0]; for i in 0..2 { for j in a..stop { x[j - a] = 12; } } }")
         check(re.search(r"^    bool ok_g(\d+) = ok_v_a < ok_v_stop;.*\n    const int64_t ok_h\1 = ok_g\1 \? ok_v_stop - 1 : 0;", text, re.M), f"the end of a loop that is an int64_t with a name\n{text}")
+        # What a function gives has a known range only in the optimizing build, and is an int32_t there; a field of a state is one in both.
+        body = "for i in 0..2 { for j in a..stop { x[j - a] = 12; } } }"
+        for source, narrow in ("fn last(z: I32[]) -> Int { return z[0]; }\nfn f(x: mut I32[], a: Int, z: I32[]) { let stop = last(z); ", self.name() == "optimized"), ("state S { a: U8, n: I32, w: I64 }\nfn f(x: mut I32[], a: Int, s: S) { let stop = s.n; ", True), \
+                ("state S { a: U8, n: I32, w: I64 }\nfn f(x: mut I32[], a: Int, s: S) { let stop = s.w; ", False), ("state S { a: U8, n: I32, w: U32 }\nfn f(x: mut I32[], a: Int, s: S) { let stop = s.w; ", False):
+            text = self.emitted(source + body)
+            check((" const int32_t ok_v_stop = " in text) == narrow and (" int64_t const ok_v_stop = " in text) != narrow, f"the type of a name\n{text}")
+            check(re.search(r"^    const int64_t (ok_t\d+) = ok_v_stop;\n    bool ok_g(\d+) = ok_v_a < \1;.*\n    const int64_t ok_h\2 = ok_g\2 \? \1 - 1 : 0;" if narrow else r"^    bool ok_g(\d+) = ok_v_a < ok_v_stop;.*\n    const int64_t ok_h\1 = ok_g\1 \? ok_v_stop - 1 : 0;", text, re.M),
+                  f"the end of a loop as an int64_t\n{text}")
 
     # ---------------------------------------------------------------- everything with everything
 
@@ -263,7 +288,7 @@ fn loop(b: U8[], u: mut U32[], z: I32[], m: Int) -> Int { let n = z[0]; for i in
         check(not re.search(r"\bok_[gab]\d+\b", near) and near.count(guarded.LOOP) == text.count(guarded.LOOP), "the reference has tests before the loop around, or not the same loops")
         check(not re.search(r"\bok_[fgw]\d+\b", plain) and "ok_v_x[" not in plain, "the other reference has a preflight")
         counted = "extern long fast_loops;\n" + re.sub(r"^ *(?:\} else )?if \(ok_f\d+(?: && ok_w\d+)?\) \{(?=\n *for )", lambda m: m[0] + " fast_loops++;", text, flags=re.M)
-        for kind, t, prefix in ("n", counted, "n"), ("g", guarded.counting(guarded.guarded(counted)[0]), "n"), ("c", guarded.without_fast(text), "n"), ("w", guarded.not_narrow(text), "n"), ("a", near, "a"), ("b", plain, "b"):
+        for kind, t, prefix in ("n", counted, "n"), ("g", guarded.counting(guarded.guarded(counted)[0]), "n"), ("c", guarded.counting(guarded.without_fast(text)), "n"), ("w", guarded.counting(guarded.not_narrow(text)), "n"), ("a", guarded.counting(near), "a"), ("b", plain, "b"):
             (self.tmp / f"{kind}{i}.c").write_text(re.sub(r"\bok_fn_loop(\d+)\b", rf"{prefix}_{i}_\1", t))
 
     def places(self, functions, texts, parts):

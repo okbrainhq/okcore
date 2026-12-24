@@ -27,7 +27,11 @@ test: ok ok-opt
 		echo python3 tests/v8/random_buffers.py && CC="$(CC)" python3 tests/v8/random_buffers.py --dir build/fuzz-buffers && \
 		CC="$(CC)" python3 tests/v8/random_buffers.py --dir build/fuzz-buffers --ok ./ok-opt && \
 		echo python3 tests/v8/buffers.py && CC="$(CC)" python3 tests/v8/buffers.py && \
-		echo python3 tests/v8/hoist.py && CC="$(CC)" python3 tests/v8/hoist.py; \
+		echo python3 tests/v8/hoist.py && CC="$(CC)" python3 tests/v8/hoist.py && \
+		echo python3 tests/v8/random_states.py && CC="$(CC)" python3 tests/v8/random_states.py --dir build/fuzz-states && \
+		CC="$(CC)" python3 tests/v8/random_states.py --dir build/fuzz-states --ok ./ok-opt && \
+		echo python3 tests/v8/states.py && CC="$(CC)" python3 tests/v8/states.py && \
+		echo python3 tests/v8/toolchain.py && CC="$(CC)" python3 tests/v8/toolchain.py; \
 	else echo "note: no python3; skipping tests/records/run.py, tests/v7/run.py and tests/v8"; fi
 
 # The comparisons with older compilers. Their sources come from the stored one of v0.7, tests/v8/ok-v7.c, and
@@ -65,8 +69,15 @@ fuzz: ok ok-opt
 	CC="$(CC)" python3 tests/v8/random_buffers.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-buffers --ok ./ok-opt
 	CC="$(CC)" python3 tests/v8/buffers.py --rounds 300 --seed $(SEED)
 	CC="$(CC)" python3 tests/v8/hoist.py --seed $(SEED)
+	CC="$(CC)" python3 tests/v8/random_states.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-states
+	CC="$(CC)" python3 tests/v8/random_states.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-states --ok ./ok-opt
+	CC="$(CC)" python3 tests/v8/states.py --rounds 600 --seed $(SEED)
+
+# Whether the C compiler has an error with floats that was found on the way (tests/v8/toolchain.py). With STRICT=--strict it fails then.
+toolchain:
+	CC="$(CC)" python3 tests/v8/toolchain.py $(STRICT)
 
 clean:
 	rm -rf ok ok.new ok-opt ok-opt.new build
 
-.PHONY: test test-v5 test-v6 test-v7 fuzz clean
+.PHONY: toolchain test test-v5 test-v6 test-v7 fuzz clean

@@ -56,23 +56,25 @@ fn stamp(file: File, record: Bytes, offset: Int) -> Int {
 ## Syntax
 
 ```
-file   := { use } { fn | record | const | host }  at least one fn or host
+file   := { use } { fn | record | state | const | host }  at least one fn or host
 use    := "use" NAME ";"
 const  := "const" NAME "=" ( TEXT | expr ) ";"     see Constants
         | "const" NAME ":" ETYPE "[" expr "]" "=" "[" expr { "," expr } "]" ";"
 host   := "host" "fn" NAME "(" NAME ":" "Host" { "," NAME ":" PTYPE } ")" [ "->" TYPE ] ";"
 record := "record" NAME "{" NAME ":" FTYPE { "," NAME ":" FTYPE } "}"
 FTYPE  := "Int" | "Bool" | "F32" | "F64"
+state  := "state" NAME "{" NAME ":" STYPE { "," NAME ":" STYPE } "}"
+STYPE  := ( ETYPE | "Bool" ) [ "[" expr "]" [ "[" expr "]" [ "[" expr "]" ] ] ]     ETYPE can be a state above
 fn     := "fn" NAME "(" [ NAME ":" PTYPE { "," NAME ":" PTYPE } ] ")" [ "->" TYPE ] block
 TYPE   := "Int" | "Text" | "Bool" | "F32" | "F64" | NAME     the name of a record
-PTYPE  := TYPE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host"
-ETYPE  := "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64" | "F32" | "F64"   of an element
+PTYPE  := TYPE | "Bytes" | "Samples" | [ "mut" ] ETYPE "[" "]" | "File" | "Host" | [ "mut" ] NAME     a state
+ETYPE  := "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "U64" | "I64" | "F32" | "F64" | NAME     of an element; the name of a state
 block  := "{" { stmt } "}"
 stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
         | "var" NAME [ ":" ( "Int" | "Bool" | "Text" | "F32" | "F64" ) ] "=" expr ";"
         | "var" NAME ":" ETYPE "[" expr "]" ";"   an array
-        | NAME "=" expr ";"
-        | NAME "[" expr "]" "=" expr ";"
+        | "var" NAME ":" NAME ";"                 a state
+        | PLACE "=" expr ";"
         | "if" expr block [ "else" ( block | if-stmt ) ]
         | "for" NAME "in" expr ".." expr [ "step" expr ] block
         | "while" expr block                      only with a Host parameter
@@ -81,21 +83,21 @@ stmt   := "let" NAME [ ":" TYPE ] "=" expr ";"
         | "drop" NAME "(" [ expr { "," expr } ] ")" ";"   one with a result
         | "return" [ expr ] ";"                   no value in a function without a result
 expr   := "if" expr "then" expr "else" expr
-        | operators, literals, names, NAME "[" expr "]", "(" expr ")" and calls
+        | operators, literals, PLACE, "(" expr ")" and calls
           NAME "(" [ expr { "," expr } ] ")"; see Expressions
-        | NAME "[" expr ".." expr "]"             a slice, only as an argument
-        | NAME "." NAME
+        | PLACE "[" expr ".." expr "]"            a slice, only as an argument
         | NAME "{" NAME ":" expr { "," NAME ":" expr } "}"
+PLACE  := NAME { "[" expr "]" | "." NAME }        more than one step only in a state
 ```
 
 - `let`, `var`, assignments, calls, `return`, `break`, `continue`, `use`, `const` and `host fn` end with `;`. Blocks always
-  use `{ }`. No `;` after the `}` of a block, a function or a record declaration.
+  use `{ }`. No `;` after the `}` of a block, a function, or the declaration of a record or a state.
 - `// ...` comments run to the end of the line. There are no block comments.
 - Names: letters, digits, `_`; not starting with a digit; at most 63
   characters; case-sensitive.
 - Reserved words (not usable as names):
   `fn let if then else return true false and or not Int Text Bool`
-- `var for while in step break continue drop record const use host mut Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
+- `var for while in step break continue drop record state const use host mut Bytes Samples File Host`, the types `F32 F64 U8 I8 U16 I16
   U32 I32 U64 I64` and the built-in function names are not reserved. `let len = len(buf);` is valid: in an expression, a name followed by
   `(` always means a function, and any other name a variable or parameter.
 
@@ -225,7 +227,7 @@ fn smooth(x: F32[], at: Int) -> F32 {
 
 ## Modules
 
-`use NAME;` makes the functions, records and [constants](#constants) of the file `NAME.ok`
+`use NAME;` makes the functions, records, [states](#states) and [constants](#constants) of the file `NAME.ok`
 available, as if they were declared at the top of this file:
 
 ```
@@ -243,7 +245,7 @@ fn star(old: Edit) -> Edit { return apply(old, Change { rating: 5, clear: false 
   it.** If `edit.ok` has `use rules;`, this file still needs its own `use rules;` to
   call a function of `rules.ok`. It can hold a value of a record type that it cannot
   name, for example with `let`, and read its fields.
-- **Names of functions and records are unique in the whole program**, visible or not:
+- **Names of functions, and those of records and states, are unique in the whole program**, visible or not:
   they become names in C. There are no prefixes and no renaming.
 - Each module is loaded once, also if several files use it, and before the files that
   use it. Two modules cannot use each other, directly or in a longer circle.
@@ -291,6 +293,104 @@ fn apply(old: Edit, change: Change) -> Edit {
 - `==` and `!=` do not accept records; compare the fields.
 - A parameter, variable or loop index cannot have the name of a record declared
   above it. Fields can have any name, for example that of a variable.
+
+## States
+
+A state is memory with named fields that a function can change: what a program keeps from one call to the next. It is a struct in
+C, which belongs to the C program:
+
+```
+// ramp.ok: gains that move to a new value over some samples
+state Ramp { target: F32, start: F32, step: F32, pos: I32, len: I32 }
+state Track { on: Bool, channels: U8, gain: Ramp, send: Ramp[8][2], out: F32[256] }
+state Mixer { frame: U64, trk: Track[64], mix: F32[256] }
+
+fn now(r: Ramp) -> F32 {
+    return if r.pos >= r.len then r.target else r.start + r.step * f32(r.pos);
+}
+
+fn move_to(r: mut Ramp, target: F32, samples: Int) {
+    let from = now(r);
+    r.target = target;
+    r.start = from;
+    r.step = (target - from) / f32(max(samples, 1));
+    r.pos = 0;
+    r.len = samples;
+}
+
+fn add(out: mut F32[], in: F32[], r: Ramp) {
+    let start = r.start; let step = r.step; let pos = r.pos;     // before the loop: see below
+    for i in 0..len(out) { out[i] = out[i] + in[i] * (start + step * f32(pos + i)); }
+}
+
+fn mix(m: mut Mixer, n: Int) {
+    fill(m.mix, 0.0);
+    for t in 0..64 {
+        if not m.trk[t].on { continue; }
+        add(m.mix[0..n], m.trk[t].out[0..n], m.trk[t].gain);
+        m.trk[t].gain.pos = m.trk[t].gain.pos + n;
+    }
+    m.frame = m.frame + n;
+}
+```
+
+- **Fields** have the types of elements, `U8` to `I64`, `F32` and `F64`, or are a `Bool` or a state that is declared above. Each can be an array with
+  a fixed size and up to 3 dimensions: `send: Ramp[8][2]` has 8 rows of 2, as in C. There is no `Int`: write `I64`. A `Text`, a record, a
+  buffer without a size, and the state itself cannot be fields.
+- **A parameter `r: Ramp` is read-only, `r: mut Ramp` can be changed.** Both stand for the memory of the caller, and nothing is copied. The first name
+  decides for all that is behind it: nothing in a read-only state can be stored to, or passed on as `mut`.
+- **A path** such as `m.trk[t].send[k][0].target` names a place in a state, with up to 16 fields and indexes. A number or a `Bool`
+  there is read and stored like an element of a buffer: an `Int` that does not fit stops the function.
+- **States and arrays on a path can be arguments**: `now(m.trk[t].gain)`, `add(m.mix, …)`, `m.trk[t].send[k]` for a `Ramp[]`. Buffers of
+  states are `Ramp[]` and `mut Ramp[]`. An array with more than one dimension is only passed row by row.
+- **A state is no value:** it cannot be a result, a `let`, a field of a record, or compared.
+- An index in a path must be in its array, or the function stops with a runtime error, and it does so before anything is read, stored or passed. One
+  that is certainly valid, as `t` above, is not tested when the program runs.
+
+### Copying, clearing and local states
+
+| Statement | Effect |
+|---|---|
+| `to = from;` | copies everything in a state to another one of the same type. A state can be copied to itself |
+| `clear(state);` | stores 0, 0.0 or `false` in every field |
+| `copy(to, from);` | also for buffers and arrays of states |
+| `var r: Ramp;` `var some: Ramp[4];` | a state of the function itself, or an array of them, with 0 in every field each time the declaration is reached |
+
+- **`to = from;` changes what is in `to`.** If `to` is a parameter, the memory of the caller has the new contents; the name does not
+  stand for something else.
+- These need a state of numbers, `Bool`, arrays and other such states. So far, every state is one.
+- Local arrays and states share the [64 KiB](#arrays) of a function. Large states belong to the C program. Declare one before a loop and not in it,
+  unless the zeros are needed again.
+
+### The order of things
+
+```
+// order.ok: every result is 1
+state Count { n: I32, used: Bool[4] }
+
+fn bump(c: mut Count) -> Int { c.n = c.n + 1; return c.n; }
+
+fn old_value(c: mut Count) -> Int {
+    c.n = 0;
+    return c.n + bump(c);                       // 0 + 1: the left side is read before the call
+}
+
+fn same_memory(a: mut Count, b: mut Count) -> Int {
+    let before = b.n;
+    a.n = before + 1;                           // if a and b are the same state, b.n changes too
+    return a.n - before;
+}
+```
+
+- **A number is read when the program comes to it, and that value stays.** What a later call or store does to the field does not change it.
+- An assignment computes the indexes on the left side, then the value; then the indexes are checked, from left to right, then whether the value fits. So a
+  function called on the right side has run, also if an index is wrong.
+- **Two names can stand for the same state, or for one inside the other.** Reads and stores happen where the program has them. C passes a
+  state only as what it is: the same memory must not be two unrelated states, or a state and a buffer, except for an array in it.
+- **Before a loop, copy the numbers that it needs into a `let`**, as `add` above does. A field can change at any time, so a loop reads
+  it in each pass, and an index or a conversion with it is tested in each pass: `x[r.pos + i]` and `f32(r.pos + i)` are slow, with `pos` they
+  are fast. The end of a loop is no problem: it is read once. Arrays in a state are as good as buffers: `m.mix[i]` with a loop index gets a loop
+  without tests, like `out[i]`.
 
 ## Host functions
 
@@ -341,7 +441,7 @@ fn sync_run(ctx: Host, buffer: Bytes) -> Int {
 
 - `host fn` declares a function without a body, **above** the functions that call it.
   Its first parameter is a `Host`. The others can have any type. The result is an `Int`,
-  a `Bool`, a float or a record, not a `Text`, or there is none: `host fn log(ctx: Host, code: Int);`.
+  a `Bool`, a float or a record, not a `Text`, or there is none: `host fn log(ctx: Host, code: Int);`. Parameters can be states, too.
 - **A `Host` is only passed on.** It is a parameter of a function, never a variable, a
   field or a result. It cannot be compared, or made from an `Int`. A normal function can
   have a `Host` parameter in any place, and calls host functions only if it has one.
@@ -756,6 +856,9 @@ the C turns that off itself, but not if the option says `fast`.) The program als
 
 Programs that call a function of the table above need `-lm` when they are linked.
 
+**Clang 23.1.5 has an error here, in C as in OkLang:** with `-O1` and more it takes `0.0 / f32(n) * 0.1` for 0.0, also if `n` is 0 and the result is a NaN. Then `is_nan` gives
+`false`, and `trunc` does not stop the function. `make toolchain CC=...` says whether a C compiler has it.
+
 ## Files
 
 | Call                                 | Result                                         |
@@ -886,7 +989,7 @@ file, for example `fn parking_fee(minutes: Int, vehicle: Text, member: Bool) -> 
 ## Running the compiled program
 
 If the parameters of the last function are all `Int`, `Bool` or `Text`, the file
-becomes a command-line program that runs that function. If it has a buffer,
+becomes a command-line program that runs that function. If it has a buffer, state,
 `File`, `Host`, `F32`, `F64` or record parameter, or returns a float, a record or nothing, there is no `main`; call
 it from C as described under [Embedding](#embedding-optional). The same goes for every
 program that declares a host function.
@@ -906,15 +1009,15 @@ It prints the result on one line: an Int in decimal, a Bool as `true` or
 |-------------|------------------------------------------------------------|
 | 0           | result printed on stdout                                   |
 | 2           | wrong number of arguments or an invalid argument           |
-| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, a shift count that is not 0 to 63, a float without an `Int` value, `f32_from_bits` of more than 32 bits, or an index, slice or value that is wrong for an array or a table |
+| 3           | runtime error: Int overflow, `/` or `%` by zero, a `step` that is not positive, `clamp` with `lo > hi`, a shift count that is not 0 to 63, a float without an `Int` value, `f32_from_bits` of more than 32 bits, or an index, slice or value that is wrong for an array, a state or a table |
 
 On 2 and 3 a message goes to stderr and nothing is printed on stdout.
 
 ## Limits
 
 Source at most 1 MiB; ASCII only outside Text literals and comments; at most 256
-functions in a file and 32 parameters in a function; at most 256 records with 64 fields each; at most
-64 files, 1024 functions and 1024 records in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays in a function; at most 1024 names visible at once; nesting of blocks and
+functions in a file and 32 parameters in a function; at most 256 records and states, records with 64 fields and states with 256; at most
+64 files, 1024 functions and 1024 records and states in a program (host functions count as functions); at most 1024 constants in a file and 4096 in a program, tables with at most 4096 elements among them; at most 64 KiB of arrays and states that a function declares; a state of at most 2147483647 bytes, arrays in it with 3 dimensions, and paths with 16 steps; at most 1024 names visible at once; nesting of blocks and
 expressions at most 100 deep (each `else if` or nested conditional expression
 adds a level), and at most 100 chained operators in one expression. Loops, `[ ]`
 and calls count as nesting. File offsets and buffer lengths are 64-bit; Linux
@@ -927,7 +1030,7 @@ program is a valid v0.8 program with the same results and runtime errors, and gi
 the same C text as with v0.7, also if it uses the new words as names. So far, v0.8 added the
 bit operators, hexadecimal literals, `wrap_add`, `wrap_mul`, `break`, `continue`, functions without a
 result, calls as statements, `drop`, `var` with a `Bool` or a `Text`, constants, `F32` and `F64` with their literals and
-functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`; v0.7 added `use`,
+functions, `max` and `abs`, buffers of all types, read-only ones, slices, arrays, tables of constants, `copy`, `fill`, `bytes`, `text_len` and `text_is`, states and `clear`; v0.7 added `use`,
 `host fn`, `Host` and `while`; v0.6 added records and `ok header`; v0.5 added
 several functions in a file and calls between them; v0.4 added `step`, `add_fits`, `min` and `clamp`; v0.3 added `var`,
 assignment, `for`, `Bytes`, `Samples`, `File` and the other built-in functions.
@@ -974,6 +1077,8 @@ define `level` do not link.
 | `File`           | `int`, an open file descriptor                          |
 | `Host`           | `ok_host *`, not `NULL`                                 |
 | a record `R`     | `const ok_rec_R *`, not `NULL`; it is only read         |
+| a state `S`, `mut S` | `const ok_st_S *`, `ok_st_S *`, not `NULL`          |
+| `S[]`, `mut S[]` | the same pointers, then `int64_t` length in states      |
 
 `U8` is `uint8_t`, `I32` is `int32_t`, and so on; `F64` is `double`. The last parameter, `ok_out`, points to the result: `int64_t`, `bool`, `float`, `double`,
 `const char *` or `ok_rec_R`. A function without a result does not have it, but returns a status like
@@ -1008,6 +1113,28 @@ if (ok_fn_apply(&photo, &change, &photo) != 0) return -1; /* photo is unchanged 
   the same record, with the same fields in the same order; it is then one C type. If
   the fields differ, the C compiler stops with an error.
 - The header defines no names for the status codes.
+
+A [state](#states) is a struct, too, with the fields in the order of the declaration and the layout that C gives it. Fields that are `U8` to `F64` have the C types of
+elements, and arrays the same sizes in the same order:
+
+```c
+typedef struct ok_st_Track {
+    bool f_on;
+    uint8_t f_channels;
+    ok_st_Ramp f_gain;
+    ok_st_Ramp f_send[8][2];
+    float f_out[256];
+} ok_st_Track; /* state Track { on: Bool, channels: U8, gain: Ramp, send: Ramp[8][2], out: F32[256] } */
+
+int ok_fn_mix(ok_st_Mixer *m, int64_t n);
+```
+
+- The header and the C check the size of each state and the place of each field when they are compiled. A C compiler that is told to lay out structs in
+  another way, for example with `-fpack-struct`, stops with an error.
+- The C program allocates a state, and sets it to 0 or to something else before the first call. A `Bool` in it must be 0 or 1. The memory has to stay where it is
+  until the function returns, and no other thread may change it.
+- The bytes between the fields have no meaning: `clear` leaves them alone, and a copy may change them. So compare states field by field.
+- Two files can declare the same state, as they can the same record.
 
 For each [host function](#host-functions), the header declares the C function that the
 program has to define. The parameters follow the table above, and `ok_out` points to an
@@ -1061,8 +1188,8 @@ Every function returns a status. Only 0 stores a result; any other status leaves
 | 0      | done, result in `*ok_out`                                             |
 | 1      | Int overflow                                                          |
 | 2      | `/` or `%` by zero                                                    |
-| 3      | buffer index or slice out of range, a `copy` between different lengths, or no 0 for `text_len` or `text_is` |
-| 4      | stored value does not fit the buffer element, or the argument of `f32_from_bits` has more than 32 bits |
+| 3      | index or slice of a buffer or an array in a state out of range, a `copy` between different lengths, or no 0 for `text_len` or `text_is` |
+| 4      | stored value does not fit the element or the field, or the argument of `f32_from_bits` has more than 32 bits |
 | 5      | bad `offset` or `count` in `read_at` or `write_at`                    |
 | 6      | `step` is not positive                                                |
 | 7      | `clamp` with `lo > hi`                                                |

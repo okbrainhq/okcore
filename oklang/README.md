@@ -69,7 +69,7 @@ fn app_main(ctx: Host) -> Int {
 }
 ```
 
-v0.8 so far adds bit operators, constants, functions without a result, `break` and `continue`, `F32` and `F64`, and buffers of all number types with slices, arrays and tables:
+v0.8 so far adds bit operators, constants, functions without a result, `break` and `continue`, `F32` and `F64`, buffers of all number types with slices, arrays and tables, and states:
 
 ```ok
 const PRIME = 0x100000001B3;
@@ -128,6 +128,22 @@ fn loudest(in: F32[], of: Int) -> Int {                                    // wh
 }
 ```
 
+```ok
+state Ramp { target: F32, start: F32, step: F32, pos: I32, len: I32 }
+state Track { on: Bool, gain: Ramp, send: Ramp[8][2], out: F32[256] }      // structs in memory of the C program
+
+fn advance(t: mut Track, n: Int) -> Bool {                                 // t can be changed
+    t.gain.pos = min(t.gain.pos + n, t.gain.len);
+    for k in 0..8 { if t.send[k][0].pos >= t.send[k][0].len { t.send[k][1] = t.send[k][0]; clear(t.send[k][0]); } }
+    return t.gain.pos < t.gain.len;
+}
+
+fn add(out: mut F32[], t: Track) {                                         // and not here
+    let start = t.gain.start; let step = t.gain.step; let pos = t.gain.pos;
+    for i in 0..min(len(out), 256) { out[i] = out[i] + t.out[i] * (start + step * f32(pos + i)); }
+}
+```
+
 ## v0.8 language contract, as far as it exists
 
 v0.4 as defined in [systems/v4.md](systems/v4.md), plus functions, records, modules, host functions and the first part of v0.8. Implemented by `src/ok.c`; [GUIDE.md](GUIDE.md) is the full guide:
@@ -135,6 +151,7 @@ v0.4 as defined in [systems/v4.md](systems/v4.md), plus functions, records, modu
 - **Bits (v0.8):** `& | ^ << >> ~` on the 64 bits of an `Int`, and hexadecimal literals. A shift count that is not 0 to 63 traps with status 10; `<<` traps on overflow; `>>` rounds down. Next to another operator that computes an `Int`, a bit operator needs parentheses. `wrap_add(a, b)` and `wrap_mul(a, b)` compute modulo 2^64.
 - **Floats (v0.8):** `F32` and `F64` are IEEE 754 binary32 and binary64, C's `float` and `double`, as parameters, results, variables and record fields. Arithmetic never traps and never has more precision than its type; results are bit for bit those of C with `-ffp-contract=off`. Nothing is converted by itself: `f32 f64 trunc round_even round_sat f32_bits f32_from_bits` do it, and what has no `Int` value traps with status 9. A literal gets the type of what it is used with, else `F64`, and is rounded once. `abs min max sqrt floor ceil round sin cos tan tanh exp exp2 expm1 log log1p log2 log10 pow copysign is_nan is_finite`; `abs`, `min` and `max` also for `Int`. The emitted C stops the C compiler with an `#error` under `-ffast-math`.
 - **Buffers (v0.8):** `T[]` (read-only) and `mut T[]` for elements of the types `U8 I8 U16 I16 U32 I32 U64 I64 F32 F64`. `Bytes` is `mut U8[]` and `Samples` is `mut I16[]`. An `Int` that does not fit an element traps with status 4; a `U64` holds the 64 bits of an `Int`. `buf[from..to]` passes a part of a buffer without a copy, and traps with status 3 unless it is inside. `var NAME: T[SIZE];` is an array on the stack, all 0, and `const NAME: T[SIZE] = [...];` a table. `copy(to, from)` and `fill(buf, value)`; `bytes(text)` passes a `Text` as `U8[]`; `text_len` and `text_is` read up to a 0 that must be there. There is no way from a buffer to a `Text`.
+- **States (v0.8):** `state NAME { FIELD: TYPE, ... }` is a C struct that a function can change, passed by reference as `NAME` (read-only) or `mut NAME`. Fields are numbers in memory (`U8` to `I64`, `F32`, `F64`), `Bool`, other states, and arrays of these with up to 3 dimensions. Paths such as `m.trk[i].send[k][0].target` are read, assigned and passed on; every index is checked, and so is every value that is stored. `to = from;` copies a state, `clear(state);` sets it to zero, and `var NAME: STATE;` declares one on the stack. Names can stand for the same memory, and reads and stores keep the order of the program. Buffer fields, names for a place in a state, and views of C structs do not exist yet.
 - **Constants (v0.8):** `const NAME = VALUE;` above the first use, an `Int` computed from literals and other constants, or one `Text` or float literal. An overflow in one is a compile error. Files share them through modules; their names are unique only among what a file can see.
 - **Functions without a result (v0.8):** no `->`, called with a statement `NAME(...);`. In C they return a status and have no `ok_out`. `host fn` can omit the result too. `drop NAME(...);` throws a result away.
 - **Loops and variables (v0.8):** `break;` and `continue;` for the innermost loop. A `var` holds an `Int`, a `Bool`, a `Text`, an `F32` or an `F64`.
@@ -228,7 +245,7 @@ sh systems/size.sh                                  # static v3 vs v4 code-size 
 - **Host functions are trusted:** the compiler checks their types through the generated header, not what they do. A cast to the wrong context struct, a kept pointer or unlimited re-entry is not detected, and a `while` ends only if its condition does.
 - **Calls are opaque by default:** the compiler assumes nothing about a helper's result, so an index or a stored value that comes from one stays checked (`ok-opt` uses the range of an `Int` result, see [Faster C](GUIDE.md#faster-c-optional)), and a loop that calls a helper is vectorized only if the C compiler can inline the helper and its checks. Compile with `-O3` where a helper runs per element.
 - **Few loop forms:** `while` only with a `Host`, and `break` and `continue` only for the innermost loop. A `var` cannot hold a record.
-- **Small type and operator set:** no `Text`, buffer or nested record fields, record comparison or in-place field updates, heap allocation, unsigned integers outside of buffers, buffers of records, arrays with several dimensions, or `Text` operations beyond `==`, `!=` and `bytes`.
+- **Small type and operator set:** no `Text` or buffer fields, nested records, comparison of records or states, heap allocation, unsigned integers outside of buffers and states, buffers of records, arrays with several dimensions outside of states, or `Text` operations beyond `==`, `!=` and `bytes`.
 - **Host-trusted borrowed arguments:** buffers and `File` cannot be returned or kept, and only small arrays are created in OkLang; runtime checks trust the lengths and descriptors passed by C. Buffers of one type can overlap; memory passed as two types is undefined in C.
 - **Runtime traps without rollback:** overflow, `/` or `%` by zero, out-of-bounds/out-of-range buffer ops, slices and copies, bad `read_at`/`write_at` ranges, non-positive `step`, invalid `clamp` (`lo > hi`), wrong shift counts, floats without an `Int` value, and failed host functions trap at run time rather than compile time, and prior buffer or file writes remain visible.
 - **Raw single-syscall file I/O:** `read_at`/`write_at` perform one positional syscall (retrying `EINTR` only) and return `-1` without `errno`; short transfers must be handled in OkLang.
@@ -246,6 +263,6 @@ sh systems/size.sh                                  # static v3 vs v4 code-size 
 - [systems/RESULTS.md](systems/RESULTS.md) — systems correctness and performance results, with raw data in [systems/results/](systems/results/)
 - [tests/records](tests/records) — tests of records and `ok header`, from OkPhotos `lang/toolchain/tests` with the paths adapted; they cover both `ok` and `ok-opt`; `ok-v6-to-v5.patch` turns the v0.6 source into the exact v0.5 source (sha256 `920ab9a2…`)
 - [tests/v7](tests/v7) — tests of modules, host functions and `while`, with random programs that are also split into modules; `ok-v7-to-v6.patch` turns the stored v0.7 source, `tests/v8/ok-v7.c`, into the exact v0.6 source (sha256 `01f8e3ff…`)
-- [tests/v8](tests/v8) — tests of v0.8 with random programs and a reference model (`floats.py`: exact vectors for `F32` and `F64`, and kernels compared with C, `python3 tests/v8/floats.py --kernels`; `buffers.py`: buffers of all types, `python3 tests/v8/buffers.py --time` times two loops against C; `hoist.py`: loops in a loop, against builds of the compiler that make no test before the loop around, or none at all; `guarded.py`: tests that are added to the C, such as that a pointer into a buffer points into it), the source of the v0.7 compiler (`ok-v7.c`, sha256 `9353800b…`), and the comparison with it (`compare.py`), which also says which programs that v0.7 refuses can be valid now; notes of each work package
+- [tests/v8](tests/v8) — tests of v0.8 with random programs and a reference model (`floats.py`: exact vectors for `F32` and `F64`, and kernels compared with C, `python3 tests/v8/floats.py --kernels`; `buffers.py`: buffers of all types, `python3 tests/v8/buffers.py --time` times two loops against C; `hoist.py`: loops in a loop, against builds of the compiler that make no test before the loop around, or none at all; `states.py` and `random_states.py`: states, against a model of all memory; `toolchain.py`: whether the C compiler has a known error with floats, `make toolchain`; `guarded.py`: tests that are added to the C, such as that a pointer into a buffer points into it), the source of the v0.7 compiler (`ok-v7.c`, sha256 `9353800b…`), and the comparison with it (`compare.py`), which also says which programs that v0.7 refuses can be valid now; notes of each work package
 - [demo/README.md](demo/README.md) — standalone offline C11 embedding demo
 - [bench/README.md](bench/README.md) & [bench/RESULTS.md](bench/RESULTS.md) — earlier v0.1 vs v0.2 scalar benchmark

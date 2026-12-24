@@ -2421,7 +2421,7 @@ if [ -z "$V" ]; then
         checked=$((checked + 1))
         if "$OK" check "$f" > /dev/null 2> "$T/stderr"; then ok; else bad "GUIDE.md: $(cat "$T/stderr")"; fi
     done
-    if [ "$checked" -eq 13 ]; then ok; else bad "GUIDE.md: found $checked examples, want 13"; fi
+    if [ "$checked" -eq 15 ]; then ok; else bad "GUIDE.md: found $checked examples, want 15"; fi
 fi
 
 # ---------------------------------------------------------------- v0.1 rules behind check-v1 / emit-v1

@@ -95,7 +95,7 @@ def in_named_call(text, at):
 
 
 BUILTINS = "wrap_add wrap_mul abs max f32 f64 trunc round_even round_sat f32_bits f32_from_bits is_nan is_finite sqrt floor ceil round sin cos tan exp exp2 expm1 log log1p log2 log10 " \
-           "tanh pow copysign bytes text_len text_is copy fill".split()  # since v0.8
+           "tanh pow copysign bytes text_len text_is copy fill".split()  # since v0.8; and clear, which only a program with a state names
 STORED = "(U8|I8|U16|I16|U32|I32|U64|I64)"  # types of elements, next to F32 and F64
 NAMED = "(" + "|".join(BUILTINS) + ")"
 
@@ -130,6 +130,7 @@ NEW = [
     (r"a 'var' holds an Int, but this value is (Bool|Text); use 'let'", r"", None),
     # constants and new built-in functions
     (r"expected 'fn'(, 'record' or end of file)? but found 'const'", r"const\b", None),
+    (r"expected 'fn'(, 'record' or end of file)? but found 'state'", r"state\b", None),  # states, which are declared before everything that needs one
     (rf"unknown function '{NAMED}'; .*", r"\(", None),
     (rf"function '{NAMED}' is in module '\w+'; .*", rf"{NAMED}\b", None),  # only a visible one hides the built-in one
     # floats: literals and types
@@ -356,6 +357,8 @@ EXCEPTIONS = [
         ("return;", False), ("const X = 1;", False), ("let x = a.b;", False)]),
     ("fn f(a: Int) { return; }", True), ("fn f(a: Int);", False), ("host fn f(a: Host);", True), ("host fn f(a: Host) { }", False), ("fn f() -> { }", False),
     ("record R { x: Int }\nfn f(r: R) -> Int { var x = r; return 1; }", False),
+    ("state S { x: U8 }\nfn f(s: S) -> Int { return 1; }", True), ("fn f() -> Int { return 1; }\nstate S { x: U8 }", True), ("state;", True), ("stated S { x: U8 }", False), ("record R { x: Int }\nfn f(r: R) -> Int { r.x = 1; return 1; }", False),
+    ("fn f(s: S) -> Int { return 1; }\nstate S { x: U8 }", False), ("record R { x: Int }\nfn f(r: R) -> Int { return r.x.y; }", False), ("fn f(b: Bytes) -> Int { return b[0][1]; }", False), ("fn f(b: Bytes) -> Int { clear(b); return 1; }", True),
     ("const X = 1;", True), ("fn f() -> Int { return 1; }\nconst X = 1;", True), ("let X = 1;", False),
     ("record R { x: F64 }\nfn f(r: R) -> Int { return 1; }", True), ("record R { x: Text }\nfn f(r: R) -> Int { return 1; }", False), ("fn f(a: Int) -> F32 { return 0.5; }", True),
     ("fn f(x: F64, y: F64) -> Bool { return x < y; }", True), ("record F32 { x: Int }\nrecord R { x: F32 }", True), ("fn f(a: F32) -> Int { return 1; }\nrecord F32 { x: Int }", True),
