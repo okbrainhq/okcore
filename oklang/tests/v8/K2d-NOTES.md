@@ -35,6 +35,8 @@ Every emitted `.c` has this once, behind its `#include` lines, from both emitter
 - **Why in the C:** who builds it may not know of the error, and what is lost is a test, without a message. A flag protects only the builds that have it.
 - **Why not in a header:** it would reach the C that includes it.
 - **Why the flags as well:** GCC's manual calls the `optimize` attribute, which this pragma is, a means for debugging. So a build that we control gives both options, too. C that is not emitted needs them anyway.
+- **Inline functions in front of the block** are one more reason for the flags: GCC does not inline a `static inline` function that stands before the pragma into one behind it, unless the options on the command line are the same. Seen with GCC 16.2.1, `-O2` and `-O3`: a header with an accessor included before the block, called in a loop behind it, leaves a call; with both flags, with the header behind the block, or with `always_inline` it is inlined. Such a function is not protected by the block either.
+  Nothing that `ok` emits today is hit: every function in the C is defined behind the block, and the block alone gives the machine code of the flags for the four kernels of G0. It matters once a program can name headers of its own (K3c).
 - `-DOK_NO_GCC_WRAPV` switches it off, for tests and sanitizers. It is no way to build a program.
 
 **What it costs.** With GCC 14 to 16 the machine code changes: that of the four kernels is the one of the two options on the old C, with `-O2` and `-O3` and from both emitters. So GCC's numbers of G0 have to be taken again; Clang's stay. And GCC's UBSan reports no signed overflow below the block (see "Sanitizers").
@@ -111,3 +113,18 @@ Both are in tests, at `0c5997e`, with other seeds than 1, and neither is a wrong
 
 1. `make fuzz SEED=2 CC=gcc` failed in `tests/fuzz.py`, with both emitters: `-Werror=aggressive-loop-optimizations` for a fast copy that cannot be reached. It passes `-Wno-aggressive-loop-optimizations` now, as `random_buffers.py` and `random_states.py` do.
 2. `make fuzz SEED=3` failed in `tests/v8/random_loops.py`, with both emitters: the generator put a jump at the end of both branches of an `if` and more statements behind it, which `ok` refuses. It leaves the second jump out now. The random numbers are used as before, so the programs that were valid stay the same but for that jump.
+
+## Gate
+
+On `5ddd207`, from clean copies, each target on its own, for `ok` and `ok-opt`. What came after it changes this file and one paragraph of `GUIDE.md`; `run.sh` and the tests of records and of v0.7, which read the guide, ran again on that with GCC and pass.
+
+| Target | GCC 16.2.1 | Clang 23.1.5 |
+|---|---|---|
+| `make test` | 0 | 0 |
+| `make test-v5`, `test-v6`, `test-v7` | 0, 0, 0 | 0, 0, 0 |
+| `make fuzz` | 0 | 0 |
+| `make toolchain` | 0: AFFECTED (GCC PR 126313), protected | 0: AFFECTED by the error with floats |
+| `make toolchain STRICT=--strict` | 0 | not 0, for the floats, as before |
+
+The first run of `make fuzz` with GCC was cut off before its last steps by the time limit of the shell it ran in, without a failure until then. The one in the table is a new, whole run.
+Also: `okcore/` with `app`, `inventory` and `test`, and `platform/test.sh`, with both compilers. In a scratch copy of K3b (`330b0bf`), `random_fields.py --programs 300 --cases 100 --seed 1` with GCC ended with status 1 for `ok`; with this change to `ok.c` it passes for `ok` and `ok-opt`.

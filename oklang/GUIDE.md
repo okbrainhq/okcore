@@ -870,7 +870,8 @@ an empty buffer, and the function returned 0 and not 3. It is an error of plain 
 - **Build the emitted `.c` as a file of its own** and do not `#include` it in other C: then the options reach nothing else, in particular
   no host function. For the same reason the header does not have them.
 - **All other C needs `-fwrapv -fwrapv-pointer`** with these versions: host functions, the C that calls OkLang, and C that an `ok` without this block has emitted.
-  GCC's manual calls such a pragma a means for debugging. So give both options to the emitted C as well, where you control the build:
+  GCC's manual calls such a pragma a means for debugging. And with the pragma alone, GCC does not inline a `static inline` function of a header that is included before it into the emitted functions; with
+  both options on the command line it does. So give both to the emitted C as well, where you control the build:
 
 ```
 gcc -std=c11 -O3 -ffp-contract=off -fwrapv -fwrapv-pointer -DOK_NO_MAIN -c file.c
