@@ -97,9 +97,7 @@ fn more(x: mut I32[], y: I32[], a: Int) -> Int {{ for i in 0..2 {{ for j in 0..1
                     def more(x):
                         for i in range(2):
                             for j in range(12):
-                                i1, i2 = rule(i, j), 0
-                                v = at(y, fit(a + j)) + at(y, fit(fit(a * 2) + j))
-                                at(x, i1, v)
+                                at(x, rule(i, j), at(y, fit(a + j)) + at(y, fit(fit(a * 2) + j)))
                         return 9
                     call("more", more, y, a, result=True)
             yield f"the guard of x[{index}]", source, calls

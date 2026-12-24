@@ -2238,7 +2238,7 @@ EOF
     native tones 'fn tones(op: Int, s: Bytes, d: Bytes, count: Int, white: Int, lift: Int) -> Int'
     sed 's/ bool \(ok_f[0-9]*\) = / bool \1 = false \&\& /; s/ok_fn_/ok_twin_/g' "$T/tones.c" > "$T/tonestwin.c"
     loops=$(grep -c ' bool ok_f[0-9]* = ' "$T/tones.c")
-    if [ "$loops" -eq 6 ]; then ok; else bad "tones: $loops preflights, want 6"; fi
+    if [ "$loops" -eq 6 ] && [ "$(grep -c 'false &&' "$T/tonestwin.c")" -eq 6 ]; then ok; else bad "tones: $loops preflights, want 6"; fi
 
     src exif << 'EOF'
 fn load(file: File, b: Bytes, at: Int, count: Int) -> Bool { return read_at(file, b, at, count) == count; }
