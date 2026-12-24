@@ -41,16 +41,20 @@ state_model.random_value = lambda r, t, small: 0 if isinstance(t, Buffer) else r
 
 
 class States(state_model.States):
+    def shown(self, name):
+        """The fields that a program sees. All of them here; see view_model.py."""
+        return self.fields[name]
+
     def fixed(self, name):
         """The fields that only the C program can change: L4.2."""
-        return {t[0].length[0] for _, t in self.fields[name] if isinstance(t[0], Buffer) and not isinstance(t[0].length, int)}
+        return {t[0].length[0] for _, t in self.shown(name) if isinstance(t[0], Buffer) and not isinstance(t[0].length, int)}
 
     def plain(self, name):
         return all(self.plain(t[0]) if t[0] in self.fields else not isinstance(t[0], Buffer) for _, t in self.fields[name])
 
     def lengths(self, name, steps=()):
         """(path, whether a buffer of states has it) of every field in a state that is a length, with a number for each index."""
-        for field, (inner, sizes) in self.fields[name]:
+        for field, (inner, sizes) in self.shown(name):
             if isinstance(inner, Buffer) and not isinstance(inner.length, int):
                 yield steps + inner.length, inner.elem in self.fields
             if inner in self.fields:
@@ -61,7 +65,7 @@ class States(state_model.States):
         """All (steps, type, whether it can be changed) in a state; None if that is up to the root of the path."""
         yield steps, (name, ()), can
         fixed = self.fixed(name) if name in self.fields else ()
-        for field, (inner, sizes) in self.fields.get(name, ()):
+        for field, (inner, sizes) in self.shown(name) if name in self.fields else ():
             c = False if field in fixed else can
             for k in range(len(sizes)):
                 yield steps + (field,) + sizes[:k], (inner, sizes[k:]), c
@@ -128,8 +132,8 @@ def elements(field):
     """What is behind a buffer field now, as an argument gets it."""
     target, = struct.unpack_from("<Q", field.memory, field.offset)
     b = field.t[0]
-    n = b.length if isinstance(b.length, int) else load(field.owner, *b.length)
-    n = max(n, 0) if target else 0
+    n = 0 if not target else b.length if isinstance(b.length, int) else load(field.owner, *b.length)  # not read without a pointer: a Size can stop the function
+    n = max(n, 0)
     at = field.memory.targets[target - 1] if target else 0
     return Rows(field.states, field.memory, at, n, b.elem) if b.elem in field.states.fields else View(field.memory, at, n, b.elem)
 
@@ -214,7 +218,10 @@ class World:
                 self.pools.setdefault(t[0], []).append((p.offset, t[1][0]))
 
     def point(self, r, b, field, alias, odd):
-        n = b.length if isinstance(b.length, int) else load(field.owner, *b.length)
+        try:
+            n = b.length if isinstance(b.length, int) else load(field.owner, *b.length)
+        except fuzz.Trap:  # a Size that is no Int; there is nothing behind the pointer then
+            n = 0
         return self.buffer(r, b.elem, max(n, 0), alias, odd)
 
     def buffer(self, r, t, n, alias, odd=0.03):

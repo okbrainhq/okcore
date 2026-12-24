@@ -145,6 +145,7 @@ NEW = [
     # constants and new built-in functions
     (r"expected 'fn'(, 'record' or end of file)? but found 'const'", r"const\b", None),
     (r"expected 'fn'(, 'record' or end of file)? but found 'state'", r"state\b", None),  # states, which are declared before everything that needs one
+    (r"expected 'fn'(, 'record' or end of file)? but found '(include|extern)'", r"(include|extern)\b", None),  # and what C declares
     (rf"unknown function '{NAMED}'; .*", r"\(", None),
     (rf"function '{NAMED}' is in module '\w+'; .*", rf"{NAMED}\b", None),  # only a visible one hides the built-in one
     # floats: literals and types
@@ -371,7 +372,7 @@ EXCEPTIONS = [
         ("return;", False), ("const X = 1;", False), ("let x = a.b;", False)]),
     ("fn f(a: Int) { return; }", True), ("fn f(a: Int);", False), ("host fn f(a: Host);", True), ("host fn f(a: Host) { }", False), ("fn f() -> { }", False),
     ("record R { x: Int }\nfn f(r: R) -> Int { var x = r; return 1; }", False),
-    ("state S { x: U8 }\nfn f(s: S) -> Int { return 1; }", True), ("fn f() -> Int { return 1; }\nstate S { x: U8 }", True), ("state;", True), ("stated S { x: U8 }", False), ("record R { x: Int }\nfn f(r: R) -> Int { r.x = 1; return 1; }", False),
+    ("state S { x: U8 }\nfn f(s: S) -> Int { return 1; }", True), ("fn f() -> Int { return 1; }\nstate S { x: U8 }", True), ("state;", True), ("stated S { x: U8 }", False), ('include "a.h";\nfn f() -> Int { return 1; }', True), ("fn f() -> Int { return 1; }\nextern const X = 1;", True), ("externs const X = 1;", False), ("fn f(x: Size) -> Int { return 1; }", False), ("record R { x: Int }\nfn f(r: R) -> Int { r.x = 1; return 1; }", False),
     ("fn f(s: S) -> Int { return 1; }\nstate S { x: U8 }", False), ("record R { x: Int }\nfn f(r: R) -> Int { return r.x.y; }", False), ("fn f(b: Bytes) -> Int { return b[0][1]; }", False), ("fn f(b: Bytes) -> Int { clear(b); return 1; }", True),
     ("const X = 1;", True), ("fn f() -> Int { return 1; }\nconst X = 1;", True), ("let X = 1;", False),
     ("record R { x: F64 }\nfn f(r: R) -> Int { return 1; }", True), ("record R { x: Text }\nfn f(r: R) -> Int { return 1; }", False), ("fn f(a: Int) -> F32 { return 0.5; }", True),

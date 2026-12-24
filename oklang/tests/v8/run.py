@@ -414,6 +414,10 @@ class Tests(v7.Tests):
         print(f"{len(sources)} changed programs, {valid} of them valid")
         check(0 < valid < len(sources) / 2, "changed programs that are valid")
 
+    def is_complete(self, source):
+        """Whether the C of a valid program compiles by itself."""
+        return True
+
     def answer(self, i, source):
         path = self.tmp / f"changed{i}.ok"
         path.write_bytes(source)
@@ -422,7 +426,7 @@ class Tests(v7.Tests):
             for command in v7.COMMANDS:
                 r = subprocess.run([self.tmp / name, command, path], capture_output=True, timeout=300, env=dict(os.environ, LC_ALL="C", ASAN_OPTIONS="detect_leaks=0"))
                 answers[name, command] = r.returncode, r.stdout if command != "emit" else b"", r.stderr
-                if command == "emit" and r.returncode == 0:
+                if command == "emit" and r.returncode == 0 and self.is_complete(source):
                     path.with_suffix(".c").write_bytes(r.stdout)
                     c = run(*CC, *C_FLAGS, "-Wno-tautological-compare", "-Wno-self-assign", "-Wno-unknown-warning-option", "-fsyntax-only", path.with_suffix(".c"))
                     check(c.returncode == 0, f"the C of a changed program, {name}:\n{source.decode('latin-1')}\n{c.stderr[:2000]}")

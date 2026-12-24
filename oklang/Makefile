@@ -34,6 +34,9 @@ test: ok ok-opt
 		echo python3 tests/v8/random_fields.py && CC="$(CC)" python3 tests/v8/random_fields.py --dir build/fuzz-fields && \
 		CC="$(CC)" python3 tests/v8/random_fields.py --dir build/fuzz-fields --ok ./ok-opt && \
 		echo python3 tests/v8/buffer_fields.py && CC="$(CC)" python3 tests/v8/buffer_fields.py && \
+		echo python3 tests/v8/random_views.py && CC="$(CC)" python3 tests/v8/random_views.py --dir build/fuzz-views && \
+		CC="$(CC)" python3 tests/v8/random_views.py --dir build/fuzz-views --ok ./ok-opt && \
+		echo python3 tests/v8/views.py && CC="$(CC)" python3 tests/v8/views.py && \
 		echo python3 tests/v8/gcc_bounds.py && CC="$(CC)" python3 tests/v8/gcc_bounds.py && \
 		echo python3 tests/v8/toolchain.py && CC="$(CC)" python3 tests/v8/toolchain.py; \
 	else echo "note: no python3; skipping tests/records/run.py, tests/v7/run.py and tests/v8"; fi
@@ -79,6 +82,9 @@ fuzz: ok ok-opt
 	CC="$(CC)" python3 tests/v8/random_fields.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-fields
 	CC="$(CC)" python3 tests/v8/random_fields.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-fields --ok ./ok-opt
 	CC="$(CC)" python3 tests/v8/buffer_fields.py --rounds 600 --seed $(SEED)
+	CC="$(CC)" python3 tests/v8/random_views.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-views
+	CC="$(CC)" python3 tests/v8/random_views.py --programs 300 --cases 100 --seed $(SEED) --dir build/fuzz-views --ok ./ok-opt
+	CC="$(CC)" python3 tests/v8/views.py --rounds 600 --seed $(SEED)
 	CC="$(CC)" python3 tests/v8/shapes.py
 
 # Whether the C compiler has one of two known errors (tests/v8/toolchain.py). One is with floats; with STRICT=--strict it fails then.
