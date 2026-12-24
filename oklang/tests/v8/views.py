@@ -6,6 +6,10 @@ python3 tests/v8/views.py
     (view_cases.py); and those that must not; which arguments a Void[] and a Char[] take (condition K3c-2),
   - structs of C with views that are right and views that are wrong, and constants: a wrong one stops the C compiler, in the emitted C and in the
     header, and a right one does not; for other targets, too, macOS and some with small pointers among them; and what a C++ compiler sees of that,
+  - 'const' in a view: the type of a member for every type, all dimensions, all qualifiers and both directions of a mismatch; every way to what is in a
+    const member, each with every way to change it; and that it says nothing about when a number is read: the C of the functions is the same without the word,
+    and C code changes such members between two reads (view_host.ok with view_host.c, which also has a host function with a view, a Char[],
+    a Void[] and a Size[]),
   - what no compiler can see (condition K3c-1): one member of a union without a name is accepted today,
   - the layout of structs that are written by hand against the reference model,
   - functions that are written twice, in OkLang and in Python with view_model.py, on structs with more members than the view shows. Status, result,
@@ -107,6 +111,21 @@ class Tests(buffer_fields.Tests):
         r = self.compiler("check", self.program({"root": cases.PROTECTED_HEAD + cases.PROTECTED_FUNCTION + cases.STILL_FINE + "\n}"}))
         check(r.returncode == 0, f"allowed next to that: {r.stderr}")
 
+    def routes(self):
+        """What is in a const member of a view stays what it is, whatever way a program takes to it. Without the word it can be changed."""
+        n = 0
+        for roots, words, routes in (cases.ROOTS, ("const ", ""), cases.ROUTES), (cases.ROOTS_AROUND, ("", "const "), cases.ROUTES + cases.ROUTES_AROUND):
+            for start, place in roots:
+                buffer = place in ("vs[i]", "m.items[i]", "r.items[i]")  # a 'ref' does not go through one
+                statements = [start + text.replace("@", place) for text in routes if not (buffer and text.startswith("ref "))]
+                r = self.compiler("check", self.program({"root": cases.routes_head("", "") + "".join(f"if i == {k} {{ {text} }}\n" for k, text in enumerate(statements)) + "}"}))
+                check(r.returncode == 0, f"without const: {place}\n{r.stderr}")
+                for text in statements:
+                    r = self.compiler("check", self.program({"root": cases.routes_head(*words) + text + "\n}"}))
+                    check(r.returncode == 1 and re.fullmatch(r"\S+root\.ok:7:\d+: error: .*cannot be changed: '[^']+' is const in C\n", r.stderr), f"const, and {text}\n{r.stderr or 'accepted'}")
+                n += len(statements)
+        print(f"{self.name()}: {n} statements that would change what is in a const member")
+
     # ---------------------------------------------------------------- the C compiler and the views
 
     def write_view(self, header, declarations, parameter):
@@ -159,6 +178,48 @@ class Tests(buffer_fields.Tests):
                 self.no_warning(header, value)
             wrong += message is not None
         print(f"{self.name()}: {len(cases.VIEWS) + len(cases.CONSTANTS)} views and constants, {wrong} of them wrong, in the C, in the header and in C++")
+
+    def member_types(self):
+        """The type of a member is compared exactly, for all types and dimensions, with and without 'const' on both sides. Many members are in one struct,
+        and the C compiler has to name the wrong ones."""
+        dims = lambda sizes: "".join(f"[{n}]" for n in sizes)
+        shapes = [(), (4,), (2, 3), (2, 3, 4)]
+        members = []  # (declaration in C, type in the view, whether that is right)
+        numbers = dict(zip("U8 I8 U16 I16 U32 I32 U64 I64 F32 F64 Bool Size Char in".split(), "uint8_t int8_t uint16_t int16_t uint32_t int32_t uint64_t int64_t float double bool size_t char".split() + ["struct in"]))
+        for t, c in numbers.items():
+            for sizes in shapes:
+                for qualifiers in "", "const ", "volatile ", "const volatile ", "_Atomic ", "const _Atomic ":
+                    members += [(f"{qualifiers}{c} @{dims(sizes)}", f"{word}{t}{dims(sizes)}", word == qualifiers) for word in ("", "const ")]
+            for sizes in shapes[1:]:  # both are const, or both not, but one dimension is another one, is missing or is too many
+                others = [sizes[:i] + (n,) + sizes[i + 1:] for i in range(len(sizes)) for n in (sizes[i] - 1, sizes[i] + 1)] + [sizes[1:], sizes[:-1], (sizes + (1,))[:3], sizes[::-1]]
+                members += [(f"{word}{c} @{dims(sizes)}", f"{word}{t}{dims(other)}", False) for word in ("", "const ") for other in others if other != sizes]
+        for t, c in ("F32", "float"), ("U8", "uint8_t"), ("Char", "char"), ("Void", "void"), ("Size", "size_t"), ("in", "struct in"):
+            for sizes in shapes:
+                for behind in "", "const ", "volatile ":
+                    for pointer in "", "const ", "volatile ", "const volatile ", "_Atomic ", "restrict ":
+                        members += [(f"{behind}{c} *{pointer}@{dims(sizes)}", f"{word}{mut}{t}{dims(sizes)}[] len 4", word == pointer and behind in ("", "" if mut else "const ")) for word in ("", "const ") for mut in ("", "mut ")]
+        found, size = {"the C": set(), "the header": set()}, 200
+        for start in range(0, len(members), size):
+            part = members[start:start + size]
+            struct = lambda some: "struct t {\n" + "".join(f"    {c.replace('@', f'm{i}')};\n" for i, (c, _, _) in some) + "};"
+            view = lambda some: cases.IN_VIEW + f"extern state t {{ {', '.join(f'm{i}: {t}' for i, (_, t, _) in some)} }}"
+            every = list(enumerate(part))
+            self.write_view(struct(every), view(every), "v: mut t")
+            wrong = {f"m{i}" for i, (_, _, right) in every if not right}
+            for what, *argv in ("the C", "-DOK_NO_MAIN", self.tmp / "view.gen.c"), ("the header", "-x", "c", self.tmp / "view.h"):
+                r = run(*CC, "-std=c11", *(["-ferror-limit=0"] if "clang" in run(*CC, "--version").stdout else ["-fmax-errors=0"]), "-I", self.tmp, "-fsyntax-only", *argv)
+                named = set(re.findall(r"member '(\w+)' of struct t has another type than in OkLang", r.stderr))
+                odd = [members[start + int(m[1:])] for m in named ^ wrong]
+                check(not odd and len(re.findall(r"\berror: ", r.stderr)) == len(wrong), f"{what} of a view: accepted or refused wrongly: {odd[:5]}\n{'' if odd else r.stderr[:1500]}")
+            right = [m for m in every if m[1][2]]
+            if not right:
+                continue
+            self.write_view(struct(right), view(right), "v: mut t")
+            self.no_warning(f"the right members from {start} on", "a view")
+            if shutil.which(CXX):
+                r = run(CXX, "-std=c++11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I", self.tmp, "-fsyntax-only", "-x", "c++", self.tmp / "view.h")
+                check(r.returncode == 0, f"the right members in C++\n{r.stderr[:1500]}")
+        print(f"{self.name()}: the types of {len(members)} members, {sum(right for _, _, right in members)} of them right, in the C and in the header")
 
     def targets(self):
         """The header only needs what comes with a compiler, so Clang can check the types of any target: condition A18."""
@@ -414,6 +475,52 @@ void _start(void) {
             r = run(CXX, "-std=c++11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I", HERE, "-fsyntax-only", "-x", "c++", self.tmp / "views.gen.h")
             check(r.returncode == 0, f"the header of views.ok in C++\n{r.stderr[:2000]}")
 
+    # ---------------------------------------------------------------- C code that a program calls
+
+    def hosts(self):
+        """view_host.c: const members that C changes while the program runs, and a host function with a view and the types of C."""
+        text = self.generate(HERE / "view_host.ok").read_text()
+        (self.tmp / "view_host.h").rename(self.tmp / "view_host.gen.h")
+        for line in cases.HOST_SIGNATURES:
+            check(f"\n{line}\n" in text and f"\n{line}\n" in (self.tmp / "view_host.gen.h").read_text(), f"{line} is not in the C and in the header")
+        body = text[text.rindex("int ok_fn_vh_two("):]
+        check(body.startswith(cases.TWO_READS), f"two reads of a const member with a call between them\n{body[:1200]}")
+        sets = [("", text)] + [(what, change(text)) for what, mark, change in (("without fast copies", guarded.LOOP, guarded.without_fast), ("without narrow copies", guarded.NARROW, guarded.not_narrow)) if mark in text]
+        for what, changed in sets:
+            (self.tmp / "view_host.gen.c").write_text(changed)
+            for mode in self.modes:
+                build(*C_FLAGS, *mode, *WARNINGS, "-DOK_NO_MAIN", "-I", self.tmp, "-I", HERE, "-o", self.tmp / "view_host", HERE / "view_host.c", self.tmp / "view_host.gen.c")
+                r = run(self.tmp / "view_host")
+                check(r.returncode == 0 and not r.stdout and not r.stderr, f"view_host.c {what} {mode}: {r.returncode}\n{r.stdout[:2000]}{r.stderr[:2000]}")
+        if shutil.which(CXX):
+            r = run(CXX, "-std=c++11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I", HERE, "-fsyntax-only", "-x", "c++", self.tmp / "view_host.gen.h")
+            check(r.returncode == 0, f"the header of view_host.ok in C++\n{r.stderr[:2000]}")
+
+    def const_is_no_promise(self):
+        """'const' in a view changes the check of the member and the type of a 'ref' to it, and no other byte: the emitter never keeps a value because of it."""
+        rnd = random.Random(self.options.seed + 1)
+        sources = {"view_host": (HERE / "view_host.ok").read_text(), "views": (HERE / "views.ok").read_text()}
+        views = random_views.Views()
+        while len(sources) < 42:
+            states, _, programs = views.random_file(rnd, f"c{len(sources)}")
+            if any(states.const.values()):
+                sources[f"c{len(sources)}"] = views.source(self.tmp, f"c{len(sources)}", states) + "".join(p.ok_source() for p in programs)
+
+        def rest(source, command):
+            text = self.emitted(source, command)
+            text, n = re.subn(r"/\* extern state .*?\n#endif\n", "", text, flags=re.S)
+            check(n == len(re.findall(r"^extern state ", source, re.M)), f"{n} views in the C")
+            text = re.sub(r"^( *)const (\w+ \w+ \*const ok_v_\w+ = &)", r"\1\2", text, flags=re.M)  # a 'ref' to a const member is a pointer to const
+            return re.sub(r"0x[0-9a-f]{16}u|OK_H_\w+", "@", text)
+        words = 0
+        for name, source in sources.items():
+            without, n = re.subn(r"(?<=: )const ", "", source)
+            check(n > 0, f"{name}: no const member")
+            words += n
+            for command in "emit", "header":
+                check(rest(source, command) == rest(without, command), f"{command} of {name}: 'const' changes more than the check of the members")
+        print(f"{self.name()}: the C of {len(sources)} programs is the same without the 'const' of {words} members")
+
     # ---------------------------------------------------------------- C
 
     def compiled_text(self):
@@ -537,7 +644,7 @@ struct mixer { struct tr trk[8]; float *out[4]; uint32_t block; };
     def malformed(self):
         head = 'include "a.h";\n'
         sources = [line + cases.F for line, _, _ in cases.DECLARATIONS] + [head + line for line, _, _ in cases.FUNCTIONS] + [text for text, _ in cases.VALID] \
-            + [cases.BYTES_HEAD + cases.BYTES_FUNCTION + "\n".join(cases.TAKEN) + "}", cases.PROTECTED_HEAD + cases.PROTECTED_FUNCTION + cases.STILL_FINE + "}", (HERE / "views.ok").read_text()] * 12
+            + [cases.BYTES_HEAD + cases.BYTES_FUNCTION + "\n".join(cases.TAKEN) + "}", cases.PROTECTED_HEAD + cases.PROTECTED_FUNCTION + cases.STILL_FINE + "}", (HERE / "views.ok").read_text(), (HERE / "view_host.ok").read_text()] * 12
         rnd = random.Random(self.options.seed)
         views = random_views.Views()
         for i in range(30):
@@ -556,7 +663,7 @@ def main():
         tests = Tests(pathlib.Path(tmp), options)
         for name in buffer_fields.BUILDS:
             tests.use(name)
-            for step in tests.errors, tests.valid, tests.bytes, tests.protected, tests.views, tests.targets, tests.small, tests.layout, tests.twins, tests.edges, tests.interface, tests.compiled_text, tests.same_loops, tests.limits, tests.guide:
+            for step in tests.errors, tests.valid, tests.bytes, tests.protected, tests.routes, tests.views, tests.member_types, tests.targets, tests.small, tests.layout, tests.twins, tests.edges, tests.interface, tests.hosts, tests.const_is_no_promise, tests.compiled_text, tests.same_loops, tests.limits, tests.guide:
                 step()
         tests.malformed()
         print(f"{len(cases.DECLARATIONS) + len(cases.FUNCTIONS)} declarations that are refused, {len(cases.NOT_TAKEN)} arguments, and {len(cases.PROTECTED) + len(cases.NOT_PLAIN)} statements that would change what only C changes, or copy a view")

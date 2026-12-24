@@ -51,6 +51,16 @@ DECLARATIONS = [  # in the first line: (declaration, column, message)
     # const is for a member that C has
     ("state S as T { a: const U8 }", 19, CONST), ("extern const N = 1; state S { a: const U8 }", 34, CONST), ("state S { a: const U8 }", 14, OLD_FIELD + "'const'"), ("extern state S { a: const mut U8 }", 27, "'mut' belongs to a buffer field"), ("extern state S { a: mut const U8[] len 4 }", 25, FIELD + "'const'"),
     ("extern state S { a: const const U8 }", 27, FIELD + "'const'"), ("extern state S { a: const }", 21, FIELD + "'const'"), ("extern state S { a: const Int }", 27, "a field of a state has the type of a number in memory"),
+    # once, after the ':' and before 'mut', which only a buffer field has
+    ("extern state S { a: mut const F32 }", 25, FIELD + "'const'"), ("extern state S { a: const mut const U8[] len 4 }", 31, FIELD + "'const'"), ("extern state S { a: mut mut U8[] len 4 }", 25, FIELD + "'mut'"), ("extern state S { a: const const mut U8[] len 4 }", 27, FIELD + "'const'"),
+    *((f"extern state V {{ x: U8 }} extern state S {{ a: {c}mut {t} }}", 46 + len(c), "'mut' belongs to a buffer field") for c in ("", "const ") for t in ("U8", "F32[4]", "Size", "Char[4]", "Bool", "V", "V[2][3]")),
+    ("extern state S { const a: U8 }", 18, word("const")), ("extern state S { a: U8 const }", 24, "expected ',' or '}' but found 'const'"), ("extern state S { a: U8 const[4] }", 24, "expected ',' or '}' but found 'const'"), ("extern state S { a: U8[const 4] }", 24, "a size is an Int constant, and there is no constant 'const' above"),
+    ("extern state S { a: U8[] const len 4 }", 24, "says its length: U8[] len 64"), ("extern state S { a: U8[const] len 4 }", 24, "a size is an Int constant, and there is no constant 'const' above"), ("extern state S { a: U8[] len const 4 }", 36, "expected ',' or '}' but found '4'"), ("extern state S { a: U8[] len const n, n: U8 }", 36, "expected ',' or '}' but found 'n'"),
+    # and nowhere else
+    *((f"extern state V {{ x: U8 }} state S{tag} {{ a: const {t} }}", 39 + len(tag), CONST) for tag in ("", " as T") for t in ("V", "F32[4]", "F32[] len 4", "mut F32[] len 4", "Size")),
+    ("extern state const S { a: U8 }", 14, word("const")), ("extern const state S { a: U8 }", 20, "expected '=' but found 'S'"), ("extern state V { x: U8 } state S as const T { a: U8 }", 37, word("const")), ("extern const const N = 1;", 14, word("const")), ("extern const N: const I32 = 1;", 15, "expected '=' but found ':'"),
+    ("extern state V { x: U8 } record R { a: const Int }", 40, "a field must be Int, Bool, F32 or F64, but found 'const'"), ("extern state V { x: U8 } const T: const F32[2] = [1.0, 2.0];", 33, "expected '=' but found ':'"), ("extern state V { x: U8 } const T: F32[2] const = [1.0, 2.0];", 42, "expected '=' but found 'const'"),
+    ("extern state V { x: U8 } host fn g(h: Host, v: const V);", 48, TYPE + "'const'"), ("extern state V { x: U8 } host fn g(h: Host, v: mut const V);", 48, "'mut' belongs to a buffer type"), ("extern state V { x: U8 } host fn g(h: Host) -> const Int;", 48, "but found 'const'"),
     # lengths
     *((f"extern state S {{ a: F32[] len n, n: {t} }}", 31, f"'n' is {t}{KIND}") for t in ("U64", "Char", "Bool", "F64", "Size[2]")), ("extern state S { a: F32[] len m, n: Size }", 31, "there is no field 'm' in state S, and no such constant above"),
     ("extern state S { a: Void[] }", 26, "says its length: Void[] len 64, or len and the name of a field"), ("extern state S { b: Bool[] len 4 }", 21, "a buffer has numbers or states as elements, and no Bool"), ("extern state S { a: Char[] len 0 }", 32, "the length of a buffer field must be 1 or more"),
@@ -62,6 +72,8 @@ DECLARATIONS = [  # in the first line: (declaration, column, message)
     ('include "a.h"; use b;', 16, "'use' must come first in the file"),
 ]
 FUNCTIONS = [  # below an include: (function, column, message)
+    *((f"fn f(a: const {t}) {{ }}", 9, TYPE + "'const'") for t in ("Int", "F32[]", "mut F32[]", "Void[]", "Char[]", "Host", "Text")), ("fn f(a: mut const F32[]) { }", 9, "'mut' belongs to a buffer type"), ("fn f(const a: Int) { }", 12, "expected ':'"), ("fn f() -> const Int { return 1; }", 11, "but found 'const'"),
+    ("fn f() { let x: const Int = 1; }", 17, "but found 'const'"), ("fn f() { var x: const F32 = 1.0; }", 17, "but found 'const'"), ("fn f() { var x: const F32[4]; }", 17, "but found 'const'"), ("fn f() { const x = 1; }", 10, "expected 'let', 'var', 'if', 'for', 'return' or an assignment"),
     ("fn f(a: Size) { }", 9, "Size is only the type of an element, as in Size[]; a value of it is an Int"), ("fn f(a: Char) { }", 9, "Char is only the type of an element"), ("fn f(a: Void) { }", 9, "Void is only the type of what is behind a pointer, as in Void[]"), ("fn f(a: mut Size) { }", 9, "'mut' belongs to a buffer type"),
     ("fn f() -> Size { return 1; }", 11, "Size is only the type of an element"), ("fn f() -> Char[] { return 1; }", 11, "only a parameter can have type Char[]"), ("fn f(a: Char[4]) { }", 14, "a parameter is a buffer of any length; write Char[]"),
     ("fn f(a: Void[]) -> Int { return a[0]; }", 33, "'a' is Void[], which has no elements here; pass it to a function as a U8[]"), ("fn f(a: mut Void[]) { a[0] = 1; }", 23, "'a' is mut Void[], which has no elements here"),
@@ -118,6 +130,35 @@ PROTECTED = [  # (statement, column, message)
     # a view of which nothing can be changed: through a read-only parameter
     ("r.k = 1;", 1, "'r' is V, which cannot be changed"), ("setp(r.p);", 6, "must be mut P but is P, which cannot be changed"), ("r.p.z[0] = 1.0;", 1, "'r' is V, which cannot be changed"),
 ]
+# Every way to a const member, and all that would change what is in it. The word is the only reason: without it all this is fine.
+MEMBERS = [("n", "U32"), ("big", "U64"), ("s", "Size"), ("c", "Char"), ("b", "Bool"), ("g", "F64"), ("row", "F32[4]"), ("deep", "F32[2][3]"), ("cube", "F32[2][3][4]"), ("name", "Char[4]"), ("sizes", "Size[2]"), ("flags", "Bool[3]"), ("in", "In"), ("ins", "In[2]"), ("p", "P"), ("ps", "P[2]")]
+
+
+def routes_head(inner, around):
+    """The two arguments are 'const ' or empty: for each member of V, and for a whole V0, in which nothing is const, in a K."""
+    fields = lambda word: ", ".join(f"{name}: {word}{t}" for name, t in MEMBERS)
+    return f"""state Q {{ u: U8[3], w: F64 }} state P {{ k: I32, z: F32[4], q: Q, qs: Q[2] }} extern state In {{ k: I32, u: U8[3], q: Q }}
+extern state V {{ {fields(inner)} }} extern state V0 {{ {fields("")} }} extern state O {{ v: V, vs: V[2] }} extern state K {{ v: {around}V0, vs: {around}V0[2] }}
+state M {{ v: V, vs: V[2], o: O, items: mut V[] len 3, k: K, ks: K[2] }}
+fn f32s(x: mut F32[]) {{ }} fn u8s(x: mut U8[]) {{ }} fn chars(x: mut Char[]) {{ }} fn voids(x: mut Void[]) {{ }} fn sizes(x: mut Size[]) {{ }} fn in(x: mut In) {{ }} fn ins(x: mut In[]) {{ }} fn p(x: mut P) {{ }} fn ps(x: mut P[]) {{ }} fn q(x: mut Q) {{ }} fn qs(x: mut Q[]) {{ }} fn v0(x: mut V0) {{ }} fn v0s(x: mut V0[]) {{ }}
+host fn c_f32s(h: Host, x: mut F32[]); host fn c_voids(h: Host, x: mut Void[]); host fn c_chars(h: Host, x: mut Char[]); host fn c_sizes(h: Host, x: mut Size[]); host fn c_in(h: Host, x: mut In); host fn c_ps(h: Host, x: mut P[]); host fn c_q(h: Host, x: mut Q); host fn c_v0(h: Host, x: mut V0);
+fn f(h: Host, m: mut M, v: mut V, vs: mut V[], r: M, k: mut K, x: F32[], y: U8[], z: Size[], t: Char[], pr: P, prs: P[], i: Int) {{
+"""
+
+
+ROOTS = [("", "v"), ("", "vs[i]"), ("", "m.v"), ("", "m.vs[i]"), ("", "m.o.v"), ("", "m.o.vs[1]"), ("", "m.items[i]"), ("", "r.items[i]"), ("ref a = m.vs[i]; ", "a"), ("ref a = m.o; ", "a.vs[i]")]
+ROOTS_AROUND = [("", "k.v"), ("", "k.vs[i]"), ("", "m.k.v"), ("", "m.ks[i].vs[1]"), ("ref a = k.v; ", "a"), ("ref a = m.ks[1]; ", "a.vs[i]"), ("ref a = m.ks[i]; ref e = a.vs[1]; ", "e")]
+ROUTES = [  # @ is a V
+    "@.n = 1;", "@.big = i;", "@.s = 1;", "@.c = 1;", "@.b = true;", "@.g = 1.0;", "@.row[i] = 1.0;", "@.deep[1][i] = 1.0;", "@.cube[1][i][2] = 1.0;", "@.name[0] = 1;", "@.sizes[i] = 1;", "@.flags[i] = false;",
+    "fill(@.row, 0.0);", "fill(@.row[1..i], 0.0);", "fill(@.deep[i], 0.0);", "fill(@.cube[1][i][0..2], 0.0);", "fill(@.name, 0);", "fill(@.sizes[0..1], 0);", "copy(@.row, x);", "copy(@.row[0..2], @.row[2..4]);", "copy(@.cube[i][0], x);", "copy(@.name, t);", "copy(@.sizes, z);",
+    "f32s(@.row);", "f32s(@.row[0..i]);", "f32s(@.deep[1]);", "f32s(@.cube[i][1][1..2]);", "chars(@.name);", "chars(@.name[1..2]);", "chars(@.row);", "u8s(@.name);", "voids(@.row);", "voids(@.name);", "voids(@.sizes);", "voids(@.deep[0][0..1]);", "sizes(@.sizes);",
+    "c_f32s(h, @.row);", "c_f32s(h, @.cube[0][i]);", "c_voids(h, @.deep[i]);", "c_chars(h, @.name[0..2]);", "c_sizes(h, @.sizes);", "c_in(h, @.in);", "c_ps(h, @.ps);", "c_ps(h, @.ps[0..1]);", "c_q(h, @.p.q);", "c_q(h, @.ins[i].q);",
+    "@.in.k = 1;", "@.in.u[i] = 1;", "@.in.q.w = 1.0;", "@.ins[i].k = 1;", "@.ins[1].q.u[2] = 1;", "in(@.in);", "in(@.ins[i]);", "ins(@.ins);", "ins(@.ins[1..2]);", "q(@.in.q);", "fill(@.in.u, 0);", "u8s(@.ins[i].q.u);", "voids(@.in.q.u[0..1]);",
+    "@.p = pr;", "@.p = @.ps[1];", "@.p.k = 1;", "@.p.z[i] = 1.0;", "@.p.q = pr.q;", "@.p.q.w = 1.0;", "@.p.qs[i] = pr.q;", "@.p.qs[i].u[2] = 1;", "@.ps[i] = pr;", "@.ps[1].qs[0].w = 1.0;", "clear(@.p);", "clear(@.p.q);", "clear(@.p.qs[1]);", "clear(@.ps[i]);", "clear(@.in.q);",
+    "p(@.p);", "p(@.ps[i]);", "ps(@.ps);", "ps(@.ps[0..1]);", "q(@.p.q);", "qs(@.ps[1].qs);", "copy(@.ps, prs);", "copy(@.ps[0..1], @.ps[1..2]);", "copy(@.p.qs, pr.qs);", "fill(@.p.z, 0.0);", "fill(@.p.qs[1].u[0..2], 0);", "f32s(@.ps[1].z);", "u8s(@.p.q.u);", "copy(@.p.z, x);",
+    "ref e1 = @.p; e1.k = 1;", "ref e1 = @.p; e1 = pr;", "ref e1 = @.ps[i]; clear(e1);", "ref e1 = @.p; p(e1);", "ref e1 = @.p; fill(e1.z, 0.0);", "ref e1 = @.p; copy(e1.qs, pr.qs);", "ref e1 = @.p; f32s(e1.z[1..2]);", "ref e1 = @.p; ref e2 = e1.qs[i]; e2.u[0] = 1;", "ref e1 = @.ps[1]; ref e2 = e1.q; c_q(h, e2);", "ref e1 = @.in; e1.k = 1;", "ref e1 = @.ins[i]; in(e1);", "ref e1 = @.ins[i]; ref e2 = e1.q; clear(e2);",
+]
+ROUTES_AROUND = ["v0(@);", "c_v0(h, @);"]  # these are for a const V0 only: a V can be passed as 'mut', and its members stay const there
 VIEW = "it is a view, and its struct in C can have more in it"
 PLAIN = ": only one of numbers, Bools, and arrays and states of these can"
 NOT_PLAIN = [  # condition K3a-1, with a C struct
@@ -143,6 +184,7 @@ VALID = [  # and what 'check' prints
 # ---------- structs of C, and views of them. (the header, the view, None if the view is right and else what a C compiler says, whether C++ sees it, too)
 T = "struct t { "
 OTHER, UNALIGNED, SHARED = "has another type than in OkLang", "is not aligned", "shares memory with another field of the view"
+TYPEDEFS = "typedef const uint32_t cu32; typedef const float crow[4]; typedef float row[4]; typedef const struct in cin; typedef float *const fixed; typedef const char *name; "  # a const that the struct does not show
 VIEWS = [
     (T + "uint8_t a; int8_t b; uint16_t c; int16_t d; uint32_t e; int32_t f; uint64_t g; int64_t h; float i; double j; bool k; size_t l; char m; };", "m: Char, l: Size, a: U8, b: I8, c: U16, d: I16, e: U32, f: I32, g: U64, h: I64, i: F32, j: F64, k: Bool", None, 0),
     (T + "char pad; double x; char more[3]; int32_t y; volatile int v; _Atomic int w; unsigned b : 3; struct { int q; } u; void (*f)(void); };", "y: I32, x: F64", None, None),
@@ -167,6 +209,10 @@ VIEWS = [
     # qualifiers
     (T + "const uint32_t a; };", "a: U32", OTHER, 0), (T + "uint32_t a; };", "a: const U32", OTHER, 0), (T + "const float a[4]; };", "a: F32[4]", OTHER, 0), (T + "float a[4]; };", "a: const F32[4]", OTHER, 0), (T + "const struct in a; };", "a: in", OTHER, 0), (T + "const struct in a[2]; };", "a: in[2]", OTHER, 0), (T + "float *const a; };", "a: mut F32[] len 4", OTHER, 0), (T + "float *a; };", "a: const mut F32[] len 4", OTHER, 0), (T + "const float *a; };", "a: const F32[] len 4", OTHER, 0),
     (T + "volatile uint32_t a; };", "a: U32", OTHER, 0), (T + "const volatile uint32_t a; };", "a: const U32", OTHER, 0), (T + "volatile float a[4]; };", "a: F32[4]", OTHER, 0), (T + "_Atomic uint32_t a; };", "a: U32", OTHER, None), (T + "_Atomic uint32_t a[4]; };", "a: U32[4]", OTHER, None), (T + "_Atomic(float *) a; };", "a: mut F32[] len 4", OTHER, None), (T + "float *restrict a; };", "a: mut F32[] len 4", OTHER, None),
+    (T + "const _Atomic uint32_t a; };", "a: const U32", OTHER, None), (T + "const _Atomic uint32_t a; };", "a: U32", OTHER, None), (T + "const volatile float a[2][3]; };", "a: const F32[2][3]", OTHER, 0), (T + "float *const volatile a; };", "a: const mut F32[] len 4", OTHER, 0), (T + "float *const restrict a; };", "a: const mut F32[] len 4", OTHER, None),
+    (T + "const unsigned a : 32; };", "a: const U32", "bit-field", 1), (T + "const unsigned a : 3, b : 5; };", "a: const U8", "bit-field", 1), (T + "const bool a : 1; };", "a: const Bool", "bit-field", 1), (T + "const uint32_t n; const float a[]; };", "a: const F32[8]", "incomplete type", 1), (T + "union { const float f; const uint32_t u; }; };", "f: const F32, u: const U32", SHARED, 1),
+    (TYPEDEFS + T + "cu32 a; crow b; const row c; crow d[2]; cin e; cin f[2]; fixed g; fixed h[2]; const name i; name j; };", "a: const U32, b: const F32[4], c: const F32[4], d: const F32[2][4], e: const in, f: const in[2], g: const mut F32[] len 4, h: const mut F32[2][] len 4, i: const Char[] len 4, j: Char[] len 4", None, 0),
+    *((TYPEDEFS + T + f"{c} a; }};", f"a: {t}", OTHER, 0) for c, t in (("cu32", "U32"), ("crow", "F32[4]"), ("const row", "F32[4]"), ("cin", "in"), ("fixed", "mut F32[] len 4"), ("const name", "Char[] len 4"), ("name", "const Char[] len 4"), ("row", "const F32[4]"))),
     # pointers
     (T + "const float *a; };", "a: mut F32[] len 4", OTHER, 0), (T + "const void *a; };", "a: mut Void[] len 4", OTHER, 0), (T + "double *a; };", "a: F32[] len 4", OTHER, 0), (T + "volatile float *a; };", "a: F32[] len 4", OTHER, 0), (T + "float **a; };", "a: F32[] len 4", OTHER, 0), (T + "float (*a)[4]; };", "a: F32[] len 4", OTHER, 0), (T + "void (*a)(void); };", "a: mut Void[] len 4", OTHER, 0), (T + "void *a; };", "a: mut U8[] len 4", OTHER, 0), (T + "void *a; };", "a: Char[] len 4", OTHER, 0), (T + "uint8_t *a; };", "a: mut Void[] len 4", OTHER, 0),
     (T + "char *a; };", "a: U8[] len 4", OTHER, 0), (T + "float *a[2]; };", "a: F32[] len 4", OTHER, 1), (T + "float *a; };", "a: F32[2][] len 4", OTHER, 1), (T + "float *a[2][3]; };", "a: F32[3][2][] len 4", OTHER, 0), (T + "float *a[2]; const float *b[2]; };", "a: F32[2][] len 4, b: mut F32[2][] len 4", OTHER, 0), (T + "struct in *a; };", "a: mut F32[] len 4", OTHER, 0), (T + "_Atomic float *a; };", "a: F32[] len 4", OTHER, None), (T + "uint64_t *a; };", "a: mut I64[] len 4", OTHER, 0),
@@ -366,3 +412,21 @@ PARTS = [  # (function, what is in its C in this order). Below the view above an
     ("var h = 0; for i2 in 0..len(z) { h = h ^ z[i2]; } return h;", ["if (ok_f", "const uint64_t ok_t", "= ok_v_z[ok_v_i2];", "> INT64_MAX) return OK_NARROW;", "} else {", "ok_get_size(ok_v_z"]),
     ("for i2 in 0..len(c) { c[i2] = c[i2] & 127; } return 1;", ["uint8_t *const ok_v_c = (uint8_t *)ok_p_c;", "if (ok_f", "= (uint8_t)ok_v_c[ok_v_i2];", "ok_v_c[ok_v_i2] = (uint8_t)", "} else {"]),
 ]
+
+# ---------- view_host.ok
+HOST_SIGNATURES = [
+    "int ok_host_vh_tick(ok_host *ok_v_h, int64_t *ok_out);", "int ok_host_vh_touch(ok_host *ok_v_h, struct vh_desk *ok_p_d);",
+    "int ok_host_vh_work(ok_host *ok_v_h, struct vh_desk *ok_p_d, const struct vh_desk *ok_p_see, const char *ok_p_name, int64_t ok_n_name, char *ok_p_label, int64_t ok_n_label, const void *ok_p_bytes, int64_t ok_n_bytes, void *ok_p_raw, int64_t ok_n_raw, const size_t *ok_v_seen, int64_t ok_n_seen, size_t *ok_v_counts, int64_t ok_n_counts, int64_t *ok_out);",
+]
+TWO_READS = """int ok_fn_vh_two(ok_host *ok_v_h, const struct vh_desk *ok_p_d, int64_t *ok_out) {
+    int ok_e = OK_OK; /* status of the last checked operation */
+    (void)ok_e;
+    (void)ok_v_h;
+    (void)ok_p_d;
+    const int64_t ok_t1 = ok_p_d->rate;
+    int64_t const ok_v_a = ok_t1;
+    (void)ok_v_a;
+    int64_t ok_t2 = 0;
+    if (ok_host_vh_tick(ok_v_h, &ok_t2) != 0) return OK_HOST;
+    (void)ok_t2;
+"""

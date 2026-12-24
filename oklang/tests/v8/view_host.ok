@@ -1,0 +1,40 @@
+// Views and host functions. In the first part C code changes const members between two reads: 'const' says what this program may do, and
+// nothing about when a number changes. In the second, a host function gets a view, a Char[], a Void[] and a Size[]. For view_host.c.
+include "view_host.h";
+
+extern state vh_at { k: U32, v: F32[2] }
+extern state vh_desk {
+    rate: const U32, slot: const U8, on: const Bool, row: const F32[4], at: const vh_at, seen: const Size,
+    name: Char[12], counts: Size[3], raw: mut Void[] len raw_len, raw_len: Size
+}
+
+host fn vh_tick(h: Host) -> Int;                    // changes the const members of the desk that it knows from h, and gives 0
+host fn vh_touch(h: Host, d: mut vh_desk);          // the same, of the desk that it gets
+host fn vh_work(h: Host, d: mut vh_desk, see: vh_desk, name: Char[], label: mut Char[], bytes: Void[], raw: mut Void[], seen: Size[], counts: mut Size[]) -> Int;
+
+fn vh_two(h: Host, d: vh_desk) -> Int { let a = d.rate; drop vh_tick(h); return a * 1000 + d.rate; }
+fn vh_sum(h: Host, d: vh_desk) -> Int { return d.rate * 1000 + vh_tick(h) + d.rate; }
+fn vh_mut(h: Host, d: mut vh_desk) -> Int { let a = d.rate; vh_touch(h, d); return a * 1000 + d.rate; }
+fn vh_inner(h: Host, d: vh_desk) -> Int { ref p = d.at; let a = p.k; drop vh_tick(h); return a * 1000 + p.k; }
+fn vh_element(h: Host, d: vh_desk, i: Int) -> F32 { let a = d.row[i]; drop vh_tick(h); return a * 100.0 + d.row[i]; }
+
+fn vh_total(x: F32[]) -> F32 { var t = f32(0); for i in 0..len(x) { t = t + x[i]; } return t; }
+fn vh_array(h: Host, d: vh_desk) -> F32 { let a = vh_total(d.row); drop vh_tick(h); return a * 100.0 + vh_total(d.row); }
+
+// The index is tested each time, with the number that is there then.
+fn vh_index(h: Host, d: vh_desk, x: U8[]) -> Int { let a = x[d.slot]; drop vh_tick(h); return a * 1000 + x[d.slot]; }
+fn vh_flag(h: Host, d: vh_desk) -> Int { if d.on { drop vh_tick(h); if d.on { return 1; } return 2; } return 3; }
+fn vh_size(h: Host, d: vh_desk) -> Int { let a = d.seen; drop vh_tick(h); return d.seen - a; }
+
+fn vh_loop(h: Host, d: vh_desk, x: mut F32[]) { for i in 0..len(x) { x[i] = f32(d.rate + i) + d.at.v[1]; drop vh_tick(h); } }
+fn vh_until(h: Host, d: vh_desk, end: Int) -> Int { var n = 0; while d.rate < end { drop vh_tick(h); n = n + 1; } return n; }
+fn vh_times(h: Host, d: vh_desk) -> Int { var n = 0; for i in 0..d.rate { drop vh_tick(h); n = n + 1; } return n * 1000 + d.rate; }   // the end is read once
+
+fn vh_job(h: Host, d: mut vh_desk, text: Char[], x: mut F32[], c: mut Size[], n: Int) -> Int {
+    let a = d.name[0] * 1000000 + d.counts[0] * 1000 + d.rate;
+    let got = vh_work(h, d, d, text, d.name, x[1..n], d.raw, c, d.counts);
+    return a + got + d.name[0] * 1000000 + d.counts[0] * 1000 + d.rate;
+}
+fn vh_parts(h: Host, d: mut vh_desk, x: mut F32[], c: mut Size[], n: Int) -> Int {
+    return vh_work(h, d, d, d.name[2..n], d.name[n..12], d.counts, x, d.counts[1..3], c[0..n]) + len(d.raw);
+}
