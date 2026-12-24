@@ -9,11 +9,14 @@
  * User text never reaches the C output raw: names get an ok_ prefix, Int and float
  * literals are re-printed from their value and Text literals are re-escaped.
  *
- * The words added after v0.2 (var, for, in, step, record, use, host, while, const,
+ * The words added after v0.2 (var, for, in, step, record, use, host, while, const, state,
  * break, continue, drop, mut, Bytes, Samples, File, Host and the built-in function names)
  * are recognized by position and are not reserved, so every older program keeps its
  * meaning. The types F32, F64, U8, ... and the functions that came with v0.8 are not reserved either: a
  * record or a function of the program with such a name is used instead, where it is visible.
+ *
+ * A record is a value; a state is memory that belongs to somebody else, or to a 'var' of a function, and its
+ * fields can be assigned. What a program does with it is always about a place in it: see "paths" below.
  *
  * A function can call the ones before it in the file, and nothing else besides
  * the built-in functions. So a call is resolved while it is parsed, there is no
@@ -64,6 +67,10 @@
 #ifndef OKLANG_PREFLIGHT
 #define OKLANG_PREFLIGHT 2
 #endif
+/* Also for tests: a state whose name starts with this counts as one that has more than plain data. */
+#ifndef OKLANG_NOT_PLAIN
+#define OKLANG_NOT_PLAIN ""
+#endif
 
 #define MAX_SRC (1 << 20) /* source bytes */
 #define MAX_NAME 63       /* bytes in a name */
@@ -77,12 +84,16 @@
 #define MAX_CONSTS 1024   /* constants in a file */
 #define MAX_ALL_CONSTS 4096
 #define MAX_FIELDS 64     /* fields in a record */
+#define MAX_STATE_FIELDS 256 /* fields in a state */
+#define MAX_STATE INT32_MAX /* bytes of a state: an object of that size is possible on every target */
+#define MAX_DIMENSIONS 3  /* of an array in a state */
+#define MAX_STEPS 16      /* fields and indexes in a path */
 #define MAX_DEPTH 100     /* nesting of blocks and expressions */
 #define MAX_SYMS 1024     /* names visible at once */
 #define MAX_ASSIGNED 1024 /* names that a loop assigns, for it to get a preflight */
 #define MAX_ARGS 4        /* arguments of a built-in function */
 #define MAX_TABLE 4096    /* elements of a table of constants */
-#define MAX_ARRAYS 65536  /* bytes of the arrays that a function declares */
+#define MAX_ARRAYS 65536  /* bytes of the arrays and states that a function declares */
 #define INT_RANGE_MSG "Int literal is out of range (the largest Int is 9223372036854775807)"
 
 #if defined(__GNUC__) || defined(__clang__) /* parameter f is a format for printf, a is the first argument for it */
@@ -425,8 +436,11 @@ typedef enum {
  * Buffers, among them Bytes and Samples, and File are borrowed: only a parameter can have such a type,
  * and only indexing and calls accept it. So is Host, which only calls accept.
  *
- * A TK_BUFFER with a size is an array that a function declares, or a table of constants. It is used
- * like a buffer parameter, and its length is known here.
+ * A TK_BUFFER with a size is an array that a function declares, one in a state, or a table of constants. It is used
+ * like a buffer parameter, and its length is known here. Only one in a state can have arrays as elements.
+ *
+ * TK_STATE is a struct in memory. Each state has two types, a read-only one, which also stands for the state as a
+ * field and as an element, and one that can be changed ("mut").
  *
  * TK_STORED is the form of a value in memory. No expression has such a type: an
  * element is read as a 'value', and has to fit lo..hi when it is stored. U64 is the one that
@@ -436,29 +450,30 @@ typedef enum {
  *
  * TK_FLOAT is F32 and F64, and ty_open for an expression whose float literals can still become
  * both; see "types of float literals". No other part of the compiler sees ty_open. */
-typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE, TK_FLOAT } TypeKind;
+typedef enum { TK_INT, TK_TEXT, TK_BOOL, TK_RECORD, TK_BUFFER, TK_FILE, TK_HOST, TK_STORED, TK_NONE, TK_FLOAT, TK_STATE } TypeKind;
 
 typedef struct Type {
     TypeKind kind;
     const char *name;
     const char *c;               /* the C type, up to the name that it declares */
-    const struct Record *record; /* TK_RECORD */
-    const struct Type *elem;     /* TK_BUFFER: the TK_STORED type of its elements */
-    bool writable;               /* TK_BUFFER */
+    const struct Record *record; /* TK_RECORD, TK_STATE */
+    const struct Type *elem;     /* TK_BUFFER: the type of its elements in memory: TK_STORED, a state, and in a state also Bool or an array */
+    bool writable;               /* TK_BUFFER, TK_STATE */
     int64_t size;                /* TK_BUFFER: the length of an array or a table, else 0 */
     const struct Type *value;    /* these are for TK_STORED */
     const char *cast;            /* also for TK_FLOAT */
     int64_t lo, hi;
     Helper get, put;             /* checked access to an element */
-    int bytes;
+    int bytes, align;            /* of everything that can be in memory: also for ty_bool, a TK_STATE, and a TK_BUFFER with a size */
+    struct Type *next;           /* TK_BUFFER: see buffer_type */
 } Type;
 
 static const Type ty_int = { .kind = TK_INT, .name = "Int", .c = "int64_t " };
 static const Type ty_text = { .kind = TK_TEXT, .name = "Text", .c = "const char *" };
-static const Type ty_bool = { .kind = TK_BOOL, .name = "Bool", .c = "bool " };
+static const Type ty_bool = { .kind = TK_BOOL, .name = "Bool", .c = "bool ", .bytes = 1, .align = 1 };
 #define STORED(type, ctype, value_type, low, high, helper, n) \
     { .kind = TK_STORED, .name = #type, .c = #ctype " ", .value = &(value_type), .cast = "(" #ctype ")", .lo = (low), .hi = (high), \
-      .get = H_GET_##helper, .put = H_PUT_##helper, .bytes = (n) }
+      .get = H_GET_##helper, .put = H_PUT_##helper, .bytes = (n), .align = (n) }
 static const Type ty_f32 = { .kind = TK_FLOAT, .name = "F32", .c = "float ", .cast = "(float)" };
 static const Type ty_f64 = { .kind = TK_FLOAT, .name = "F64", .c = "double ", .cast = "(double)" };
 static const Type ty_u8 = STORED(U8, uint8_t, ty_int, 0, UINT8_MAX, U8, 1);
@@ -485,31 +500,37 @@ static Table types = TABLE(Type);
 
 static bool is_buffer(const Type *t) { return t->kind == TK_BUFFER; }
 static bool is_record(const Type *t) { return t->kind == TK_RECORD; }
+static bool is_state(const Type *t) { return t->kind == TK_STATE; }
 static bool is_float(const Type *t) { return t->kind == TK_FLOAT; }
 static bool is_borrowed(const Type *t) { return is_buffer(t) || t->kind == TK_FILE || t->kind == TK_HOST; }
 static bool is_number(const Type *elem) { return elem->kind == TK_STORED && elem->value && (elem->value == &ty_int || is_float(elem->value)); }
 static bool is_wide(const Type *stored) { return stored->lo < INT32_MIN || stored->hi > INT32_MAX; } /* an Int that need not fit in int32_t */
 static bool is_u64(const Type *stored) { return stored->get == H_GET_U64; }
 
-static bool typed_buffers; /* whether the program has any with a type of v0.8 */
+static bool typed_buffers; /* whether the program has any with a type of v0.8, or a state */
 static bool bit_operators; /* or an operator on bits */
+static int nstates;        /* how many states are declared so far, also in other files */
 
 /* The type T[] or mut T[], or T[size] of an array or a table. */
 static const Type *buffer_type(const Type *elem, bool writable, int64_t size) {
+    static Type *lists[1024]; /* the ones that exist, by elements and size */
+    Type **const list = &lists[((uintptr_t)elem / sizeof *elem + (uint64_t)size) % 1024];
     typed_buffers = true;
     if (elem == &ty_u8 && !writable && size == 0) return &ty_octets;
-    for (int i = 0; i < types.count; i++) {
-        const Type *t = entry(&types, i);
-        if (is_buffer(t) && t->elem == elem && t->writable == writable && t->size == size) return t;
-    }
+    for (const Type *t = *list; t; t = t->next)
+        if (t->elem == elem && t->writable == writable && t->size == size) return t;
     Buf name = { 0 }, c = { 0 };
-    if (size > 0) add(&name, "%s[%" PRId64 "]", elem->name, size);
+    const Type *base = elem;
+    while (is_buffer(base)) base = base->elem;
+    if (size > 0) add(&name, "%s[%" PRId64 "]", base->name, size);
     else add(&name, "%s%s[]", writable ? "mut " : "", elem->name);
+    for (const Type *t = elem; is_buffer(t); t = t->elem) add(&name, "[%" PRId64 "]", t->size);
     add(&c, "%s%s*", writable ? "" : "const ", elem->c);
     Type *t = new_entry(&types);
-    *t = (Type){ .kind = TK_BUFFER, .name = name.s, .c = c.s, .elem = elem, .writable = writable, .size = size };
+    *t = (Type){ .kind = TK_BUFFER, .name = name.s, .c = c.s, .elem = elem, .writable = writable, .size = size,
+                 .bytes = (int)(size * elem->bytes), .align = elem->align, .next = *list };
     types.count++;
-    return t;
+    return *list = t;
 }
 
 /* A file of the program. The given one is the first. */
@@ -542,14 +563,21 @@ static void add_member(Table *t, Token name, const Type *type) {
     t->count++;
 }
 
-/* A record is a flat value that never changes. */
+/* A record is a flat value that never changes. A state is declared in the same way, and the names of both are unique
+ * together, so it is one of these too; but its fields have types of memory. It is laid out like the C struct. */
 typedef struct Record {
     Token name;
-    Table fields;          /* of Member: Int, Bool, F32 or F64 */
+    Table fields;          /* of Member: Int, Bool, F32 or F64; in a state TK_STORED, Bool, a state, or an array with a size */
     const Type *type;
     const char *usage;     /* NAME { FIELD: TYPE, ... } */
     uint64_t shape;        /* hash of the usage */
     const Module *module;  /* where it is declared */
+    bool state;            /* the rest is for a state */
+    const Type *changing;  /* mut NAME */
+    bool plain;            /* all in it is numbers, Bool, and arrays and states of these. Only such a state can be copied,
+                            * cleared, or be a 'var'. So far there is nothing else that a field can be. */
+    bool cleared;          /* the C has a function that clears it */
+    int number;            /* its place in 'records' */
 } Record;
 
 static Table records = TABLE(Record);
@@ -562,7 +590,7 @@ typedef enum {
     B_F32, B_F64, B_TRUNC, B_ROUND_EVEN, B_ROUND_SAT, B_F32_BITS, B_F32_FROM_BITS, B_IS_NAN, B_IS_FINITE,
     B_SQRT, B_FLOOR, B_CEIL, B_ROUND, B_SIN, B_COS, B_TAN, B_EXP, B_EXP2, B_EXPM1, B_LOG, B_LOG1P, B_LOG2, B_LOG10, B_TANH,
     B_POW, B_COPYSIGN, /* B_SQRT..B_COPYSIGN have the name of their C function */
-    B_BYTES, B_TEXT_LEN, B_TEXT_IS, B_COPY, B_FILL,
+    B_BYTES, B_TEXT_LEN, B_TEXT_IS, B_COPY, B_FILL, B_CLEAR,
     NBUILTINS
 } Builtin;
 #define B_NEW B_WRAP_ADD
@@ -571,7 +599,7 @@ static const struct {
     const char *name, *usage;
     const Type *result;
     int nargs;
-    const Type *args[MAX_ARGS]; /* len takes any buffer; copy and fill have rules of their own */
+    const Type *args[MAX_ARGS]; /* len takes any buffer; copy, fill and clear have rules of their own */
 } builtins[NBUILTINS] = {
     { "len", "len(buffer)", &ty_int, 1, { &ty_bytes } },
     { "read_at", "read_at(file, bytes, offset, count)", &ty_int, 4, { &ty_file, &ty_bytes, &ty_int, &ty_int } },
@@ -602,6 +630,7 @@ static const struct {
     { "text_is", "text_is(buffer, text)", &ty_bool, 2, { &ty_octets, &ty_text } },
     { "copy", "copy(to, from)", &ty_none, 2, { NULL } },
     { "fill", "fill(buffer, value)", &ty_none, 2, { NULL } },
+    { "clear", "clear(state)", &ty_none, 1, { NULL } },
 };
 
 /* What a loop preflight knows about an Int; see "loop preflight". */
@@ -615,7 +644,7 @@ typedef struct {
 } Range;
 
 /* A name in a function. It is never moved and never used again for another name. */
-typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX, K_TABLE } SymKind; /* K_VAR: also a declared array */
+typedef enum { K_PARAM, K_LET, K_VAR, K_INDEX, K_TABLE } SymKind; /* K_VAR: also a declared array or state */
 
 typedef struct Sym {
     Token name;
@@ -639,8 +668,8 @@ typedef struct Sym {
  * record literal.
  *
  * A place is a name (E_VAR), PLACE[index] (E_INDEX) or PLACE.FIELD (E_FIELD). It can
- * be read; the target of an assignment is one too. The parser allows only a name
- * before the '[' or the '.'.
+ * be read; the target of an assignment is one too. A place in a state can have many steps; see
+ * "paths". Without states, there is only a name before the '[' or the '.'.
  *
  * PLACE[from..to] (E_SLICE) is a view of a part of a buffer, and bytes(t) one of a Text. They
  * and the names of buffers can only be arguments; see "views". */
@@ -655,12 +684,13 @@ typedef struct Expr {
     const Type *type;   /* set by the checker */
     int line, col;      /* where the expression starts */
     int oline, ocol;    /* where its operator is */
-    int depth;          /* height of the tree below this node; the place before a '[' or '.' does not count */
+    int depth;          /* height of the tree below this node; the steps of a place do not count, but what is in them does */
     int64_t ival;       /* E_INT value, E_BOOL 0/1, E_FLOAT 1 after a '-' */
     const char *s;      /* E_TEXT bytes; E_FLOAT the literal in the source, and its C text once the type is known */
     size_t len;
     Token name;         /* E_VAR; E_FIELD: that of the field */
     Sym *sym;           /* E_VAR: what the name means, set by the checker */
+    const Type *stored; /* E_INDEX and a field of a state: the type in memory; 'type' is what it is read as */
     struct Expr *a, *b, *c; /* E_IF: condition, then, else; E_INDEX: a[b]; E_FIELD: a.name; E_SLICE: a[b..c] */
     Builtin fn;         /* E_CALL */
     const struct Fn *callee; /* E_FN_CALL */
@@ -686,6 +716,16 @@ typedef struct Expr {
 static const Expr *root(const Expr *place) {
     while (place->kind != E_VAR) place = place->a;
     return place;
+}
+
+/* A place as it is called in messages: its names, and [] for each index. */
+static const char *place_name(const Expr *e) {
+    static Buf b;
+    if (e->kind == E_VAR) b.len = 0;
+    else place_name(e->a);
+    if (e->kind == E_INDEX || e->kind == E_SLICE) add(&b, "[]");
+    else add(&b, "%s%.*s", e->kind == E_FIELD ? "." : "", (int)e->name.len, e->name.s);
+    return b.s;
 }
 
 /* S_CALL calls a function without a result, S_DROP one with a result that nobody wants. */
@@ -720,7 +760,7 @@ typedef struct Fn {
     Stmt *body;
     bool reaches_end;   /* the end of the body returns, which only a function without a result can do */
     int end_line, end_col; /* the closing brace */
-    int64_t arrays;     /* bytes of the arrays that it declares */
+    int64_t arrays;     /* bytes of the arrays and states that it declares */
     size_t code, code_len; /* where the emitter has put the C of the body */
     bool host;          /* defined by the C program: there is no body */
     Module *module;     /* where it is */
@@ -781,6 +821,8 @@ static const Record *find_record(const Token *name) {
     return r && is_visible(r->module) ? r : NULL;
 }
 
+static const char *record_kind(const Record *r) { return r->state ? "state" : "record"; }
+
 /* The constant that a name means in the current module, or NULL. No two that are visible have one name. */
 static const Const *find_const(const Token *name) {
     for (int i = 0; i < consts.count; i++)
@@ -806,7 +848,7 @@ static int find_field(const Record *r, const Token *name) {
 static Token expect_new_name(const char *what) {
     Token t = expect_name(what);
     if (find_record(&t))
-        fail(t.line, t.col, "'%.*s' is a record; parameters, variables and loop indexes need other names", (int)t.len, t.s);
+        fail(t.line, t.col, "'%.*s' is a %s; parameters, variables and loop indexes need other names", (int)t.len, t.s, record_kind(find_record(&t)));
     if (find_const(&t))
         fail(t.line, t.col, "'%.*s' is a constant; parameters, variables and loop indexes need other names", (int)t.len, t.s);
     return t;
@@ -838,18 +880,30 @@ static const Type *find_stored(const Token *name) {
     return NULL;
 }
 
+/* A visible state, or a type of numbers in memory: what buffers and arrays can have as elements everywhere. */
+static const Type *find_element(const Token *name) {
+    const Record *r = v1 || name->kind != T_NAME ? NULL : find_record(name);
+    return r && r->state ? r->type : find_stored(name);
+}
+
 static Expr *parse_expr(void);
 static bool is_next(char c);
 static int64_t check_size(Expr *e);
 
-/* The size of an array or a table, and the "]". The current token is the one after the "[". */
-static int64_t parse_size(int64_t most, const char *too_large) {
+/* One size of an array, and the "]". The current token is the one after the "[". */
+static int64_t parse_dimension(int64_t most, const char *too_large) {
     const Token start = tok;
     if (tok.kind == T_RBRACKET) fail(tok.line, tok.col, "expected the size, which is an Int constant");
     const int64_t size = check_size(parse_expr());
     if (size < 1) fail(start.line, start.col, "a size must be 1 or more, but this one is %" PRId64, size);
     if (size > most) fail(start.line, start.col, "%s", too_large);
     expect(T_RBRACKET, "']'");
+    return size;
+}
+
+/* The size of an array that is not in a state, or of a table. */
+static int64_t parse_size(int64_t most, const char *too_large) {
+    const int64_t size = parse_dimension(most, too_large);
     if (tok.kind == T_LBRACKET) fail(tok.line, tok.col, "an array has only one dimension");
     return size;
 }
@@ -869,15 +923,18 @@ static bool at_mut(void) {
     return found;
 }
 
-/* [ "mut" ] T "[" "]" */
+/* [ "mut" ] T "[" "]", or "mut" and a state */
 static const Type *parse_buffer_type(void) {
     const Token start = tok;
     const bool writable = is_name(&tok, "mut");
     if (writable) next();
-    const Type *elem = find_stored(&tok);
+    const Type *elem = find_element(&tok);
+    const Record *r = tok.kind == T_NAME ? find_any_record(&tok) : NULL;
+    if (r && r->state) fail_if_hidden("state", &tok, r->module);
+    if (elem && is_state(elem) && !is_next('[')) return elem->record->changing;
     if (!elem || !is_next('['))
         fail(start.line, start.col, "'mut' belongs to a buffer type, such as mut F32[]%s", is_name(&tok, "Bytes") || is_name(&tok, "Samples")
-             ? "; Bytes and Samples can be changed without it" : "; nothing else that is passed can be changed");
+             ? "; Bytes and Samples can be changed without it" : nstates ? ", or to a state" : "; nothing else that is passed can be changed");
     next();
     next();
     if (tok.kind != T_RBRACKET) fail(tok.line, tok.col, "a parameter is a buffer of any length; write %s%s[]", writable ? "mut " : "", elem->name);
@@ -885,7 +942,7 @@ static const Type *parse_buffer_type(void) {
 }
 
 static const Type *parse_type(bool param) {
-    const Type *t = &ty_int, *elem = find_stored(&tok);
+    const Type *t = &ty_int, *elem = find_element(&tok);
     const bool buffer = elem && is_next('[');
     if (tok.kind == T_KTEXT) t = &ty_text;
     else if (tok.kind == T_KBOOL) t = &ty_bool;
@@ -893,12 +950,15 @@ static const Type *parse_type(bool param) {
     else if (buffer)
         fail(tok.line, tok.col, "only a parameter can have type %s[], and only 'var NAME: %s[8];' declares an array", elem->name, elem->name);
     else if (find_float(&tok)) t = find_float(&tok);
-    else if (elem && !find_any_record(&tok))
+    else if (elem && !is_state(elem) && !find_any_record(&tok))
         fail(tok.line, tok.col, "%s is only the type of an element, as in %s[]; a value of it is an Int", elem->name, elem->name);
     else if (tok.kind != T_KINT) {
         const Record *r = tok.kind == T_NAME ? find_any_record(&tok) : NULL; /* also one named Host, as in v0.6 */
         t = find_borrowed(&tok);
-        if (r) fail_if_hidden("record", &tok, r->module);
+        if (r) fail_if_hidden(record_kind(r), &tok, r->module);
+        if (r && r->state && !param)
+            fail(tok.line, tok.col, "%s is a state, and a state is no value: it can be a parameter, a field of a state, or 'var NAME: %s;'",
+                 r->type->name, r->type->name);
         if (r) t = r->type;
         else if (v1 || !t)
             fail(tok.line, tok.col, "expected a type (%s) but found %s%s%s",
@@ -973,10 +1033,12 @@ static Expr *conditional(int l, int c, Expr *cond, Expr *a, Expr *b) {
     return e; /* its nesting is bounded by enter() in parse_expr */
 }
 
+/* 'clear' is there in a program with a state. */
 static int find_builtin(const Token *name) {
     int f = 0;
-    while (f < NBUILTINS && !is_name(name, builtins[f].name)) f++;
-    return f;
+    const int n = nstates > 0 ? NBUILTINS : B_CLEAR;
+    while (f < n && !is_name(name, builtins[f].name)) f++;
+    return f < n ? f : NBUILTINS;
 }
 
 /* A function of any module: their names are unique in a program. */
@@ -989,7 +1051,7 @@ static const Fn *find_fn(const Token *name) {
 /* The names of the built-in functions that came with v0.8. */
 static const char *new_builtins(void) {
     Buf b = { 0 };
-    for (int f = B_NEW; f < NBUILTINS; f++) add(&b, "%s%s", f > B_NEW ? ", " : "", builtins[f].name);
+    for (int f = B_NEW; f < (nstates ? NBUILTINS : B_CLEAR); f++) add(&b, "%s%s", f > B_NEW ? ", " : "", builtins[f].name);
     return b.s;
 }
 
@@ -1086,7 +1148,7 @@ static Expr *parse_element(Expr *place) {
     enter();
     next();
     e->b = parse_expr();
-    e->depth = e->b->depth + 1;
+    e->depth = e->b->depth >= place->depth ? e->b->depth + 1 : place->depth;
     if (tok.kind == T_DOTDOT) {
         next();
         e->kind = E_SLICE;
@@ -1120,7 +1182,18 @@ static Expr *parse_field(Expr *place) {
     Expr *e = new_expr(E_FIELD, place->line, place->col);
     next();
     e->a = place;
+    e->depth = place->depth;
     e->name = expect_name("a field name after '.'");
+    return e;
+}
+
+/* NAME { "[" expr "]" | "." NAME }; the name is parsed already. A slice is always the last step. Without a state in the
+ * program there is one step at most, and what comes after it has the errors that it always had. */
+static Expr *parse_path(Expr *e) {
+    for (int steps = 0; (tok.kind == T_LBRACKET || tok.kind == T_DOT) && e->kind != E_SLICE && (steps == 0 || nstates > 0); steps++) {
+        if (steps == MAX_STEPS) fail(tok.line, tok.col, "a path has at most %d steps", MAX_STEPS);
+        e = tok.kind == T_LBRACKET ? parse_element(e) : parse_field(e);
+    }
     return e;
 }
 
@@ -1161,15 +1234,15 @@ static Expr *parse_operand(void) {
         if (tok.kind == T_LPAREN) return parse_call(name);
         if (tok.kind == T_LBRACE && !v1) {
             const Record *r = find_record(&name);
+            if (r && r->state) fail(l, c, "'%.*s' is a state, and there are no literals of states; declare one with 'var' and assign its fields", (int)name.len, name.s);
             if (r) return parse_literal(name, r);
             const bool literal = at_literal();
             r = find_any_record(&name);
-            if (literal && r) fail_if_hidden("record", &name, r->module);
+            if (literal && r) fail_if_hidden(record_kind(r), &name, r->module);
             if (literal) fail(l, c, "unknown record '%.*s'; it must be declared above", (int)name.len, name.s);
         }
         if (find_const(&name)) return new_constant(find_const(&name), &name);
-        e = new_name(name);
-        return tok.kind == T_LBRACKET ? parse_element(e) : tok.kind == T_DOT ? parse_field(e) : e;
+        return parse_path(new_name(name));
     case T_LPAREN:
         enter();
         next();
@@ -1341,10 +1414,30 @@ static Stmt *new_stmt(SKind kind) {
     return s;
 }
 
+/* A state can only be a 'var', be copied or be cleared if C would have nothing to say about it. */
+static void need_plain(const Type *t, int l, int c, const char *what) {
+    if (!t->record->plain)
+        fail(l, c, "a state %s cannot be %s: only one of numbers, Bools, and arrays and states of these can", t->record->type->name, what);
+}
+
+/* The rest of "var" NAME ":" STATE ";". The current token is the name of the state. */
+static Stmt *parse_state_var(Stmt *s, const Type *state) {
+    need_plain(state, tok.line, tok.col, "a 'var'");
+    if (state->bytes > MAX_ARRAYS - fn->arrays)
+        fail(tok.line, tok.col, "the arrays and states of a function can have %d bytes, and with this one it would be more", MAX_ARRAYS);
+    next();
+    if (tok.kind == T_ASSIGN) fail(tok.line, tok.col, "a state has no value here: all its fields start as 0 or false; an assignment copies another one");
+    expect(T_SEMI, "';'");
+    fn->arrays += state->bytes;
+    s->type = state->record->changing;
+    return s;
+}
+
 /* The rest of "var" NAME ":" T "[" size "]" ";". The current token is the name of T. */
 static Stmt *parse_array(Stmt *s, const Type *elem) {
     Buf limit = { 0 };
     add(&limit, "the arrays of a function can have %d bytes, and with this one it would be more", MAX_ARRAYS);
+    if (is_state(elem)) need_plain(elem, tok.line, tok.col, "a 'var'");
     next();
     next();
     const int64_t size = parse_size((MAX_ARRAYS - fn->arrays) / elem->bytes, limit.s);
@@ -1360,8 +1453,9 @@ static Stmt *parse_binding(Stmt *s, const char *what) {
     s->name = expect_new_name(what);
     if (tok.kind == T_COLON) {
         next();
-        const Type *elem = find_stored(&tok);
+        const Type *elem = find_element(&tok);
         if (s->kind == S_VAR && elem && is_next('[')) return parse_array(s, elem);
+        if (s->kind == S_VAR && elem && is_state(elem)) return parse_state_var(s, elem);
         s->type = parse_type(false);
     }
     expect(T_ASSIGN, "'='");
@@ -1466,11 +1560,10 @@ static Stmt *parse_name_stmt(void) {
     Token name = tok;
     Stmt *s;
     next();
-    if (tok.kind == T_ASSIGN || tok.kind == T_LBRACKET) {
+    if (tok.kind == T_ASSIGN || tok.kind == T_LBRACKET || (tok.kind == T_DOT && nstates > 0)) {
         if (find_const(&name)) fail(name.line, name.col, "'%.*s' is a constant and cannot be assigned", (int)name.len, name.s);
         s = stmt_at(S_ASSIGN, name);
-        s->target = new_name(name);
-        if (tok.kind == T_LBRACKET) s->target = parse_element(s->target);
+        s->target = parse_path(new_name(name));
         if (s->target->kind == E_SLICE) fail(name.line, name.col, "a slice cannot be assigned; copy(...) and fill(...) change several elements");
         expect(T_ASSIGN, "'='");
         s->e = parse_expr();
@@ -1563,7 +1656,7 @@ static void check_fn_name(const Token *name, const Module *m) {
          (int)name->len, name->s, modules.count > 1 ? "program" : "file");
 }
 
-/* what is "function" or "record"; how is what the old one is. */
+/* what is "function", "record" or "state"; how is what the old one is. */
 static _Noreturn void fail_duplicate(const char *what, const char *how, const Token *name, const Token *old, const Module *m) {
     if (m == module)
         fail(name->line, name->col, "%s '%.*s' is already %s at line %d, column %d", what, (int)name->len, name->s, how,
@@ -1591,28 +1684,39 @@ static uint64_t hash(uint64_t h, const char *s) {
 }
 #define HASH_START UINT64_C(0xcbf29ce484222325)
 
-/* Names the record and its type, once the fields are known. */
-static void name_record(Record *r) {
+/* A type of the program. */
+static const Type *new_type(Type type) {
     Type *t = new_entry(&types);
-    Buf name = { 0 }, c = { 0 }, start = { 0 };
-    add(&name, "%.*s", (int)r->name.len, r->name.s);
-    add(&c, "ok_rec_%s ", name.s);
-    add(&start, "%s { ", name.s);
-    *t = (Type){ .kind = TK_RECORD, .name = name.s, .c = c.s, .record = r };
+    *t = type;
     types.count++;
-    r->type = t;
+    return t;
+}
+
+/* Names the record or the state and its type, once the fields are known. The bytes are for a state. */
+static void name_record(Record *r, int bytes, int align) {
+    Buf name = { 0 }, c = { 0 }, start = { 0 }, changing = { 0 };
+    add(&name, "%.*s", (int)r->name.len, r->name.s);
+    add(&c, r->state ? "ok_st_%s " : "ok_rec_%s ", name.s);
+    add(&start, "%s { ", name.s);
+    add(&changing, "mut %s", name.s);
+    Type t = { .kind = r->state ? TK_STATE : TK_RECORD, .name = name.s, .c = c.s, .record = r, .bytes = bytes, .align = align };
+    r->type = new_type(t);
+    t.name = changing.s;
+    t.writable = true;
+    if (r->state) r->changing = new_type(t);
     r->usage = make_usage(start.s, &r->fields, " }");
     r->shape = hash(HASH_START, r->usage);
 }
 
 static bool at_record(void) { return !v1 && is_name(&tok, "record"); }
+static bool at_state(void) { return !v1 && is_name(&tok, "state"); }
 static bool at_host(void) { return !v1 && is_name(&tok, "host"); }
 static bool at_use(void) { return !v1 && is_name(&tok, "use"); }
 static bool at_const(void) { return !v1 && is_name(&tok, "const"); }
 
 /* A constant and a record of one name cannot both be visible: NAME { would be unclear. */
-static _Noreturn void fail_const_record(const Token *name) {
-    fail(name->line, name->col, "'%.*s' cannot be the name of a constant and of a record", (int)name->len, name->s);
+static _Noreturn void fail_const_record(const Token *name, const Record *r) {
+    fail(name->line, name->col, "'%.*s' cannot be the name of a constant and of a %s", (int)name->len, name->s, record_kind(r));
 }
 
 static const Expr *check_const(Expr *e, bool literal);
@@ -1663,7 +1767,7 @@ static void parse_const(void) {
     if (old)
         fail(k->name.line, k->name.col, "constant '%.*s' is already declared in module '%s' (%s:%d:%d), which this file uses",
              (int)k->name.len, k->name.s, old->module->name, old->module->path, old->name.line, old->name.col);
-    if (find_record(&k->name)) fail_const_record(&k->name);
+    if (find_record(&k->name)) fail_const_record(&k->name, find_record(&k->name));
     fn = NULL; /* a call is not in a function */
     if (tok.kind == T_COLON) {
         parse_table(k);
@@ -1690,7 +1794,7 @@ static void parse_record(void) {
     const Type *t = find_borrowed(&r->name);
     if (t && (t != &ty_host || host_type)) /* a v0.6 program can have a record Host */
         fail(r->name.line, r->name.col, "'%s' is a built-in type", t->name);
-    if (find_const(&r->name)) fail_const_record(&r->name);
+    if (find_const(&r->name)) fail_const_record(&r->name, r);
     expect(T_LBRACE, "'{'");
     while (tok.kind != T_RBRACE || r->fields.count == 0) {
         if (r->fields.count > 0) expect(T_COMMA, "',' or '}'");
@@ -1705,8 +1809,81 @@ static void parse_record(void) {
         next();
     }
     next();
-    name_record(r);
+    name_record(r, 0, 0);
     records.count++; /* from here on it can be used */
+}
+
+/* The type of a field of a state r: a type of numbers in memory, Bool, a state declared above, or an array of one of these. */
+static const Type *parse_field_type(const Record *r) {
+    static const char too_large[] = "a state can have at most 2147483647 bytes, and with this field it would be more";
+    const Token start = tok;
+    const Type *t = tok.kind == T_KBOOL ? &ty_bool : find_element(&tok);
+    int64_t size[MAX_DIMENSIONS];
+    int n = 0;
+    if (tok.kind == T_KINT) fail(tok.line, tok.col, "a field of a state has the type of a number in memory: I64 for every Int, or a smaller one such as U8 or I32");
+    if (!t && same_name(&tok, &r->name) && tok.kind == T_NAME) fail(tok.line, tok.col, "a state cannot contain itself");
+    const Record *other = tok.kind == T_NAME && !t ? find_any_record(&tok) : NULL;
+    if (other && other->state) fail_if_hidden("state", &tok, other->module);
+    if (!t)
+        fail(tok.line, tok.col, "a field of a state must be Bool, F32, F64, U8, I8, U16, I16, U32, I32, U64, I64, a state declared above, or an array of one of these, "
+             "but found %s", describe());
+    for (next(); tok.kind == T_LBRACKET; n++) {
+        if (n == MAX_DIMENSIONS) fail(tok.line, tok.col, "an array has at most %d dimensions", MAX_DIMENSIONS);
+        next();
+        if (tok.kind == T_RBRACKET) fail(tok.line, tok.col, "an array in a state has a size, as in %s[8]", t->name);
+        size[n] = parse_dimension(MAX_STATE, too_large);
+    }
+    while (n-- > 0) { /* the last one is the innermost */
+        if (size[n] > MAX_STATE / t->bytes) fail(start.line, start.col, "%s", too_large);
+        t = buffer_type(t, false, size[n]);
+    }
+    return t;
+}
+
+/* n, or the next number after it that is a multiple of align. */
+static int64_t aligned(int64_t n, int align) { return (n + align - 1) / align * align; }
+
+/* "state" NAME "{" NAME ":" TYPE { "," NAME ":" TYPE } "}" */
+static void parse_state(void) {
+    if (module->nrecords++ == MAX_RECORDS) fail(tok.line, tok.col, "more than %d records and states", MAX_RECORDS);
+    if (records.count == MAX_ALL_RECORDS) fail(tok.line, tok.col, "more than %d records and states in the program", MAX_ALL_RECORDS);
+    Record *r = new_entry(&records);
+    int64_t bytes = 0;
+    int align = 1;
+    next();
+    typed_buffers = true;
+    fn = NULL; /* a size is not in a function */
+    r->module = module;
+    r->number = records.count;
+    r->state = true;
+    r->fields = (Table)TABLE(Member);
+    r->name = expect_name("a state name");
+    r->plain = strlen(OKLANG_NOT_PLAIN) == 0 || strncmp(r->name.s, OKLANG_NOT_PLAIN, strlen(OKLANG_NOT_PLAIN)) != 0;
+    const Record *old = find_any_record(&r->name);
+    if (old) fail_duplicate("state", "declared", &r->name, &old->name, old->module);
+    if (find_borrowed(&r->name)) fail(r->name.line, r->name.col, "'%s' is a built-in type", find_borrowed(&r->name)->name);
+    if (find_const(&r->name)) fail_const_record(&r->name, r);
+    expect(T_LBRACE, "'{'");
+    while (tok.kind != T_RBRACE || r->fields.count == 0) {
+        if (r->fields.count > 0) expect(T_COMMA, "',' or '}'");
+        if (r->fields.count == MAX_STATE_FIELDS) fail(tok.line, tok.col, "more than %d fields", MAX_STATE_FIELDS);
+        const Token name = expect_name("a field name");
+        if (find_field(r, &name) < r->fields.count)
+            fail(name.line, name.col, "field '%.*s' is already declared", (int)name.len, name.s);
+        expect(T_COLON, "':' and a type after the field name");
+        const Token start = tok;
+        const Type *t = parse_field_type(r), *base = t;
+        while (is_buffer(base)) base = base->elem;
+        if (is_state(base)) r->plain &= base->record->plain;
+        add_member(&r->fields, name, t);
+        bytes = aligned(bytes, t->align) + t->bytes;
+        if (t->align > align) align = t->align;
+        if (aligned(bytes, align) > MAX_STATE) fail(start.line, start.col, "a state can have at most %d bytes, and with this field it would be more", MAX_STATE);
+    }
+    next();
+    name_record(r, (int)aligned(bytes, align), align);
+    records.count++; /* from here on it can be used */
+    nstates++;
 }
 
 /* NAME "(" [ NAME ":" TYPE { "," NAME ":" TYPE } ] ")" [ "->" TYPE ], after "fn" */
@@ -1832,15 +2009,15 @@ static void check_names(const Token *name, const Module *m) {
                  m->name, (int)k->name.len, k->name.s);
         const Record *r = find_record(&k->name);
         if (r)
-            fail(name->line, name->col, "'%.*s' is a record in module '%s' and a constant in module '%s'; one file cannot use both",
-                 (int)k->name.len, k->name.s, r->module->name, m->name);
+            fail(name->line, name->col, "'%.*s' is a %s in module '%s' and a constant in module '%s'; one file cannot use both",
+                 (int)k->name.len, k->name.s, record_kind(r), r->module->name, m->name);
     }
     for (int i = 0; i < records.count; i++) {
         const Record *r = record_at(i);
         const Const *k = r->module == m ? find_const(&r->name) : NULL;
         if (k)
-            fail(name->line, name->col, "'%.*s' is a constant in module '%s' and a record in module '%s'; one file cannot use both",
-                 (int)r->name.len, r->name.s, k->module->name, m->name);
+            fail(name->line, name->col, "'%.*s' is a constant in module '%s' and a %s in module '%s'; one file cannot use both",
+                 (int)r->name.len, r->name.s, k->module->name, record_kind(r), m->name);
     }
 }
 
@@ -1898,10 +2075,11 @@ static void parse_file(void) {
     while (at_use()) parse_use();
     do {
         if (at_record()) parse_record();
+        else if (at_state()) parse_state();
         else if (at_const()) parse_const();
         else parse_function();
         if (v1 && tok.kind == T_FN) fail(tok.line, tok.col, "only one function per file");
-    } while (tok.kind == T_FN || at_record() || at_const() || at_host());
+    } while (tok.kind == T_FN || at_record() || at_state() || at_const() || at_host());
     if (at_use()) fail(tok.line, tok.col, "'use' must come first in the file, before every function and record");
     if (tok.kind != T_EOF)
         fail(tok.line, tok.col, "expected %s but found %s",
@@ -2081,7 +2259,7 @@ static void range_index(Stmt *s) {
 /* Marks the 'let' statements that an index or a loop bound mentions. */
 static void mark_lets(const Expr *e) {
     if (!e || e->kind == E_INDEX) return; /* an index inside an index is marked by its own check */
-    if (e->kind == E_FIELD) return; /* a preflight does not look into the 'let' of a record */
+    if (e->kind == E_FIELD) return; /* a preflight does not look into the 'let' of a record, and a field of a state can change */
     if (e->kind == E_FN_CALL) return; /* the range of its result does not depend on the arguments */
     if (e->kind == E_FLIP || (e->kind == E_BIN && is_bits(e->op))) return; /* nor of these */
     if (e->kind == E_CALL && e->fn >= B_NEW && e->fn != B_MAX && e->fn != B_ABS) return;
@@ -2410,9 +2588,41 @@ static int64_t constant_value(const Expr *e);
 static const Type *check_slice(Expr *e);
 static const Type *check_call(Expr *e);
 
-/* The type of a place or an argument: it may also be a buffer or another borrowed parameter, or open. */
+static const Type *check_element(Expr *e);
+static const Type *check_field(Expr *e);
+
+/* ---- paths
+ *
+ * A place in a state is a path: a name, then fields and indexes, such as m.track[i].send[k][0].target. Its root is a
+ * parameter that is a state or a buffer of states, or a 'var', and says whether what is behind it can be changed. The path
+ * goes through states and arrays with a fixed size, all of them in the memory of the root; there is no pointer in it.
+ *
+ * The type of each step is the one it can be used as: a number that is read, or a state or an array as an argument, with
+ * the authority of the root. Expr.stored is the type in memory. Nothing is known about a field but that: any store,
+ * and any function that is called, can change it, because two names can stand for the same memory. */
+
+/* What a field or an element with this type in memory is used as. */
+static const Type *type_in(const Type *stored, bool writable) {
+    if (stored->kind == TK_STORED) return stored->value;
+    if (is_state(stored)) return writable ? stored->record->changing : stored;
+    return is_buffer(stored) ? buffer_type(stored->elem, writable, stored->size) : stored; /* Bool */
+}
+
+/* e is a step to something with this type in memory. */
+static const Type *check_step(Expr *e, const Type *stored, bool writable) {
+    e->stored = stored;
+    if (stored->kind == TK_STORED) {
+        e->lo = stored->lo;
+        e->hi = stored->hi;
+    }
+    return e->type = type_in(stored, writable);
+}
+
+/* The type of a place or an argument: it may also be a buffer, a state or another borrowed parameter, or open. */
 static const Type *check_place(Expr *e) {
     if (e->kind == E_SLICE) return check_slice(e);
+    if (e->kind == E_INDEX) return check_element(e);
+    if (e->kind == E_FIELD) return check_field(e);
     if (e->kind == E_CALL && e->fn == B_BYTES) return check_call(e);
     if (e->kind != E_VAR) return check_open(e);
     if (!e->sym) e->sym = lookup(&e->name); /* the name of a table is known already */
@@ -2438,22 +2648,26 @@ static void check_limit(Expr *e) {
     *e = (Expr){ .kind = E_INT, .line = e->line, .col = e->col, .type = &ty_int, .ival = v, .lo = v, .hi = v };
 }
 
-/* Whether a buffer 'got' can be where 'want' is: with the same elements, and a read-only one not as mut. */
+/* Whether both are buffers with the same elements, or the same state. */
+static bool is_alike(const Type *a, const Type *b) {
+    return is_buffer(a) ? is_buffer(b) && a->elem == b->elem : is_state(a) && is_state(b) && a->record == b->record;
+}
+
+/* Whether 'got' can be where 'want' is: a read-only buffer or state not as mut. */
 static bool accepts(const Type *want, const Type *got) {
-    return want == got || (is_buffer(want) && is_buffer(got) && want->elem == got->elem && (got->writable || !want->writable));
+    return want == got || (is_alike(want, got) && (got->writable || !want->writable));
 }
 
-static const char *view_hint(const Type *want, const Type *got) {
-    return is_buffer(want) && is_buffer(got) && want->elem == got->elem ? ", which cannot be changed" : convert_hint(want, got);
-}
+static const char *view_hint(const Type *want, const Type *got) { return is_alike(want, got) ? ", which cannot be changed" : convert_hint(want, got); }
 
-/* copy(to, from) and fill(buffer, value). Their buffers have numbers as elements, of any type. */
+/* copy(to, from) and fill(buffer, value). Their buffers have numbers as elements, of any type; copy also takes plain states. */
 static const Type *check_move(Expr *e) {
     const char *const usage = builtins[e->fn].usage;
     Expr *to = e->args[0], *from = e->args[1];
     const Type *t = check_place(to);
     settle(to, NULL);
-    if (!is_buffer(t) || !is_number(t->elem))
+    if (e->fn == B_COPY && is_buffer(t) && is_state(t->elem)) need_plain(t->elem, to->line, to->col, "copied");
+    else if (!is_buffer(t) || !is_number(t->elem))
         fail(to->line, to->col, "argument 1 of %s must be a buffer of numbers but is %s", usage, t->name);
     if (!t->writable) fail(to->line, to->col, "argument 1 of %s is %s, which cannot be changed", usage, t->name);
     if (e->fn == B_COPY) {
@@ -2470,8 +2684,22 @@ static const Type *check_move(Expr *e) {
     return e->type = &ty_none;
 }
 
+/* clear(state) */
+static const Type *check_clear(Expr *e) {
+    Expr *to = e->args[0];
+    const Type *t = check_place(to);
+    settle(to, NULL);
+    if (!is_state(t))
+        fail(to->line, to->col, "argument 1 of clear(state) must be a state but is %s%s", t->name,
+             !is_buffer(t) ? "" : is_state(t->elem) || is_buffer(t->elem) ? "; clear its states one by one" : "; fill(...) stores a number in all elements");
+    if (!t->writable) fail(to->line, to->col, "argument 1 of clear(state) is %s, which cannot be changed", t->name);
+    need_plain(t, to->line, to->col, "cleared");
+    return e->type = &ty_none;
+}
+
 static const Type *check_call(Expr *e) {
     if (e->kind == E_CALL && (e->fn == B_COPY || e->fn == B_FILL)) return check_move(e);
+    if (e->kind == E_CALL && e->fn == B_CLEAR) return check_clear(e);
     const Fn *f = e->callee;
     const char *const usage = f ? f->usage : builtins[e->fn].usage;
     const bool any_buffer = !f && e->fn == B_LEN;
@@ -2512,14 +2740,14 @@ static const Type *check_call(Expr *e) {
 /* PLACE.FIELD */
 static const Type *check_field(Expr *e) {
     const Type *t = check_place(e->a);
-    const Token *name = &root(e)->name;
-    if (!is_record(t))
-        fail(e->line, e->col, "'%.*s' is %s; only a record has fields", (int)name->len, name->s, t->name);
+    if (!is_record(t) && !is_state(t))
+        fail(e->line, e->col, "'%s' is %s; only a record%s has fields", place_name(e->a), t->name, nstates ? " or a state" : "");
     const Record *r = t->record;
     const int i = find_field(r, &e->name);
     if (i == r->fields.count)
         fail(e->name.line, e->name.col, "there is no field '%.*s' in %s", (int)e->name.len, e->name.s, r->usage);
-    return e->type = member(&r->fields, i)->type;
+    const Type *type = member(&r->fields, i)->type;
+    return is_state(t) ? check_step(e, type, t->writable) : (e->type = type);
 }
 
 static const Type *check_literal(Expr *e) {
@@ -2538,9 +2766,8 @@ static const Type *check_literal(Expr *e) {
 /* The buffer before a "[". */
 static const Type *check_buffer(Expr *e) {
     const Type *t = check_place(e->a);
-    const Token *name = &root(e)->name;
     if (!is_buffer(t))
-        fail(e->line, e->col, "'%.*s' is %s; only Bytes and Samples have elements, and buffers such as F32[]", (int)name->len, name->s, t->name);
+        fail(e->line, e->col, "'%s' is %s; only Bytes and Samples have elements, and buffers such as F32[]", place_name(e->a), t->name);
     return t;
 }
 
@@ -2550,15 +2777,14 @@ static const Type *check_element(Expr *e) {
     const Type *index = check_expr(e->b);
     if (index != &ty_int) fail(e->b->line, e->b->col, "an index must be Int but is %s", index->name);
     mark_lets(e->b);
-    e->lo = t->elem->lo;
-    e->hi = t->elem->hi;
     e->safe = e->b->lo >= 0 && e->b->hi < t->size;
-    return e->type = t->elem->value;
+    return check_step(e, t->elem, t->writable);
 }
 
 /* PLACE[from..to] */
 static const Type *check_slice(Expr *e) {
     const Type *t = check_buffer(e);
+    if (is_buffer(t->elem)) fail(e->line, e->col, "'%s' has arrays as elements, and there is no slice of those; a view stays in one of them", place_name(e->a));
     for (int i = 0; i < 2; i++) {
         Expr *end = i ? e->c : e->b;
         const Type *got = check_expr(end);
@@ -2575,6 +2801,8 @@ static const char *call_name(const Expr *e, int *len) {
     return name;
 }
 
+#define STATE_VALUE "'%s' is a state; use a field of it, assign it to another state, or pass it to a function"
+
 /* The type of e; ty_open if only float literals decide it. */
 static const Type *check_open(Expr *e) {
     static const Expr zero = { .kind = E_INT };
@@ -2588,13 +2816,18 @@ static const Type *check_open(Expr *e) {
     case E_BOOL: return e->type = &ty_bool;
     case E_VAR:
         a = check_place(e);
+        if (is_state(a)) fail(e->line, e->col, STATE_VALUE, place_name(e));
         if (is_borrowed(a))
             fail(e->line, e->col, a->kind == TK_HOST ? "'%.*s' is a Host; it can only be passed to a function"
                                 : a->kind == TK_FILE ? "'%.*s' is a File; it can only be passed to a function"
                                                      : "'%.*s' is a buffer; use an element of it, its len, or pass it to a function",
                  (int)e->name.len, e->name.s);
         return a;
-    case E_INDEX: return check_element(e);
+    case E_INDEX: case E_FIELD:
+        a = check_place(e);
+        if (is_state(a)) fail(e->line, e->col, STATE_VALUE, place_name(e));
+        if (is_buffer(a)) fail(e->line, e->col, "'%s' is an array; use an element of it, its len, or pass it to a function", place_name(e));
+        return a;
     case E_SLICE: fail(e->line, e->col, "a slice can only be passed to a function, for a buffer");
     case E_CALL: case E_FN_CALL:
         if (!call_has_result(e)) {
@@ -2604,7 +2837,6 @@ static const Type *check_open(Expr *e) {
         }
         if (e->kind == E_CALL && e->fn == B_BYTES) fail(e->line, e->col, "bytes(...) can only be passed to a function, for a U8[]");
         return check_call(e);
-    case E_FIELD: return check_field(e);
     case E_RECORD: return check_literal(e);
     case E_NEG:
         a = check_open(e->a);
@@ -2775,17 +3007,42 @@ static void check_target(Expr *e) {
     check_place(e);
 }
 
+/* The name of a state that is a parameter or a 'var'. */
+static bool is_state_name(const Expr *e) {
+    const Sym *sym = e->kind == E_VAR ? lookup(&e->name) : NULL;
+    return sym && is_state(sym->type);
+}
+
+/* PLACE = PLACE; for two states: a copy of what is in it. A name stands for the same memory as before. */
+static void check_state_copy(Stmt *s, const Type *want) {
+    Expr *from = s->e;
+    const Type *t = from->kind == E_VAR || from->kind == E_FIELD || from->kind == E_INDEX ? check_place(from) : check_expr(from);
+    if (!is_alike(want, t))
+        fail(from->line, from->col, "'%s' is a state %s, but this %s %s", place_name(s->target), want->record->type->name, is_state(t) ? "is" : "value is", t->name);
+    need_plain(want, s->target->line, s->target->col, "copied");
+}
+
 static void check_assign(Stmt *s) {
-    const bool element = s->target->kind == E_INDEX;
-    const Token *name = &root(s->target)->name;
-    if (element) check_element(s->target);
-    else check_target(s->target);
-    if (element && !s->target->a->type->writable)
-        fail(s->target->line, s->target->col, "'%.*s' is %s, which cannot be changed; the type of a buffer that can be is mut %s[]", (int)name->len, name->s,
-             s->target->a->type->name, s->target->a->type->elem->name);
-    const Type *want = s->target->type, *t = check_as(s->e, want);
+    Expr *const to = s->target;
+    const bool element = to->kind == E_INDEX, name = to->kind == E_VAR && !is_state_name(to);
+    if (name) check_target(to);
+    else check_place(to);
+    if (to->kind == E_FIELD && is_record(to->a->type))
+        fail(to->line, to->col, "a record never changes, so its fields cannot be assigned; make a new one with 'let'");
+    const Type *want = to->type, *owner = name || to->kind == E_VAR ? want : to->a->type; /* which says whether it can be changed */
+    if (is_buffer(want) && !name) fail(to->line, to->col, "'%s' is an array and cannot be assigned as a whole; copy(...) and fill(...) change its elements", place_name(to));
+    if (!name && !owner->writable && !is_state(root(to)->type))
+        fail(to->line, to->col, "'%s' is %s, which cannot be changed; the type of a buffer that can be is mut %s[]", place_name(root(to)),
+             root(to)->type->name, root(to)->type->elem->name);
+    if (!name && !owner->writable)
+        fail(to->line, to->col, "'%s' is %s, which cannot be changed; the type of a state that can be is mut %s", place_name(root(to)), root(to)->type->name, root(to)->type->name);
+    if (is_state(want)) {
+        check_state_copy(s, want);
+        return;
+    }
+    const Type *t = check_as(s->e, want);
     if (t != want)
-        fail(s->e->line, s->e->col, "%s'%.*s' is %s, but this value is %s%s", element ? "an element of " : "", (int)name->len, name->s,
+        fail(s->e->line, s->e->col, "%s'%s' is %s, but this value is %s%s", element ? "an element of " : "", place_name(element ? to->a : to),
              want->name, t->name, convert_hint(want, t));
 }
 
@@ -2842,7 +3099,7 @@ static Flow check_block(Stmt *s) {
         default:
             break;
         }
-        if (!s->e && s->kind == S_VAR) { /* an array */
+        if (!s->e && s->kind == S_VAR) { /* an array or a state */
             s->sym = define(&s->name, s->type, K_VAR);
             continue;
         }
@@ -3263,7 +3520,7 @@ typedef struct {
     bool helper[NHELPERS];
     bool status[NSTATUSES];
     bool floats, math;  /* F32 or F64; a function of <math.h> */
-    bool arrays;        /* an array that a function declares, or a table */
+    bool arrays;        /* an array or a state that a function declares, or a table */
 } Used;
 static Used used;
 
@@ -3285,8 +3542,10 @@ static const char *use(Helper h) {
 
 /* What a status means in this program. */
 static const char *status_text(int i) {
+    if (i == ST_NARROW && nstates > 0) return used.helper[H_F32_FROM_BITS] ? "value does not fit the element or field, or is not the bits of an F32" : "value does not fit the element or field";
     if (i == ST_INDEX && (used.helper[H_SLICE] || used.helper[H_COPY] || used.helper[H_TEXT_LEN]))
         return "index or slice out of range, copy of another length, or a text without its 0";
+    if (i == ST_INDEX && nstates > 0) return "index out of range";
     if (i == ST_NARROW && used.helper[H_F32_FROM_BITS]) return "value does not fit the buffer element, or is not the bits of an F32";
     return statuses[i].text;
 }
@@ -3423,6 +3682,12 @@ static const char *place(const Expr *e) {
     if (e->sym->kind != K_TABLE) return variable(&e->name);
     e->sym->used = used.arrays = true;
     return e->sym->c;
+}
+
+/* Whether e is a field of a state, or an element that only a path has: in a state, or itself a state. */
+static bool is_path(const Expr *e) {
+    if (e->kind == E_FIELD) return is_state(e->a->type);
+    return e->kind == E_INDEX && (e->a->kind != E_VAR || e->stored->kind != TK_STORED);
 }
 
 /* The length of the buffer that is at a place. */
@@ -3671,7 +3936,7 @@ static bool is_outside(const Sym *sym) {
     return earlier && !is_assigned(&enclosing->assigned, sym);
 }
 
-/* A field never changes, so its value is known unless the loop makes the record. */
+/* A field of a record never changes, so its value is known unless the loop makes the record. */
 static Range field_range(const Expr *e) {
     return root(e)->sym->loop == pre.id ? no_range() : name_operand(place(e), is_outside(root(e)->sym));
 }
@@ -3698,7 +3963,8 @@ static bool ends_above(const Type *buffer, const Range *r) {
 /* Tests that the index of the element e, with range i, is valid, and marks e if so.
  * That may not be possible, or not worth trying. */
 static void prove_index(Expr *e, const Range *i, int in) {
-    if (!i->ok || starts_below(e->b, i, 0) || ends_above(e->a->type, i)) {
+    const bool itself = typed_buffers && i->ok && !i->fixed && !i->base && strcmp(i->hi, length(e->a)) == 0; /* n < n; C compilers warn about that */
+    if (!i->ok || itself || starts_below(e->b, i, 0) || ends_above(e->a->type, i)) {
         pre.open++;
         return;
     }
@@ -3713,12 +3979,13 @@ static void prove_index(Expr *e, const Range *i, int in) {
     else put_at(in, "ok_f%d &= %s%s < %s;\n", pre.flag, least, i->hi, length(e->a));
 }
 
-/* Whether two indexes are the same expression, of names, fields, numbers and operators. */
+/* Whether two indexes are the same expression, of names, fields of records, numbers and operators. A field of a state
+ * can have another value each time. */
 static bool is_same(const Expr *a, const Expr *b) {
     if (a->kind != b->kind || a->op != b->op) return false;
     if (a->kind == E_VAR) return a->sym == b->sym;
     if (a->kind == E_INT) return a->ival == b->ival;
-    if (a->kind == E_FIELD) return same_name(&a->name, &b->name) && is_same(a->a, b->a);
+    if (a->kind == E_FIELD) return is_record(a->a->type) && same_name(&a->name, &b->name) && is_same(a->a, b->a);
     return (a->kind == E_NEG || (a->kind == E_BIN && is_same(a->b, b->b))) && is_same(a->a, b->a);
 }
 
@@ -3729,11 +3996,11 @@ static bool is_literal(const Expr *e, int64_t *v) {
     return is_constant(e) && e->lo >= INT32_MIN && e->lo <= INT32_MAX;
 }
 
-/* Puts the element e, whose index is valid in the fast copy, into a group. In v0.7 there were none. */
+/* Puts the element e, whose index is valid in the fast copy, into a group. In v0.7 there were none, and there are none in a path. */
 static void group_element(Expr *e) {
     int64_t offset = 0, v;
     Expr *rest = e->b;
-    if (!typed_buffers && !bit_operators) return;
+    if ((!typed_buffers && !bit_operators) || is_path(e)) return;
     for (; rest->kind == E_BIN && (rest->op == T_PLUS || rest->op == T_MINUS); ) {
         if (is_literal(rest->b, &v)) offset += rest->op == T_PLUS ? v : -v, rest = rest->a;
         else if (rest->op == T_PLUS && is_literal(rest->a, &v)) offset += v, rest = rest->b;
@@ -3760,6 +4027,7 @@ static Range preflight_expr(Expr *e, bool wanted, int in);
 /* Whether the value of e can be another one in the next pass. */
 static bool varies(const Expr *e) {
     if (!e) return false;
+    if (is_path(e)) return true;
     if (e->kind == E_VAR) return e->sym->loop == pre.id || is_assigned(&pre.assigned, e->sym);
     if (e->kind == E_INDEX || e->kind == E_FN_CALL) return true;
     for (int i = 0; i < e->nargs; i++)
@@ -3859,12 +4127,14 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
     case E_VAR:
         return wanted ? name_range(e) : no_range();
     case E_INDEX:
+        if (is_path(e)) preflight_expr(e->a, false, in);
         a = preflight_expr(e->b, true, in);
         if (e->safe) pre.valid++;
         else prove_index(e, &a, in);
         if (e->safe || e->proven == pre.id) group_element(e);
         return e->type == &ty_int ? known_range(e) : no_range();
     case E_SLICE: /* its check stays; next to the call that gets the slice it does not matter */
+        preflight_expr(e->a, false, in);
         preflight_expr(e->b, false, in);
         preflight_expr(e->c, false, in);
         return no_range();
@@ -3883,7 +4153,10 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
         h = H_JOIN_RANGE;
         break;
     case E_CALL:
-        if (e->fn == B_LEN && is_constant(e)) return constants(e->lo, e->hi);
+        if (e->fn == B_LEN && is_constant(e)) {
+            preflight_expr(e->args[0], false, in); /* a path can have indexes */
+            return constants(e->lo, e->hi);
+        }
         if (e->fn == B_LEN && e->args[0]->kind == E_VAR) return name_operand(length(e->args[0]), pre.hoist);
         if (e->fn == B_LEN) {
             preflight_expr(e->args[0], false, in);
@@ -3926,8 +4199,10 @@ static Range preflight_expr(Expr *e, bool wanted, int in) {
             return wanted ? known_range(e) : no_range();
         }
         break;
-    case E_FIELD:
-        return wanted ? field_range(e) : no_range();
+    case E_FIELD: /* one of a state can change in each pass, also by a store to something else: so there is only what the checker knows */
+        if (!is_path(e)) return wanted ? field_range(e) : no_range();
+        preflight_expr(e->a, false, in);
+        return wanted && e->type == &ty_int ? known_range(e) : no_range();
     case E_RECORD:
     case E_FN_CALL: /* the indexes in the arguments are the caller's */
         if (e->kind == E_FN_CALL && e->callee->host) { /* like a file operation: index checks do not matter next to it */
@@ -4049,13 +4324,15 @@ static const char *outer_bound(const Expr *e) {
     if (!pre.hoist) return NULL;
     if (e->kind == E_INT) return int_constant(e->ival);
     if (e->kind == E_VAR && is_outside(e->sym)) return place(e);
+    if (e->kind == E_CALL && e->fn == B_LEN && e->args[0]->type->size > 0 && e->args[0]->kind == E_FIELD && e->args[0]->a->kind == E_VAR) return int_constant(e->lo);
     return e->kind == E_CALL && e->fn == B_LEN && e->args[0]->kind == E_VAR ? length(e->args[0]) : NULL;
 }
 
 /* Such a bound as an int64_t. The name of an int32_t gets a temporary, whose declaration goes to the end of 'wide': "end - 1" must
- * not be computed in 32 bits, and C compilers warn if an int32_t is compared with a constant beyond it. */
-static const char *wide_bound(const Expr *e, const char *bound, const char **wide) {
-    if (e->kind != E_VAR || !e->sym->small) return bound;
+ * not be computed in 32 bits, and C compilers warn if an int32_t is compared with a constant beyond it. They also warn about
+ * x < x, so in a loop from x to x the end is the same operand ('again') and gets one too. */
+static const char *wide_bound(const Expr *e, const char *bound, const char **wide, bool again) {
+    if (!again && (e->kind != E_VAR || !e->sym->small)) return bound;
     const char *const t = new_temp();
     *wide = text("%s%*sconst int64_t %s = %s;\n", *wide, 4 * enclosing->in, "", t, bound);
     return t;
@@ -4090,8 +4367,8 @@ static bool try_preflight(Stmt *s, const Loop *l, int in) {
     const char *start = outer_bound(s->e), *end = outer_bound(s->e2), *wide_bounds = "";
     const bool outer = start && end && !l->count;
     if (outer) {
-        start = wide_bound(s->e, start, &wide_bounds);
-        end = wide_bound(s->e2, end, &wide_bounds);
+        start = wide_bound(s->e, start, &wide_bounds, false);
+        end = wide_bound(s->e2, end, &wide_bounds, strcmp(start, end) == 0);
     }
     put_at(in, "if (ok_f%d) {\n", pre.flag);
     if (is_constant(s->e) && is_constant(s->e2) && (!s->e3 || is_constant(s->e3))) {
@@ -4146,11 +4423,64 @@ static bool preflight(Stmt *s, const Loop *l, int in) {
 /* ---------- statements and expressions ---------- */
 
 static const char *gen_expr(const Expr *e, int in);
+static bool is_valid_index(const Expr *e);
 
 /* An int64_t operand for an int32_t one. */
 static const char *widen(const char *operand, int in) {
     const char *t = new_temp();
     put_at(in, "const int64_t %s = %s;\n", t, operand);
+    return t;
+}
+
+/* ---- paths in C
+ *
+ * A path is one C member access: ok_p_m->f_track[ok_v_i].f_gain. Before it, all indexes in it are computed, from left to
+ * right, and then tested, again from left to right. (Between the two there may be more to compute: the value of
+ * an assignment, the ends of a slice.) So neither a value nor an address is formed with an index that is not valid. */
+typedef struct { const char *index[MAX_STEPS]; int n; } Steps;
+
+static void gen_steps(const Expr *e, Steps *s, int in) {
+    if (e->kind == E_VAR) return;
+    gen_steps(e->a, s, in);
+    if (e->kind == E_INDEX) s->index[s->n++] = gen_expr(e->b, in);
+}
+
+/* Tests the indexes in e. Returns how many there are. */
+static int put_steps(const Expr *e, const Steps *s, int in) {
+    if (e->kind == E_VAR) return 0;
+    const int n = put_steps(e->a, s, in);
+    if (e->kind != E_INDEX) return n;
+    if (!is_valid_index(e)) put_trap(ST_INDEX, in, "%s < 0 || %s >= %s", s->index[n], s->index[n], length(e->a));
+    return n + 1;
+}
+
+/* The place in C. n is the number of its indexes. */
+static const char *step_text(const Expr *e, const Steps *s, int n) {
+    if (e->kind == E_INDEX) return text("%s[%s]", step_text(e->a, s, n - 1), s->index[n - 1]);
+    const bool behind = e->kind == E_FIELD && e->a->kind == E_VAR && e->a->sym->kind == K_PARAM; /* a pointer */
+    if (behind) return text("ok_p_%.*s->f_%.*s", (int)e->a->name.len, e->a->name.s, (int)e->name.len, e->name.s);
+    if (e->kind == E_FIELD) return text("%s.f_%.*s", step_text(e->a, s, n), (int)e->name.len, e->name.s);
+    return is_state(e->type) && e->sym->kind == K_PARAM ? text("(*ok_p_%.*s)", (int)e->name.len, e->name.s) : place(e);
+}
+
+/* All of it, for a place that is read, or that is an argument. */
+static const char *gen_place(const Expr *e, int in) {
+    Steps s = { .n = 0 };
+    gen_steps(e, &s, in);
+    return step_text(e, &s, put_steps(e, &s, in));
+}
+
+/* The address of a state at a place, which is this in C. */
+static const char *pointer_to(const Expr *e, const char *where) {
+    if (e->kind == E_VAR && e->sym->kind == K_PARAM) return text("ok_p_%.*s", (int)e->name.len, e->name.s);
+    return text("&%s", where);
+}
+
+/* The number or the Bool at a place in memory now, in a temporary. So a later store or call does not change it. */
+static const char *load(const Expr *e, const char *where, int in) {
+    const char *t = new_temp();
+    if (is_u64(e->stored)) put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SIGNED), where);
+    else put_at(in, "const %s%s = %s;\n", e->type != &ty_int ? e->type->c : is_wide(e->stored) ? "int64_t " : "int32_t ", t, where);
     return t;
 }
 
@@ -4169,10 +4499,17 @@ static View gen_view(const Expr *e, bool pointer, int in) {
         put_at(in, "const int64_t %s = (int64_t)strlen(%s);\n", n, t);
         return (View){ text("(const uint8_t *)%s", t), n };
     }
-    if (e->kind != E_SLICE) return (View){ pointer ? place(e) : NULL, length(e) };
-    const char *from = gen_expr(e->b, in), *to = gen_expr(e->c, in), *p = pointer ? place(e->a) : NULL;
+    const Expr *const whole = e->kind == E_SLICE ? e->a : e;
+    Steps s = { .n = 0 };
+    gen_steps(whole, &s, in);
+    const char *from = whole == e ? NULL : gen_expr(e->b, in), *to = whole == e ? NULL : gen_expr(e->c, in);
+    const int n_steps = put_steps(whole, &s, in);
+    const char *const p = pointer ? step_text(whole, &s, n_steps) : NULL;
+    for (int i = 0; i < n_steps && !pointer; i++) put_at(in, "(void)%s;\n", s.index[i]); /* nobody needs one that is not tested */
+    if (whole == e) return (View){ p, length(e) };
     put_checked(in, "ok_%s(%s, %s, %s)", use(H_SLICE), length(e->a), from, to);
-    if (is_constant(e->b) && e->b->lo == 0) return (View){ p, pointer || e->c->kind == E_INT || !is_small(e->c) ? to : widen(to, in) };
+    /* An operand must not look like an int32_t, nor like a constant that does not fit one: see the comparisons in gen_expr. */
+    if (is_constant(e->b) && e->b->lo == 0) return (View){ p, pointer || (e->c->kind == E_INT) == is_small(e->c) ? to : widen(to, in) };
     const char *start = new_temp(), *n = new_temp();
     if (!pointer) start = NULL;
     else if (e->b->lo > 0) put_at(in, "%sconst %s = %s + %s;\n", e->type->c, start, p, from);
@@ -4184,6 +4521,7 @@ static View gen_view(const Expr *e, bool pointer, int in) {
 /* An argument as it stands in the C call. The type is that of the parameter. A record
  * is always in a C variable, and the callee only reads it. */
 static const char *gen_arg(const Expr *e, const Type *type, int in) {
+    if (is_state(type)) return pointer_to(e, gen_place(e, in));
     if (is_buffer(type)) {
         const View v = gen_view(e, true, in);
         return text("%s, %s", v.p, v.n);
@@ -4246,7 +4584,7 @@ static const char *gen_float_call(const Expr *e, const char *const *arg, int in)
 /* Stops if the value of e does not fit an element. C compilers warn about a comparison that an int32_t cannot
  * fail, so only what can happen is tested; for a Bytes and a Samples, the C stays what it was. */
 static void put_narrow(const Type *elem, const Expr *e, const char *value, int in) {
-    if (is_float(e->type)) return;
+    if (e->type != &ty_int) return;
     const bool below = low(e) < elem->lo, above = high(e) > elem->hi;
     if ((below && above) || ((below || above) && (elem == &ty_u8 || elem == &ty_i16)))
         put_trap(ST_NARROW, in, "%s < %" PRId64 " || %s > %" PRId64, value, elem->lo, value, elem->hi);
@@ -4278,7 +4616,24 @@ static void gen_move(const Expr *e, int in) {
     put_at(in, "for (int64_t ok_k%d = 0; ok_k%d < %s; ok_k%d++) %s[ok_k%d] = %s%s;\n", k, k, to.n, k, to.p, k, elem->cast, value);
 }
 
+/* The C function that clears this state, and those for the states in it, are needed. */
+static const char *use_clear(const Record *state) {
+    Record *r = record_at(state->number);
+    for (int i = 0; i < r->fields.count && !r->cleared; i++) {
+        const Type *t = member(&r->fields, i)->type;
+        while (is_buffer(t)) t = t->elem;
+        if (is_state(t)) use_clear(t->record);
+    }
+    r->cleared = true;
+    return r->type->name;
+}
+
 static const char *gen_call(const Expr *e, int in) {
+    if (e->fn == B_CLEAR) {
+        const char *p = gen_arg(e->args[0], e->args[0]->type, in);
+        put_at(in, "ok_clear_%s(%s);\n", use_clear(e->args[0]->type->record), p);
+        return NULL;
+    }
     if (e->fn == B_LEN) return gen_view(e->args[0], false, in).n;
     if (e->fn == B_COPY || e->fn == B_FILL) {
         gen_move(e, in);
@@ -4449,13 +4804,13 @@ static const char *element(const Expr *e, const char *index, int in) {
  * assign. Int operands can be int32_t or int64_t. */
 static const char *gen_expr(const Expr *e, int in) {
     const char *a, *b, *t, *cast = "";
-    const Type *elem;
     if (is_float(e->type)) used.floats = true;
     switch (e->kind) {
     case E_FLOAT: return e->ival ? text("(%s)", e->s) : e->s;
     case E_INT: return int_constant(e->ival);
     case E_BOOL: return e->ival ? "true" : "false";
-    case E_VAR: case E_FIELD: return place(e);
+    case E_VAR: return place(e);
+    case E_FIELD: return is_path(e) ? load(e, gen_place(e, in), in) : place(e);
     case E_CALL: return gen_call(e, in);
     case E_FN_CALL: return gen_fn_call(e, in);
     case E_RECORD: return gen_literal(e, in);
@@ -4492,19 +4847,13 @@ static const char *gen_expr(const Expr *e, int in) {
         put_at(in, "}\n");
         return t;
     case E_INDEX:
+        if (is_path(e)) return load(e, gen_place(e, in), in);
         b = gen_index(e, in);
-        elem = e->a->type->elem;
-        if (is_valid_index(e)) {
-            a = element(e, b, in);
-            t = new_temp();
-            if (is_u64(elem)) put_at(in, "const int64_t %s = ok_%s(%s);\n", t, use(H_SIGNED), a);
-            else put_at(in, "const %s%s = %s;\n", is_float(e->type) ? e->type->c : is_wide(elem) ? "int64_t " : "int32_t ", t, a);
-            return t;
-        }
+        if (is_valid_index(e)) return load(e, element(e, b, in), in);
         t = new_temp();
         a = place(e->a);
         put_at(in, "%s%s;\n", e->type->c, t);
-        put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(elem->get), a, length(e->a), b, t);
+        put_checked(in, "ok_%s(%s, %s, %s, &%s)", use(e->stored->get), a, length(e->a), b, t);
         return t;
     case E_SLICE: /* only an argument: see gen_view */
         break;
@@ -4623,9 +4972,34 @@ static void gen_while(Stmt *s, int in) {
     put_at(in, "}\n");
 }
 
+/* PLACE = VALUE; where the place goes through a state. The order is that of all assignments: the indexes of the target, the value,
+ * the test of the indexes, the test whether the value fits, the store. A state is copied through a pointer: x = x would be a
+ * reason for a warning. Two places of one type are the same or do not overlap, so C can copy them. */
+static void gen_path_assign(const Expr *to, const Expr *e, int in) {
+    Steps s = { .n = 0 };
+    gen_steps(to, &s, in);
+    const char *value;
+    if (is_state(to->type)) {
+        const char *const p = pointer_to(e, gen_place(e, in));
+        value = new_temp();
+        const int n = put_steps(to, &s, in);
+        put_at(in, "const %s*const %s = %s;\n", to->type->c, value, p);
+        put_at(in, "%s = *%s;\n", step_text(to, &s, n), value);
+        return;
+    }
+    value = gen_expr(e, in);
+    const int n = put_steps(to, &s, in);
+    put_narrow(to->stored, e, value, in);
+    put_at(in, "%s = %s%s;\n", step_text(to, &s, n), to->stored->cast ? to->stored->cast : "", value);
+}
+
 /* The index of the target, then the value, then the check of both, then the store. */
 static void gen_assign(const Stmt *s, int in) {
     const Expr *to = s->target;
+    if (is_path(to) || is_state(to->type)) {
+        gen_path_assign(to, s->e, in);
+        return;
+    }
     const char *index = to->kind == E_INDEX ? gen_index(to, in) : NULL, *value = gen_expr(s->e, in);
     if (!index) {
         put_at(in, "%s = %s;\n", place(to), value);
@@ -4643,9 +5017,15 @@ static void gen_assign(const Stmt *s, int in) {
 
 static void gen_let(const Stmt *s, int in) {
     const char *name = variable(&s->name);
-    if (!s->e) { /* an array, all 0 each time */
+    if (!s->e && is_state(s->type)) { /* all 0 each time */
         used.arrays = true;
-        if (is_float(s->type->elem->value)) used.floats = true;
+        put_at(in, "%s%s = { 0 };\n", s->type->c, name);
+        put_at(in, "(void)%s;\n", name);
+        return;
+    }
+    if (!s->e) { /* the same for an array */
+        used.arrays = true;
+        if (s->type->elem->value && is_float(s->type->elem->value)) used.floats = true;
         put_at(in, "%s%s[%" PRId64 "] = { 0 };\n", s->type->elem->c, name, s->type->size);
         put_at(in, "(void)%s;\n", name);
         return;
@@ -4720,7 +5100,7 @@ static void print_c_signature(const Fn *f) {
         const Member *p = member(&f->params, i);
         const int len = (int)p->name.len;
         if (i > 0) printf(", ");
-        if (is_record(p->type)) printf("const %s*ok_p_%.*s", p->type->c, len, p->name.s);
+        if (is_record(p->type) || is_state(p->type)) printf("%s%s*ok_p_%.*s", p->type->writable ? "" : "const ", p->type->c, len, p->name.s);
         else printf("%sok_v_%.*s", p->type->c, len, p->name.s);
         if (is_buffer(p->type)) printf(", int64_t ok_n_%.*s", len, p->name.s);
     }
@@ -4728,13 +5108,71 @@ static void print_c_signature(const Fn *f) {
     else printf("%s)", f->params.count ? "" : "void");
 }
 
-/* The C types of the records. The host can include the headers of several files,
- * and -include one ahead of the emitted C, so each type is defined only once.
- * Two files can declare the same record, but not one name with other fields. */
-static void print_records(void) {
+/* A field of a C struct. */
+static void print_field(const Member *m) {
+    const Type *t = m->type;
+    while (is_buffer(t)) t = t->elem;
+    printf("    %sf_%.*s", t->c, (int)m->name.len, m->name.s);
+    for (t = m->type; is_buffer(t); t = t->elem) printf("[%" PRId64 "]", t->size);
+    puts(";");
+}
+
+/* The C type of a state. ok relies on its size, and C code on both sides on all of it, so the C compiler has to agree with
+ * parse_state about the layout. */
+static void print_state(const Record *r) {
+    const char *name = r->type->name;
+    int64_t at = 0;
+    printf("/* state %s */\n#ifndef OK_ST_%s\n#define OK_ST_%s 0x%016" PRIx64 "u\ntypedef struct ok_st_%s {\n", r->usage, name, name, r->shape, name);
+    for (int i = 0; i < r->fields.count; i++) print_field(member(&r->fields, i));
+    printf("} ok_st_%s;\nOK_LAYOUT(sizeof(ok_st_%s) == %d", name, name, r->type->bytes);
+    for (int i = 0; i < r->fields.count; i++) {
+        const Member *m = member(&r->fields, i);
+        at = aligned(at, m->type->align);
+        printf("\n    && offsetof(ok_st_%s, f_%.*s) == %" PRId64, name, (int)m->name.len, m->name.s, at);
+        at += m->type->bytes;
+    }
+    printf(", \"OkLang needs another layout of state %s\");\n#elif OK_ST_%s != 0x%016" PRIx64 "u\n", name, name, r->shape);
+    printf("#error \"another OkLang file declares state %s with other fields\"\n#endif\n\n", name);
+}
+
+/* The functions that clear a state. They store 0 in each field and leave the bytes between the fields alone. */
+static void print_clears(void) {
+    static const char index[] = "ijk";
     for (int k = 0; k < records.count; k++) {
         const Record *r = record_at(k);
         const char *name = r->type->name;
+        if (!r->cleared) continue;
+        printf("static void ok_clear_%s(ok_st_%s *p) {\n", name, name);
+        for (int i = 0; i < r->fields.count; i++) {
+            const Member *m = member(&r->fields, i);
+            const Type *t = m->type;
+            Buf at = { 0 };
+            add(&at, "p->f_%.*s", (int)m->name.len, m->name.s);
+            printf("    ");
+            for (const char *x = index; is_buffer(t); t = t->elem, x++) {
+                printf("for (int64_t %c = 0; %c < %" PRId64 "; %c++) ", *x, *x, t->size, *x);
+                add(&at, "[%c]", *x);
+            }
+            if (is_state(t)) printf("ok_clear_%s(&%s);\n", t->name, at.s);
+            else printf("%s = %s;\n", at.s, t == &ty_bool ? "false" : t->value == &ty_int ? "0" : t->value == &ty_f32 ? "0.0f" : "0.0");
+        }
+        puts("}\n");
+    }
+}
+
+/* The C types of the records and states. The host can include the headers of several files,
+ * and -include one ahead of the emitted C, so each type is defined only once.
+ * Two files can declare the same record, but not one name with other fields. */
+static void print_records(void) {
+    if (nstates > 0) puts("#ifndef OK_LAYOUT /* C and C++ have two names for it */\n#ifdef __cplusplus\n#define OK_LAYOUT static_assert\n"
+                          "#else\n#define OK_LAYOUT _Static_assert\n#endif\n#endif\n");
+    for (int k = 0; k < records.count; k++) {
+        const Record *r = record_at(k);
+        const char *name = r->type->name;
+        if (r->state) {
+            print_state(r);
+            continue;
+        }
         printf("/* record %s */\n#ifndef OK_REC_%s\n#define OK_REC_%s 0x%016" PRIx64 "u\ntypedef struct {\n", r->usage,
                name, name, r->shape);
         for (int i = 0; i < r->fields.count; i++) {
@@ -4780,10 +5218,11 @@ static void print_host(void) {
     puts("");
 }
 
-static bool has_float(const Table *members) { /* also as an element */
+static bool has_float(const Table *members) { /* also as an element; not in another state */
     for (int i = 0; i < members->count; i++) {
         const Type *t = member(members, i)->type;
-        if (is_float(is_buffer(t) ? t->elem->value : t)) return true;
+        while (is_buffer(t)) t = t->elem;
+        if (is_float(t->value ? t->value : t)) return true;
     }
     return false;
 }
@@ -4792,7 +5231,7 @@ static bool has_float(const Table *members) { /* also as an element */
  * hides a different one. */
 static void emit_header(void) {
     uint64_t h = HASH_START;
-    for (int i = 0; i < records.count; i++) h = hash(h, record_at(i)->usage);
+    for (int i = 0; i < records.count; i++) h = hash(hash(h, record_at(i)->state ? "state " : ""), record_at(i)->usage);
     for (int i = 0; i < fns.count; i++) {
         const Fn *f = fn_at(i);
         h = hash(hash(hash(h, f->host ? "host " : ""), f->usage), f->ret->name);
@@ -4801,7 +5240,7 @@ static void emit_header(void) {
     puts("/* Generated by OkLang (ok header). Do not edit. */");
     for (int i = 0; i < 2; i++)
         printf("#%s OK_H_%.*s_%016" PRIx64 "\n", i ? "define" : "ifndef", (int)fn->name.len, fn->name.s, h);
-    puts("\n#include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
+    printf("\n#include <stdbool.h>\n%s#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n", nstates ? "#include <stddef.h>\n" : "");
     print_records();
     print_host();
     printf("/* Each function returns 0 and stores the result in *ok_out, or returns another\n"
@@ -4814,6 +5253,14 @@ static void emit_header(void) {
 static bool has_borrowed(const Fn *f) { /* a Bytes, Samples, File or Host parameter */
     for (int i = 0; i < f->params.count; i++)
         if (is_borrowed(member(&f->params, i)->type)) return true;
+    return false;
+}
+
+static bool has_state(const Fn *f) { /* a parameter, also a buffer of them */
+    for (int i = 0; i < f->params.count; i++) {
+        const Type *t = member(&f->params, i)->type;
+        if (is_state(is_buffer(t) ? t->elem : t)) return true;
+    }
     return false;
 }
 
@@ -4867,7 +5314,7 @@ static void print_function(const Fn *f) {
         const Member *p = member(&f->params, i);
         const int len = (int)p->name.len;
         if (is_record(p->type)) printf("    const %sok_v_%.*s = *ok_p_%.*s;\n", p->type->c, len, p->name.s, len, p->name.s);
-        printf("    (void)ok_v_%.*s;\n", len, p->name.s);
+        printf("    (void)ok_%c_%.*s;\n", is_state(p->type) ? 'p' : 'v', len, p->name.s);
         if (is_buffer(p->type)) printf("    (void)ok_n_%.*s;\n", len, p->name.s);
     }
     fwrite(body.s + f->code, 1, f->code_len, stdout);
@@ -4999,7 +5446,7 @@ static void emit_file(void) {
              "#include <errno.h>\n#include <sys/types.h>\n#include <unistd.h>");
     if (used.floats) puts("#include <float.h>");
     if (used.math) puts("#include <math.h>");
-    puts("#include <inttypes.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n");
+    printf("#include <inttypes.h>\n#include <stdbool.h>\n%s#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n", nstates ? "#include <stddef.h>\n" : "");
     if (used.floats) print_float_guards();
     puts("#define OK_OK 0\n#define OK_OVERFLOW 1\n#define OK_DIV_ZERO 2");
     bool more = false; /* than overflow and division by zero */
@@ -5014,11 +5461,14 @@ static void emit_file(void) {
     for (int h = 0; h < NHELPERS; h++)
         if (used.helper[h]) print_helper((Helper)h);
     print_records();
+    print_clears();
     print_host();
     print_tables();
     puts(fns.count == 1 ? "/* The function itself. Returns OK_OK and stores the result in *ok_out, or"
                         : "/* The functions. Each returns OK_OK and stores the result in *ok_out, or");
-    printf("%s%s */\n", more ? " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
+    printf("%s%s */\n", more ? nstates ? " * returns another OK_ code and leaves *ok_out untouched; elements, fields and\n"
+                                        " * file data written before that stay written. ok_n_ is a length in elements."
+                              : " * returns another OK_ code and leaves *ok_out untouched; elements and file\n"
                               " * data written before that stay written. ok_n_ is a length in elements."
                             : " * returns OK_OVERFLOW / OK_DIV_ZERO and leaves *ok_out untouched.", no_result_note(false));
     for (int i = 0; i < fns.count; i++) {
@@ -5028,6 +5478,8 @@ static void emit_file(void) {
     }
     if (has_host())
         puts("\n/* No command-line wrapper: only native code can define the host functions. */");
+    else if (has_state(fn))
+        puts("\n/* No command-line wrapper: only native code can pass states. */");
     else if (has_typed_buffer(fn))
         puts("\n/* No command-line wrapper: only native code can pass buffers. */");
     else if (has_borrowed(fn))

@@ -1,0 +1,68 @@
+// A small mixer, as BreadMix has it: gains that ramp, in tracks, in a mixer. states.c calls it and does the same in C.
+const TRACKS = 4;
+const BLOCK = 256;
+const COEF_FLOOR = 1e-10;
+
+state Coef { target: F32, start: F32, step: F32, pos: I32, len: I32 }
+state Track { on: Bool, channels: U8, group: U16, gain: Coef, send: Coef[3][2], out: F32[2][BLOCK] }
+state Mixer { frame: U64, trk: Track[TRACKS], mix: F32[2][BLOCK], live: U32, moving: Bool[TRACKS] }
+
+host fn st_report(ctx: Host, c: Coef, t: mut Track, all: mut Track[]) -> Int;
+
+fn st_now(c: Coef) -> F32 {
+    return if c.pos >= c.len then c.target else c.start + c.step * f32(c.pos);
+}
+
+fn st_set(c: mut Coef, target: F32, frames: Int) -> Bool {
+    if target == c.target { return c.pos < c.len; }
+    let was = st_now(c);
+    let now = if was < COEF_FLOOR then 0.0 else was;
+    c.target = target;
+    c.pos = 0;
+    c.len = 0;
+    if now == target or frames <= 0 { return false; }
+    c.start = now;
+    c.step = (target - now) / f32(frames);
+    c.len = frames;
+    return true;
+}
+
+// d += s * gain, with the ramp first and then what is constant. The numbers of the state get names before the loops.
+fn st_add(d: mut F32[], s: F32[], c: Coef) {
+    let ramp = clamp(c.len - c.pos, 0, len(d));
+    let start = c.start; let step = c.step; let at = c.pos;
+    for i in 0..ramp { d[i] = d[i] + s[i] * (start + step * f32(at + i)); }
+    let target = c.target;
+    for i in ramp..len(d) { d[i] = d[i] + s[i] * target; }
+}
+
+fn st_advance(c: mut Coef, n: Int) { c.pos = min(c.pos + n, c.len); }
+
+fn st_block(m: mut Mixer, n: Int) {
+    for ch in 0..2 { fill(m.mix[ch], 0.0); }
+    m.live = 0;
+    for t in 0..TRACKS {
+        if not m.trk[t].on { clear(m.trk[t].gain); continue; }
+        m.live = m.live | (1 << t);
+        for ch in 0..2 { st_add(m.mix[ch][0..n], m.trk[t].out[ch][0..n], m.trk[t].gain); }
+        st_advance(m.trk[t].gain, n);
+        m.moving[t] = m.trk[t].gain.pos < m.trk[t].gain.len;
+    }
+    m.frame = m.frame + n;
+}
+
+// The same without a call: a loop over arrays in the state.
+fn st_mix(m: mut Mixer, t: Int, ch: Int) {
+    let c = m.trk[t].gain.len;
+    let n = min(c, BLOCK);
+    let start = m.trk[t].gain.start; let step = m.trk[t].gain.step; let at = m.trk[t].gain.pos;
+    for i in 0..n { m.mix[ch][i] = m.mix[ch][i] + m.trk[t].out[ch][i] * (start + step * f32(at + i)); }
+}
+
+fn st_host(ctx: Host, m: mut Mixer) -> Int {
+    var spare: Track;
+    spare.channels = 2;
+    let r = st_report(ctx, m.trk[1].send[2][1], spare, m.trk[1..3]);
+    m.trk[0] = spare;
+    return r * 1000 + spare.channels;
+}
