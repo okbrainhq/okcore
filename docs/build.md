@@ -70,13 +70,9 @@ Incremental and parallel-safe:
   `.DELETE_ON_ERROR` is set.
 
 Other targets: `make tests` (build `build/test_*` from `tests/test_*.c`),
-`make run [PORT=N] [ARGS=...]`, `make oklang` (opt-in: stage `build/sdk` and build
-`oklang/ok`, `oklang/ok-opt` and `oklang/okcore/` examples against it),
-`make oklang-check` (opt-in: run OkLang default/optimized, `platform/`, `demo/`
-and `okcore/` SDK checks), `make release` (publish native SDK + OkLang compiler
-and reusable adapters to `OKCORE_HOME`), `make release-verify` (verify
-`OKCORE_RELEASE`), `make release-check` (isolated release smoke tests),
-`make clean`, `make help`.
+`make run [PORT=N] [ARGS=...]`, `make release` (publish native SDK to
+`OKCORE_HOME`), `make release-verify` (verify `OKCORE_RELEASE`),
+`make release-check` (isolated release smoke tests), `make clean`, `make help`.
 
 ## Test suites
 
@@ -93,9 +89,8 @@ switching to another `curl`/`node` re-runs the suites that use it. `check.sh`
 exports `CURL` and `NODE`, so the tests use exactly the tool that was fingerprinted.
 
 Ignored (never trigger tests): `docs/`, top-level `*.md`, `.gitignore`,
-`.gitattributes`, `.idea/`, `.vscode/`, `oklang/` (tested via opt-in
-`make oklang-check`), and anywhere `.DS_Store`, `*~`, `.*.sw[a-p]`,
-`#*#`, `.#*`, plus `build/`, `.git`.
+`.gitattributes`, `.idea/`, `.vscode/`, and anywhere `.DS_Store`, `*~`,
+`.*.sw[a-p]`, `#*#`, `.#*`, plus `build/`, `.git`.
 Any other file not matched above is **unknown** and conservatively affects every suite.
 
 Which `web/` files are embedded is read from the Makefile's `ASSET_FILES`
@@ -266,10 +261,6 @@ $OKCORE_HOME/
   current -> releases/<id>      # atomically switched relative symlink
   releases/<id>/                # immutable versioned release (<ver>-<os>-<arch>-<12hex>)
     VERSION  HOST  LICENSE  RELEASE  SHA256SUMS  sdk.sha256
-    bin/ok  bin/ok-opt
-    oklang/src/ok.c  oklang/GUIDE.md  oklang/LICENSE
-    oklang/platform/{README.md,ok_plat.ok,ok_platform.h,ok_platform.c,ok_platform_host.c}
-    oklang/okcore/{README.md,okcore.ok,okcore_platform.h,okcore_platform.c}
     sdk/                        # exact `make sdk` layout (unchanged)
 ```
 
@@ -281,8 +272,7 @@ $OKCORE_HOME/
   `sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS` verify the full tree.
 - Before publishing, `tools/release.sh` verifies `sdk/` with `sdk/bin/ok-sdk`,
   checks `sdk.sha256` and release-wide `SHA256SUMS`, and natively smoke-tests
-  `sdk/bin/ok-embed`, `sdk/lib/libokcore.a`, `bin/ok`, `bin/ok-opt`, and the
-  shipped `.ok` declaration modules.
+  `sdk/bin/ok-embed` and `sdk/lib/libokcore.a`.
 - Re-running `make release` with identical output verifies and reuses the
   existing immutable `releases/<id>`; any content or flag change publishes a new
   `<id>` and preserves prior releases. Optional `RELEASE_ID=<id>` pins the ID

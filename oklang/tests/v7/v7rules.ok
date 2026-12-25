@@ -1,9 +1,0 @@
-use v7flow;
-
-fn v7_byte(n: Int) -> Int { return clamp(n, 0, 255); }
-
-fn v7_fill(ctx: Host, bytes: Bytes, value: Int) -> Int {
-    let b = v7_log(ctx, value);
-    for i in 0..len(bytes) { bytes[i] = v7_byte(b + i); }
-    return len(bytes);
-}

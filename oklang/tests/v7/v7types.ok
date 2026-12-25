@@ -1,2 +1,0 @@
-record Pair { x: Int, y: Int }
-host fn v7_swap(ctx: Host, pair: Pair) -> Pair;
