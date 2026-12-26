@@ -62,27 +62,21 @@ fi
 # Verify layout, licenses, metadata, sdk.sha256, release-wide SHA256SUMS, and verifier.
 R1=$H/current
 has_files() { for f in "$@"; do [ ! -L "$R1/$f" ] && [ -f "$R1/$f" ] || { echo "     missing: $f" >> "$OUT"; return 1; }; done; }
-if has_files HOST LICENSE RELEASE VERSION SHA256SUMS sdk.sha256 bin/ok bin/ok-opt \
-     oklang/GUIDE.md oklang/LICENSE oklang/src/ok.c \
-     oklang/platform/README.md oklang/platform/ok_plat.ok oklang/platform/ok_platform.h \
-     oklang/platform/ok_platform.c oklang/platform/ok_platform_host.c \
-     oklang/okcore/README.md oklang/okcore/okcore.ok oklang/okcore/okcore_platform.h \
-     oklang/okcore/okcore_platform.c \
+if has_files HOST LICENSE RELEASE VERSION SHA256SUMS sdk.sha256 \
      sdk/VERSION sdk/HOST sdk/LICENSE sdk/Makefile sdk/README.md sdk/SHA256SUMS \
      sdk/lib/libokcore.a sdk/bin/ok-embed sdk/bin/ok-sdk sdk/bin/ok-compare.mjs \
      sdk/include/ok/ok.h sdk/include/ok/jobs.h sdk/include/ok/http.h sdk/include/ok/front.h \
      sdk/src/ok_web.c sdk/src/ok_http_head.h \
      sdk/web/ok.css sdk/web/ok.js sdk/web/live.css sdk/web/live.js &&
-   [ -x "$R1/bin/ok" ] && [ -x "$R1/bin/ok-opt" ] && [ -x "$R1/sdk/bin/ok-embed" ] && [ -x "$R1/sdk/bin/ok-sdk" ]; then
-  ok "release contains complete SDK, native compilers, reusable oklang adapters, metadata and licenses"
+   [ -x "$R1/sdk/bin/ok-embed" ] && [ -x "$R1/sdk/bin/ok-sdk" ]; then
+  ok "release contains complete SDK, metadata and license"
 else
   bad "release required files"
 fi
 
 if cmp -s "$repo/LICENSE" "$R1/LICENSE" &&
-   cmp -s "$repo/LICENSE" "$R1/sdk/LICENSE" &&
-   cmp -s "$repo/oklang/LICENSE" "$R1/oklang/LICENSE"; then
-  ok "OkCore, SDK, and OkLang LICENSE files are preserved byte-identical"
+   cmp -s "$repo/LICENSE" "$R1/sdk/LICENSE"; then
+  ok "OkCore and SDK LICENSE files are preserved byte-identical"
 else
   bad "LICENSE preservation"
 fi
@@ -111,23 +105,15 @@ if [ -n "$HASH_CHK" ]; then
 fi
 
 # Standalone consumer smoke using only $H/current (no repo paths).
-cat > "$work/consumer.ok" <<'EOF'
-fn triple(x: Int) -> Int { return x * 3; }
-EOF
 cat > "$work/consumer.c" <<'EOF'
 #include <stdio.h>
 #include "ok/ok.h"
 int main(void) { puts(ok_version()); return 0; }
 EOF
-if "$R1/bin/ok" emit "$work/consumer.ok" > "$work/c_ok.c" &&
-   "$R1/bin/ok-opt" emit "$work/consumer.ok" > "$work/c_opt.c" &&
-   $CC -std=c11 -O2 "$work/c_ok.c" -o "$work/c_ok" &&
-   $CC -std=c11 -O2 "$work/c_opt.c" -o "$work/c_opt" &&
-   [ "$("$work/c_ok" 7)" = 21 ] && [ "$("$work/c_opt" 7)" = 21 ] &&
-   $CC -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -I"$R1/sdk/include" \
+if $CC -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -I"$R1/sdk/include" \
      "$work/consumer.c" "$R1/sdk/lib/libokcore.a" -o "$work/c_sdk" &&
    [ "$("$work/c_sdk")" = "$expect_version" ]; then
-  ok "standalone consumer builds and runs using only OKCORE_RELEASE/{bin,sdk}"
+  ok "standalone consumer builds and runs using only OKCORE_RELEASE/sdk"
 else
   bad "standalone consumer smoke"
 fi
@@ -341,11 +327,17 @@ T=$work/tamper
 cp -pR "$H/releases/$id1" "$T"
 sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 || bad "baseline tamper copy verify"
 
-cp -p "$T/bin/ok-opt" "$work/ok-opt.orig"
-printf 'x' >> "$T/bin/ok-opt"
-! sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 && grep -q 'modified: bin/ok-opt' "$OUT" &&
-  ok "verify rejects tampered bin/ok-opt" || bad "tampered bin/ok-opt"
-cp -p "$work/ok-opt.orig" "$T/bin/ok-opt"
+cp -p "$T/RELEASE" "$work/RELEASE.orig"
+printf 'extra=1\n' >> "$T/RELEASE"
+! sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 && grep -q 'modified: RELEASE' "$OUT" &&
+  ok "verify rejects tampered RELEASE" || bad "tampered RELEASE"
+cp -p "$work/RELEASE.orig" "$T/RELEASE"
+
+cp -p "$T/sdk/bin/ok-embed" "$work/ok-embed.orig"
+printf 'x' >> "$T/sdk/bin/ok-embed"
+! sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 &&
+  ok "verify rejects tampered sdk/bin/ok-embed" || bad "tampered sdk/bin/ok-embed"
+cp -p "$work/ok-embed.orig" "$T/sdk/bin/ok-embed"
 
 cp -p "$T/sdk.sha256" "$work/sdk.sha256.orig"
 sed 's/^./f/' "$work/sdk.sha256.orig" > "$T/sdk.sha256"
@@ -354,10 +346,10 @@ if cmp -s "$T/sdk.sha256" "$work/sdk.sha256.orig"; then sed 's/^./0/' "$work/sdk
   ok "verify rejects tampered sdk.sha256" || bad "tampered sdk.sha256"
 cp -p "$work/sdk.sha256.orig" "$T/sdk.sha256"
 
-chmod 644 "$T/bin/ok"
-! sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 && grep -q 'non-executable bin/ok' "$OUT" &&
-  ok "verify rejects non-executable bin/ok" || bad "non-executable bin/ok"
-chmod 755 "$T/bin/ok"
+chmod 644 "$T/sdk/bin/ok-embed"
+! sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 && grep -q 'non-executable sdk/bin/ok-embed' "$OUT" &&
+  ok "verify rejects non-executable sdk/bin/ok-embed" || bad "non-executable sdk/bin/ok-embed"
+chmod 755 "$T/sdk/bin/ok-embed"
 
 printf 'stray\n' > "$T/stray.txt"
 ! sh "$repo/tools/release.sh" verify "$T" > "$OUT" 2>&1 && grep -q 'unlisted: stray.txt' "$OUT" &&

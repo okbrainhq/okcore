@@ -7,7 +7,6 @@ VERSION   := $(shell sed -n 's/^\#define OK_VERSION "\([^"]*\)".*/\1/p' include/
 B          = build
 CFLAGS    ?= -O2
 OK_CFLAGS  = -std=c11 -D_POSIX_C_SOURCE=200809L -pthread -Iinclude -Ibuild -Wall -Wextra -Wpedantic
-OKLANG_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic $(PREFIX_MAP) $(CPPFLAGS) $(CFLAGS)
 DEPFLAGS   = -MMD -MP
 
 # Map the source dir out of debug info so artifacts carry no absolute paths.
@@ -25,7 +24,7 @@ EMPTY :=
 SPACE := $(EMPTY) $(EMPTY)
 MF_PRE = $(filter-out .,$(subst _,$(SPACE),$(firstword $(subst _--_,$(SPACE),$(subst $(SPACE),_,$(strip . $(MAKEFLAGS) .))))))
 MF_FLAGS = $(filter-out -%,$(firstword $(MF_PRE))) $(filter -%,$(filter-out --%,$(MF_PRE)))
-ifneq ($(filter check test test-full oklang-check release release-check,$(MAKECMDGOALS)),)
+ifneq ($(filter check test test-full release release-check,$(MAKECMDGOALS)),)
 ifneq ($(findstring i,$(MF_FLAGS))$(findstring n,$(MF_FLAGS))$(findstring t,$(MF_FLAGS)),)
 $(error refusing -i/-n/-t with check/test/release: results would not reflect a real build)
 endif
@@ -139,25 +138,12 @@ vendor-http:
 	@case $(call sq,$(DEST)) in /*) ;; *) echo "usage: make vendor-http DEST=/absolute/dir" >&2; exit 2;; esac
 	@sh tools/sdk.sh vendor-http . $(call sq,$(DEST))
 
-# --- OkLang (opt-in; canonical home in oklang/) ------------------------------
-oklang: sdk
-	$(MAKE) -C oklang CC=$(call sq,$(CC)) ok ok-opt
-	$(MAKE) -C oklang/okcore CC=$(call sq,$(CC)) OKCORE_SDK=$(call sq,$(CURDIR)/$(B)/sdk) app inventory
-
-oklang-check: oklang
-	$(MAKE) -C oklang CC=$(call sq,$(CC)) test
-	(cd oklang && CC=$(call sq,$(CC)) sh platform/test.sh)
-	(cd oklang && sh demo/test.sh)
-	$(MAKE) -C oklang/okcore CC=$(call sq,$(CC)) OKCORE_SDK=$(call sq,$(CURDIR)/$(B)/sdk) test
-	$(MAKE) -C oklang/okcore CC=$(call sq,$(CC)) OK=../ok-opt BUILD_DIR=../build/okcore-opt OKCORE_SDK=$(call sq,$(CURDIR)/$(B)/sdk) test
-
-# --- Release (per-user offline SDK + OkLang compiler + adapters) ------------
+# --- Release (per-user offline SDK) -----------------------------------------
 OKCORE_HOME    ?= $(if $(strip $(HOME)),$(if $(filter /,$(HOME)),,$(patsubst %/,%,$(HOME)))/.local/share/okcore,)
 OKCORE_RELEASE ?= $(if $(strip $(OKCORE_HOME)),$(OKCORE_HOME)/current,)
 
 release: $(B)/libokcore.a $(B)/ok-embed $(B)/assets.h
 	@CC=$(call sq,$(CC)) \
-	 OKLANG_CFLAGS=$(call sq,$(OKLANG_CFLAGS)) \
 	 LDFLAGS=$(call sq,$(LDFLAGS)) \
 	 LDLIBS=$(call sq,$(LDLIBS)) \
 	 OKCORE_HOME=$(call sq,$(OKCORE_HOME)) \
@@ -182,9 +168,7 @@ help:
 	@echo 'make test       run all suites unconditionally (alias: test-full)'
 	@echo 'make sdk        stage build/sdk (version $(VERSION) = OK_VERSION in include/ok/ok.h)'
 	@echo 'make vendor-http DEST=/abs/dir  copy ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE (docs/http.md)'
-	@echo 'make oklang     opt-in: stage SDK and build oklang/ (ok, ok-opt, okcore examples)'
-	@echo 'make oklang-check opt-in: run oklang default/optimized, platform, demo and okcore SDK checks'
-	@echo 'make release    publish native SDK + OkLang compiler/adapters to OKCORE_HOME (default: ~/.local/share/okcore)'
+	@echo 'make release    publish native SDK to OKCORE_HOME (default: ~/.local/share/okcore)'
 	@echo 'make release-verify  verify OKCORE_RELEASE (default: OKCORE_HOME/current)'
 	@echo 'make release-check   run isolated release smoke tests (temporary OKCORE_HOME)'
 	@echo 'make clean      remove build/'
@@ -192,6 +176,6 @@ help:
 -include $(wildcard $(B)/*.d $(B)/obj/*/*.d)
 
 FORCE:
-.PHONY: all tests run check-plan check test test-full sdk vendor-http oklang oklang-check release release-verify release-check clean help FORCE
+.PHONY: all tests run check-plan check test test-full sdk vendor-http release release-verify release-check clean help FORCE
 .SUFFIXES:
 .DELETE_ON_ERROR:

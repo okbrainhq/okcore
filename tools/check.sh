@@ -50,7 +50,7 @@ if [ "$mode" != plan ]; then
 fi
 
 # --- fingerprint every source file (git not needed; untracked files count) ---
-find . \( -name .git -o -path ./build -o -path ./oklang \) -prune -o -type f -exec $HASH {} + > "$tmp/raw" ||
+find . \( -name .git -o -path ./build \) -prune -o -type f -exec $HASH {} + > "$tmp/raw" ||
   { echo "check: cannot fingerprint the tree" >&2; exit 2; }
 
 # web/ files embedded in build/hello (the Makefile's ASSET_FILES) also affect

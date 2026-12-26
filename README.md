@@ -48,9 +48,7 @@ make check        # run only suites affected since their last pass
 make test         # run every suite (alias: make test-full)
 make sdk          # stage a copyable SDK in build/sdk (version = OK_VERSION)
 make vendor-http DEST=/abs/dir  # copy ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE
-make oklang       # opt-in: stage SDK and build oklang/ (ok, ok-opt, okcore examples)
-make oklang-check # opt-in: run oklang default/optimized, platform, demo and okcore SDK checks
-make release      # publish offline per-user SDK + OkLang compiler/adapters to OKCORE_HOME
+make release      # publish offline per-user SDK to OKCORE_HOME
 make release-verify  # verify OKCORE_RELEASE (default: OKCORE_HOME/current)
 make release-check   # run isolated release smoke tests (temporary OKCORE_HOME)
 make clean        # remove build/
@@ -75,28 +73,11 @@ Copy the SDK offline with `make -C build/sdk fetch DEST=/abs/dir`, then
 | `tests/` | unit, HTTP, web and tooling tests |
 | `tools/*.sh` | test selection (`check.sh`), SDK helper (`sdk.sh`), and per-user release publisher (`release.sh`) |
 | `tools/ok-compare.mjs` | optional loopback C vs Go HTTP comparison tool (Node, also in SDK `bin/`) |
-| `oklang/` | canonical home of the OkLang v0.7 compiler, language tests, `platform/` host library, and `okcore/` SDK examples (opt-in; MIT licensed) |
-
-## OkLang
-
-[`oklang/`](oklang/README.md) in this repository is the canonical home of OkLang (v0.7) — it is maintained here alongside OkCore rather than in a separate repository.
-
-OkLang is **opt-in**: default OkCore targets (`make`, `make check`, `make test`, `make sdk`, `make vendor-http`) are unchanged and neither require nor package `oklang/`.
-
-```sh
-make oklang        # stage build/sdk and build oklang/ok, oklang/ok-opt, and oklang/okcore examples
-make oklang-check  # run oklang compiler (default + optimized), platform/, demo/, and okcore/ SDK checks
-```
-
-- Both root targets build and test the `oklang/okcore/` examples (`okcore-app` and `inventory-app`) directly against this repository's staged SDK (`build/sdk`) with no separate checkout.
-- You can also invoke `make -C oklang` or `make -C oklang/okcore test` directly (`OKCORE_SDK` defaults to `../../build/sdk` and remains overridable).
-- See [oklang/README.md](oklang/README.md), [oklang/GUIDE.md](oklang/GUIDE.md), [oklang/platform/README.md](oklang/platform/README.md), and [oklang/okcore/README.md](oklang/okcore/README.md).
 
 ## Per-user release (`make release`)
 
 `make release` builds and verifies a complete native offline release (OkCore SDK,
-`ok` and `ok-opt` compilers, OkLang source/guide, reusable `oklang/platform` and
-`oklang/okcore` adapters, licenses, metadata and release-wide `SHA256SUMS`),
+license, metadata, `sdk.sha256` and release-wide `SHA256SUMS`),
 publishes it into an immutable directory under `$(OKCORE_HOME)/releases/<id>`,
 and atomically switches the relative symlink `$(OKCORE_HOME)/current` to it.
 
@@ -129,5 +110,13 @@ exact release layout.
 - [docs/jobs.md](docs/jobs.md) — jobs API (`ok/jobs.h`)
 - [docs/live.md](docs/live.md) — live web helpers
 - [docs/compare.md](docs/compare.md) — optional `ok-compare.mjs` tool
+
+## Note on OkLang
+
+OkLang was removed from `main` so OkCore stays plain C. The full OkLang tree and
+history remain preserved on branch `oklang-v08`, at pre-removal tag
+`oklang-last-on-main`, and on WIP branch `oklang-wip-k4a-units`. The reasons for
+stopping OkLang are documented in `oklang/docs/design/oklang-vs-c-decision.md`
+on `oklang-v08`.
 
 License: MIT (see `LICENSE`).

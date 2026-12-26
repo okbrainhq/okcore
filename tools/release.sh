@@ -1,9 +1,9 @@
 #!/bin/sh
 # OkCore per-user offline release publisher and verifier.
-#   sh tools/release.sh publish VERSION   stage fresh SDK + OkLang compiler + adapters,
-#                                         validate manifest and native binaries, publish
-#                                         immutably under OKCORE_HOME/releases/<id> and
-#                                         atomically switch OKCORE_HOME/current
+#   sh tools/release.sh publish VERSION   stage fresh SDK, validate manifest and
+#                                         native binaries, publish immutably under
+#                                         OKCORE_HOME/releases/<id> and atomically
+#                                         switch OKCORE_HOME/current
 #   sh tools/release.sh verify [DIR]      verify a published release dir (or symlink)
 #
 # Portable to Linux and macOS (POSIX sh + BSD/GNU core utilities + C11 cc).
@@ -21,16 +21,10 @@ NL='
 '
 
 # Keep single-line space-separated lists: BSD awk rejects literal newlines in -v.
-REQUIRED_FILES="HOST LICENSE RELEASE VERSION sdk.sha256 bin/ok bin/ok-opt \
-oklang/GUIDE.md oklang/LICENSE oklang/src/ok.c \
-oklang/platform/README.md oklang/platform/ok_plat.ok oklang/platform/ok_platform.c oklang/platform/ok_platform.h oklang/platform/ok_platform_host.c \
-oklang/okcore/README.md oklang/okcore/okcore.ok oklang/okcore/okcore_platform.c oklang/okcore/okcore_platform.h \
+REQUIRED_FILES="HOST LICENSE RELEASE VERSION sdk.sha256 \
 sdk/SHA256SUMS sdk/VERSION sdk/HOST sdk/LICENSE sdk/lib/libokcore.a sdk/bin/ok-embed sdk/bin/ok-sdk"
 
-REQUIRED_EXECS="bin/ok bin/ok-opt sdk/bin/ok-embed sdk/bin/ok-sdk"
-
-PLATFORM_FILES="README.md ok_plat.ok ok_platform.c ok_platform.h ok_platform_host.c"
-OKCORE_ADAPTER_FILES="README.md okcore.ok okcore_platform.c okcore_platform.h"
+REQUIRED_EXECS="sdk/bin/ok-embed sdk/bin/ok-sdk"
 
 HOME_MARKER="okcore-home 1"
 
@@ -130,12 +124,11 @@ verify_release() { # dir
 
   rel_id=$(release_field "$d/RELEASE" release_id)
   rel_ver=$(release_field "$d/RELEASE" okcore_version)
-  rel_lang=$(release_field "$d/RELEASE" oklang_version)
   rel_os=$(release_field "$d/RELEASE" os)
   rel_arch=$(release_field "$d/RELEASE" arch)
   rel_host=$(release_field "$d/RELEASE" host)
   rel_sdk=$(release_field "$d/RELEASE" sdk_sha256)
-  if ! valid_id "$rel_id" || [ -z "$rel_lang" ] || [ -z "$rel_os" ] || [ -z "$rel_arch" ] ||
+  if ! valid_id "$rel_id" || [ -z "$rel_os" ] || [ -z "$rel_arch" ] ||
      [ "$rel_ver" != "$(cat "$d/VERSION")" ] || [ "$rel_host" != "$(cat "$d/HOST")" ] ||
      [ "$rel_host" != "$rel_os $rel_arch" ] || [ "$rel_sdk" != "$(cat "$d/sdk.sha256")" ]; then
     rm -rf "$vtmp"; die "$d: RELEASE metadata is incomplete or inconsistent"
@@ -274,41 +267,6 @@ EOF
     die "failed to compile/link native smoke test against staged sdk/"
   got_ver=$("$sm/sdk_probe") || die "native sdk_probe binary failed to run"
   [ "$got_ver" = "$ver" ] || die "sdk_probe reported '$got_ver', expected '$ver'"
-
-  # 3. Validate staged bin/ok and bin/ok-opt (check, header, emit, compile, run)
-  #    and verify reusable .ok declaration modules parse and generate headers.
-  cat > "$sm/probe.ok" <<'EOF'
-record Pair { a: Int, b: Bool }
-
-fn add_one(x: Int) -> Int {
-    return x + 1;
-}
-
-fn probe(x: Int, flag: Bool) -> Int {
-    let p = Pair { a: add_one(x), b: flag };
-    if p.b { return p.a * 2; }
-    return p.a;
-}
-EOF
-  for tool in ok ok-opt; do
-    "$st/bin/$tool" check "$sm/probe.ok" >/dev/null || die "staged bin/$tool check failed"
-    "$st/bin/$tool" header "$sm/probe.ok" > "$sm/${tool}.h" || die "staged bin/$tool header failed"
-    grep -q 'ok_fn_probe' "$sm/${tool}.h" || die "staged bin/$tool header missing ok_fn_probe"
-    "$st/bin/$tool" emit "$sm/probe.ok" > "$sm/${tool}.c" || die "staged bin/$tool emit failed"
-    $CC -std=c11 -O2 -Wall -Wextra -Wpedantic $LDFLAGS "$sm/${tool}.c" -o "$sm/run_${tool}" $LDLIBS ||
-      die "C compilation of staged bin/$tool output failed"
-    [ "$("$sm/run_${tool}" 20 true)" = "42" ] || die "staged bin/$tool runtime check (true) failed"
-    [ "$("$sm/run_${tool}" 20 false)" = "21" ] || die "staged bin/$tool runtime check (false) failed"
-
-    "$st/bin/$tool" check "$st/oklang/platform/ok_plat.ok" >/dev/null ||
-      die "staged bin/$tool failed to check oklang/platform/ok_plat.ok"
-    "$st/bin/$tool" header "$st/oklang/platform/ok_plat.ok" > "$sm/${tool}_plat.h" ||
-      die "staged bin/$tool failed to emit header for oklang/platform/ok_plat.ok"
-    "$st/bin/$tool" check "$st/oklang/okcore/okcore.ok" >/dev/null ||
-      die "staged bin/$tool failed to check oklang/okcore/okcore.ok"
-    "$st/bin/$tool" header "$st/oklang/okcore/okcore.ok" > "$sm/${tool}_okcore.h" ||
-      die "staged bin/$tool failed to emit header for oklang/okcore/okcore.ok"
-  done
 }
 
 atomic_switch_link() { # scratch_dir rel_target link_path
@@ -362,7 +320,6 @@ publish() {
   [ $# -eq 1 ] || die "usage: release.sh publish VERSION"
   version=$1
   CC=${CC:-cc}
-  OKLANG_CFLAGS=${OKLANG_CFLAGS:--std=c11 -O2 -Wall -Wextra -Wpedantic}
   LDFLAGS=${LDFLAGS:-}
   LDLIBS=${LDLIBS:-}
 
@@ -388,15 +345,8 @@ publish() {
   validate_home_state "$home" 0
 
   # Verify required repository inputs exist before staging.
-  for f in tools/sdk.sh LICENSE build/libokcore.a build/ok-embed \
-           oklang/LICENSE oklang/GUIDE.md oklang/src/ok.c; do
+  for f in tools/sdk.sh LICENSE build/libokcore.a build/ok-embed; do
     [ -f "$f" ] || die "missing repository input: $f"
-  done
-  for f in $PLATFORM_FILES; do
-    [ -f "oklang/platform/$f" ] || die "missing repository input: oklang/platform/$f"
-  done
-  for f in $OKCORE_ADAPTER_FILES; do
-    [ -f "oklang/okcore/$f" ] || die "missing repository input: oklang/okcore/$f"
   done
 
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/okrelease.XXXXXX") || die "cannot create temp dir"
@@ -412,44 +362,27 @@ publish() {
   trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 
   stage="$tmp/stage"
-  mkdir -p "$stage/bin" "$stage/oklang/src" "$stage/oklang/platform" "$stage/oklang/okcore"
+  mkdir -p "$stage"
 
   # 1. Stage fresh native SDK (exact `make sdk` layout, unchanged).
   sh tools/sdk.sh stage "$stage/sdk" "$version" >/dev/null || die "failed to stage sdk/"
   hash_file "$stage/sdk/SHA256SUMS" "$stage/sdk.sha256" || die "failed to compute sdk.sha256"
   sdk_sha=$(cat "$stage/sdk.sha256")
 
-  # 2. Build fresh native OkLang compilers (ok and ok-opt) directly from source.
-  $CC $OKLANG_CFLAGS $LDFLAGS -o "$stage/bin/ok" oklang/src/ok.c $LDLIBS ||
-    die "failed to build native bin/ok"
-  $CC $OKLANG_CFLAGS -DOKLANG_OPTIMIZE $LDFLAGS -o "$stage/bin/ok-opt" oklang/src/ok.c $LDLIBS ||
-    die "failed to build native bin/ok-opt"
-
-  # 3. Copy reusable OkLang sources, guide, adapters, and licenses.
-  cp oklang/src/ok.c "$stage/oklang/src/ok.c"
-  cp oklang/GUIDE.md "$stage/oklang/GUIDE.md"
-  cp oklang/LICENSE "$stage/oklang/LICENSE"
-  for f in $PLATFORM_FILES; do
-    cp "oklang/platform/$f" "$stage/oklang/platform/$f"
-  done
-  for f in $OKCORE_ADAPTER_FILES; do
-    cp "oklang/okcore/$f" "$stage/oklang/okcore/$f"
-  done
+  # 2. Copy top-level license and release metadata.
   cp LICENSE "$stage/LICENSE"
 
   os_name=$(uname -s)
   arch_name=$(uname -m)
   host_name=$(uname -sm)
-  oklang_ver=$(sed -n '1s/^# OkLang guide (v\([^)]*\)).*/\1/p' oklang/GUIDE.md 2>/dev/null || true)
-  [ -n "$oklang_ver" ] || oklang_ver="unknown"
 
   printf '%s\n' "$version" > "$stage/VERSION"
   printf '%s\n' "$host_name" > "$stage/HOST"
 
   find "$stage" -type f -exec chmod 644 {} +
-  chmod 755 "$stage/bin/ok" "$stage/bin/ok-opt" "$stage/sdk/bin/ok-embed" "$stage/sdk/bin/ok-sdk"
+  chmod 755 "$stage/sdk/bin/ok-embed" "$stage/sdk/bin/ok-sdk"
 
-  # 4. Derive content-addressed versioned release ID (unless RELEASE_ID pinned).
+  # 3. Derive content-addressed versioned release ID (unless RELEASE_ID pinned).
   if [ -n "$custom_id" ]; then
     id=$custom_id
   else
@@ -465,7 +398,6 @@ publish() {
   cat > "$stage/RELEASE" <<EOF
 release_id=$id
 okcore_version=$version
-oklang_version=$oklang_ver
 os=$os_name
 arch=$arch_name
 host=$host_name
@@ -473,7 +405,7 @@ sdk_sha256=$sdk_sha
 EOF
   chmod 644 "$stage/RELEASE"
 
-  # 5. Write release-wide SHA256SUMS and verify manifest + native binaries before touching OKCORE_HOME.
+  # 4. Write release-wide SHA256SUMS and verify manifest + native binaries before touching OKCORE_HOME.
   sums "$stage" "$tmp/release.sums" || die "failed to compute release SHA256SUMS"
   mv "$tmp/release.sums" "$stage/SHA256SUMS"
   chmod 644 "$stage/SHA256SUMS"
@@ -481,7 +413,7 @@ EOF
   verify_release "$stage" >/dev/null
   validate_staged_binaries "$stage" "$tmp/smoke" "$version"
 
-  # 6. Initialize/lock OKCORE_HOME, publish immutable releases/<id>, and atomically switch current.
+  # 5. Initialize/lock OKCORE_HOME, publish immutable releases/<id>, and atomically switch current.
   if [ ! -e "$home" ]; then
     [ ! -L "$home" ] || die "refusing symlink OKCORE_HOME: $home"
     mkdir -p "$home" || die "cannot create OKCORE_HOME: $home"
